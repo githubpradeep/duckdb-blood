@@ -2,6 +2,12 @@
 
 A side-by-side, result-verified OLAP demo comparing native **DuckDB** with **duckblood**, the DuckDB-inspired analytical SQL engine written in Blood.
 
+**Preview:** ![Terminal Arena — DuckDB CLI vs duckblood CLI](media/terminal_demo.gif)
+
+Recorded videos live in `media/`:
+- `media/terminal_demo.mp4` / `media/terminal_demo.gif` — terminal side-by-side replay of real CLI output
+- `media/olap_arena_demo.mp4` — dashboard video
+
 Both engines read the **same deterministic CSV files** and execute the **same SQL queries**. The demo verifies that both return identical ordered result rows, records honest timings, and generates a self-contained HTML dashboard.
 
 ## Quick start

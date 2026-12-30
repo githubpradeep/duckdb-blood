@@ -31,6 +31,12 @@ See [INSTALL.md](INSTALL.md) for release/shipping notes.
 
 ### Side-by-side OLAP demo
 
+**Terminal demo — actual DuckDB CLI vs duckblood CLI output on the same CSV data and SQL (4/4 result sets matched):**
+
+![Terminal Arena — DuckDB CLI vs duckblood CLI](examples/olap_arena/media/terminal_demo.gif)
+
+[Full terminal MP4](examples/olap_arena/media/terminal_demo.mp4) · [Dashboard video MP4](examples/olap_arena/media/olap_arena_demo.mp4) · [Terminal poster](examples/olap_arena/media/terminal_demo_poster.png)
+
 A self-contained visual dashboard compares DuckDB and duckblood on identical deterministic CSV data and SQL, verifies matching results, and records honest timings:
 
 ```sh
