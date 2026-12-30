@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OLAP Arena — DuckDB vs duckblood</title>
+<style>
+  :root {
+    --bg: #070b16;
+    --panel: rgba(15, 23, 42, 0.82);
+    --panel-2: rgba(11, 17, 32, 0.92);
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #e5edf8;
+    --muted: #93a4bd;
+    --duckdb: #ffd43b;
+    --duckdb-soft: rgba(255, 212, 59, 0.14);
+    --blood: #ff5c7a;
+    --blood-soft: rgba(255, 92, 122, 0.14);
+    --good: #3ddc97;
+    --bad: #ff6b6b;
+    --accent: #62d9ff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(circle at 12% 8%, rgba(98, 217, 255, 0.13), transparent 30rem),
+      radial-gradient(circle at 88% 12%, rgba(255, 92, 122, 0.13), transparent 34rem),
+      radial-gradient(circle at 50% 100%, rgba(255, 212, 59, 0.08), transparent 30rem),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .grid-bg {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+    background-size: 42px 42px;
+    mask-image: linear-gradient(to bottom, rgba(0,0,0,0.85), transparent 90%);
+    z-index: 0;
+  }
+  main, header, footer { position: relative; z-index: 1; }
+  .wrap { width: min(1180px, calc(100% - 36px)); margin: 0 auto; }
+  header { padding: 34px 0 18px; }
+  .topline { display: flex; justify-content: space-between; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+  .brand { display: flex; gap: 14px; align-items: center; }
+  .logo {
+    width: 48px; height: 48px; border-radius: 14px;
+    display: grid; place-items: center;
+    font-size: 25px; font-weight: 900;
+    background: linear-gradient(135deg, rgba(98,217,255,0.2), rgba(255,92,122,0.22));
+    border: 1px solid rgba(98,217,255,0.35);
+    box-shadow: 0 0 28px rgba(98,217,255,0.16);
+  }
+  h1 { margin: 0; font-size: clamp(27px, 4vw, 43px); letter-spacing: -0.035em; line-height: 1.05; }
+  h1 .vs { color: var(--muted); font-weight: 500; font-size: 0.68em; margin: 0 8px; }
+  h1 .duck { color: var(--duckdb); }
+  h1 .blood { color: var(--blood); }
+  .subtitle { margin: 8px 0 0; color: var(--muted); max-width: 720px; font-size: 15px; }
+  .stamp {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border); background: rgba(15,23,42,0.7);
+    padding: 8px 12px; border-radius: 999px; color: var(--muted);
+    font-size: 12px; font-family: var(--mono);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--good); box-shadow: 0 0 10px var(--good); }
+  .engines { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+  .engine-chip {
+    display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px;
+    border-radius: 10px; border: 1px solid var(--border); background: rgba(15,23,42,0.62);
+    font-size: 13px; color: var(--muted);
+  }
+  .engine-chip b { color: var(--text); font-weight: 650; }
+  .engine-chip.duck b { color: var(--duckdb); }
+  .engine-chip.blood b { color: var(--blood); }
+  .stats {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+    margin: 26px 0 28px;
+  }
+  .stat {
+    background: linear-gradient(180deg, rgba(18,28,48,0.9), rgba(10,16,30,0.9));
+    border: 1px solid var(--border); border-radius: 16px; padding: 17px 18px;
+    box-shadow: 0 12px 35px rgba(0,0,0,0.18);
+    position: relative; overflow: hidden;
+  }
+  .stat::after {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+    background: linear-gradient(var(--accent), transparent);
+    opacity: 0.75;
+  }
+  .stat .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; font-weight: 700; }
+  .stat .value { margin-top: 7px; font-size: clamp(22px, 2.7vw, 34px); font-weight: 800; letter-spacing: -0.03em; font-family: var(--mono); }
+  .stat .hint { margin-top: 4px; color: var(--muted); font-size: 12px; }
+  .good { color: var(--good); } .bad { color: var(--bad); }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 16px; flex-wrap: wrap; }
+  .toolbar h2 { margin: 0; font-size: 19px; letter-spacing: -0.02em; }
+  .toolbar .note { color: var(--muted); font-size: 12px; }
+  button.replay {
+    border: 1px solid rgba(98,217,255,0.4); background: rgba(98,217,255,0.1); color: var(--accent);
+    border-radius: 10px; padding: 8px 13px; font-family: var(--sans); font-weight: 700; cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+  button.replay:hover { transform: translateY(-1px); background: rgba(98,217,255,0.17); }
+  .query-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 18px;
+    margin-bottom: 18px; overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,0.23);
+    backdrop-filter: blur(10px);
+  }
+  .query-head {
+    padding: 16px 20px 13px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap;
+  }
+  .query-title { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 780; letter-spacing: -0.02em; }
+  .qnum {
+    font-family: var(--mono); font-size: 12px; color: var(--accent);
+    border: 1px solid rgba(98,217,255,0.32); background: rgba(98,217,255,0.08);
+    border-radius: 7px; padding: 2px 7px;
+  }
+  .query-blurb { color: var(--muted); font-size: 13px; margin-top: 5px; }
+  .match-badge {
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 800; letter-spacing: 0.03em;
+    border: 1px solid rgba(61,220,151,0.35); background: rgba(61,220,151,0.1); color: var(--good);
+  }
+  .match-badge.bad { border-color: rgba(255,107,107,0.4); background: rgba(255,107,107,0.1); color: var(--bad); }
+  .sql-block {
+    margin: 0; padding: 14px 20px; background: rgba(4,8,18,0.72);
+    border-bottom: 1px solid var(--border);
+    color: #cfe1ff; font-family: var(--mono); font-size: 12.5px;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.6;
+  }
+  .sql-block .kw { color: #ffb86c; }
+  .arena-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0; }
+  .engine-pane { padding: 16px 20px 18px; min-width: 0; }
+  .engine-pane + .engine-pane { border-left: 1px solid var(--border); }
+  .pane-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+  .pane-name { font-weight: 800; font-size: 14px; letter-spacing: 0.01em; }
+  .pane-name.duck { color: var(--duckdb); }
+  .pane-name.blood { color: var(--blood); }
+  .timing-big { font-family: var(--mono); font-weight: 800; font-size: clamp(18px, 2.2vw, 25px); letter-spacing: -0.03em; }
+  .pane-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .bar-track {
+    height: 9px; border-radius: 999px; background: rgba(148,163,184,0.12);
+    overflow: hidden; margin: 11px 0 13px; border: 1px solid rgba(148,163,184,0.09);
+  }
+  .bar-fill { height: 100%; width: 0%; border-radius: 999px; transition: width 1.15s cubic-bezier(.2,.75,.25,1); }
+  .bar-fill.duck { background: linear-gradient(90deg, #b8860b, var(--duckdb)); box-shadow: 0 0 12px rgba(255,212,59,0.28); }
+  .bar-fill.blood { background: linear-gradient(90deg, #a8103c, var(--blood)); box-shadow: 0 0 12px rgba(255,92,122,0.28); }
+  .result-table-wrap { border: 1px solid var(--border); border-radius: 10px; overflow: auto; max-height: 240px; background: rgba(4,8,18,0.44); }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 11.5px; }
+  th, td { text-align: left; padding: 6px 9px; border-bottom: 1px solid rgba(148,163,184,0.09); white-space: nowrap; }
+  th { position: sticky; top: 0; background: #0d1527; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-size: 10px; z-index: 1; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { text-align: right; color: #dbeafe; }
+  .speedup-strip {
+    display: flex; align-items: center; justify-content: center; gap: 12px;
+    padding: 10px 16px; border-top: 1px solid var(--border);
+    background: rgba(4,8,18,0.36); color: var(--muted); font-size: 12px;
+  }
+  .speedup-strip b { color: var(--text); font-family: var(--mono); font-size: 13px; }
+  .disclaimer {
+    margin: 24px 0 0; padding: 16px 18px; border-radius: 14px;
+    border: 1px solid rgba(255,212,59,0.22); background: rgba(255,212,59,0.055);
+    color: #d8e2f0; font-size: 13px;
+  }
+  .disclaimer strong { color: var(--duckdb); }
+  .matrix {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 24px;
+  }
+  .matrix-card {
+    border: 1px solid var(--border); border-radius: 16px; background: rgba(15,23,42,0.68); padding: 17px 18px;
+  }
+  .matrix-card h3 { margin: 0 0 10px; font-size: 14px; letter-spacing: 0.01em; }
+  .matrix-card ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+  .matrix-card li { margin: 5px 0; }
+  .matrix-card.good h3 { color: var(--good); }
+  .matrix-card.warn h3 { color: #ffcf70; }
+  footer { padding: 28px 0 40px; color: var(--muted); font-size: 12px; }
+  .footer-row { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 16px; }
+  @media (max-width: 820px) {
+    .stats { grid-template-columns: 1fr 1fr; }
+    .arena-grid, .matrix { grid-template-columns: 1fr; }
+    .engine-pane + .engine-pane { border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div class="grid-bg"></div>
+<header>
+  <div class="wrap">
+    <div class="topline">
+      <div class="brand">
+        <div class="logo">◈</div>
+        <div>
+          <h1><span class="duck">DuckDB</span><span class="vs">vs</span><span class="blood">duckblood</span></h1>
+          <p class="subtitle">Same deterministic CSV bytes. Same analytical SQL. Independently executed and result-verified side by side.</p>
+        </div>
+      </div>
+      <div class="stamp"><span class="dot"></span> verified run · <span id="generated"></span></div>
+    </div>
+    <div class="engines" id="engine-chips"></div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="stats" id="stats"></section>
+
+  <div class="toolbar">
+    <div>
+      <h2>OLAP Arena</h2>
+      <div class="note">Bars use log scale within each query pair so both engines stay visible. Lower is faster.</div>
+    </div>
+    <button class="replay" id="replay">▶ Replay timings</button>
+  </div>
+  <div id="queries"></div>
+
+  <div class="disclaimer">
+    <strong>What this demo proves:</strong> duckblood executes the same analytical SQL subset — joins, filters, grouping, aggregates, CTEs, subqueries and window functions — over identical input data and returns matching result rows.
+    <strong>What it does not claim:</strong> DuckDB is a mature vectorized C++ engine and is dramatically faster here. This is a correctness, portability and architecture showcase — not a performance-parity claim or production-readiness claim.
+  </div>
+
+  <section class="matrix">
+    <div class="matrix-card good">
+      <h3>Exercised in this demo</h3>
+      <ul>
+        <li>CSV ingestion of identical deterministic files</li>
+        <li>Hash / equality joins and multi-table joins</li>
+        <li>Filters, GROUP BY, COUNT / SUM / MIN / MAX</li>
+        <li>CTEs, scalar subquery, CASE expressions</li>
+        <li>Window RANK with PARTITION BY / ORDER BY</li>
+        <li>Ordered result-set equivalence verification</li>
+        <li>DuckDB-style execution through a Blood-native engine</li>
+      </ul>
+    </div>
+    <div class="matrix-card warn">
+      <h3>Not claimed / still pending</h3>
+      <ul>
+        <li>Performance parity with DuckDB</li>
+        <li>Full DuckDB SQL/function/catalog compatibility</li>
+        <li>DuckDB native file-format interoperability</li>
+        <li>Extension ecosystem and production hardening</li>
+        <li>Bind-once prepared-plan performance</li>
+        <li>Large-scale parallel execution</li>
+      </ul>
+    </div>
+  </section>
+</main>
+<footer>
+  <div class="wrap footer-row">
+    <div id="methodology"></div>
+    <div>OLAP Arena · generated by <code>examples/olap_arena/run_demo.py</code></div>
+  </div>
+</footer>
+
+<script id="arena-data" type="application/json">__RESULTS_JSON__</script>
+<script>
+const data = JSON.parse(document.getElementById("arena-data").textContent);
+
+const fmtTime = (s) => {
+  if (s >= 1) return s.toFixed(3) + "s";
+  if (s >= 0.01) return s.toFixed(4) + "s";
+  return s.toFixed(5) + "s";
+};
+const fmtInt = (n) => new Intl.NumberFormat("en-US").format(n);
+const el = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+document.getElementById("generated").textContent = data.generated_at.replace("T", " ").replace("+00:00", " UTC");
+
+const chips = document.getElementById("engine-chips");
+const duckChip = el("div", "engine-chip duck");
+duckChip.innerHTML = `<b>DuckDB</b> v${data.engines.duckdb.version}`;
+const bloodChip = el("div", "engine-chip blood");
+bloodChip.innerHTML = `<b>duckblood</b> v${data.engines.duckblood.version} · Blood engine`;
+const dataChip = el("div", "engine-chip");
+dataChip.innerHTML = `<b>Dataset</b> ${fmtInt(data.dataset.rows)} sales · 5,000 customers · 500 products · 5 regions`;
+chips.append(duckChip, bloodChip, dataChip);
+
+const s = data.summary;
+const stats = document.getElementById("stats");
+const statDefs = [
+  { label: "Result sets matched", value: `${s.matched}/${s.total}`, cls: s.all_match ? "good" : "bad", hint: "exact ordered row comparison" },
+  { label: "DuckDB total", value: fmtTime(s.total_duckdb_seconds), hint: `best of ${data.methodology.duckdb_runs} runs` },
+  { label: "duckblood total", value: fmtTime(s.total_duckblood_seconds), hint: "CLI + prebuilt DBLD9 database" },
+  { label: "Geomean speed gap", value: `${s.geomean_speedup.toFixed(1)}×`, hint: "DuckDB faster in this run" },
+];
+for (const d of statDefs) {
+  const card = el("div", "stat");
+  card.append(el("div", "label", d.label));
+  const v = el("div", "value" + (d.cls ? " " + d.cls : ""), d.value);
+  card.append(v, el("div", "hint", d.hint));
+  stats.append(card);
+}
+
+const queriesRoot = document.getElementById("queries");
+const barNodes = [];
+
+function makeTable(result) {
+  const wrap = el("div", "result-table-wrap");
+  const table = el("table");
+  const thead = el("thead");
+  const trh = el("tr");
+  for (const col of result.columns) trh.append(el("th", "", col));
+  thead.append(trh);
+  const tbody = el("tbody");
+  const numeric = /^-?\d+(\.\d+)?$/;
+  for (const row of result.rows) {
+    const tr = el("tr");
+    for (const cell of row) tr.append(el("td", numeric.test(cell) ? "num" : "", cell));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  return wrap;
+}
+
+for (let i = 0; i < data.queries.length; i++) {
+  const q = data.queries[i];
+  const card = el("article", "query-card");
+
+  const head = el("div", "query-head");
+  const left = el("div");
+  const title = el("div", "query-title");
+  title.append(el("span", "qnum", "Q" + (i + 1)), el("span", "", q.title));
+  left.append(title, el("div", "query-blurb", q.blurb));
+  head.append(left, el("span", "match-badge" + (q.match ? "" : " bad"), q.match ? "✓ RESULT SETS MATCH" : "✗ MISMATCH"));
+  card.append(head);
+
+  const sql = el("pre", "sql-block", q.sql);
+  card.append(sql);
+
+  const grid = el("div", "arena-grid");
+  const minT = Math.min(q.duckdb.seconds, q.duckblood.seconds);
+  const maxT = Math.max(q.duckdb.seconds, q.duckblood.seconds);
+  const logMin = Math.log10(Math.max(minT, 1e-9));
+  const logMax = Math.log10(Math.max(maxT, 1e-9));
+  const widthFor = (seconds) => {
+    if (logMax <= logMin + 1e-9) return 100;
+    const frac = (Math.log10(Math.max(seconds, 1e-9)) - logMin) / (logMax - logMin);
+    return 20 + frac * 80;
+  };
+
+  for (const [key, engineClass, engineLabel] of [["duckdb", "duck", "DuckDB"], ["duckblood", "blood", "duckblood"]]) {
+    const r = q[key];
+    const pane = el("div", "engine-pane");
+    const ph = el("div", "pane-head");
+    const leftHead = el("div");
+    leftHead.append(el("div", "pane-name " + engineClass, engineLabel));
+    leftHead.append(el("div", "pane-meta", `${r.row_count} row${r.row_count === 1 ? "" : "s"} returned`));
+    ph.append(leftHead, el("div", "timing-big", fmtTime(r.seconds)));
+    pane.append(ph);
+    const track = el("div", "bar-track");
+    const fill = el("div", "bar-fill " + engineClass);
+    fill.dataset.width = widthFor(r.seconds).toFixed(1) + "%";
+    track.append(fill);
+    barNodes.push(fill);
+    pane.append(track, makeTable(r));
+    grid.append(pane);
+  }
+  card.append(grid);
+
+  const strip = el("div", "speedup-strip");
+  strip.innerHTML = `Same answer ✓ &nbsp;·&nbsp; DuckDB is <b>${q.speedup.toFixed(1)}×</b> faster on this query in this run`;
+  card.append(strip);
+  queriesRoot.append(card);
+}
+
+function animateBars() {
+  for (const fill of barNodes) fill.style.width = "0%";
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      for (const fill of barNodes) fill.style.width = fill.dataset.width;
+    });
+  });
+}
+document.getElementById("replay").addEventListener("click", animateBars);
+animateBars();
+
+const m = data.methodology;
+document.getElementById("methodology").textContent =
+  `Method: DuckDB in-process query execution (best of ${m.duckdb_runs} after warm-up); ` +
+  `duckblood CLI against prebuilt DBLD9 database (best of ${m.duckblood_runs}, includes process startup). ` +
+  `Dataset: ${fmtInt(data.dataset.rows)} deterministic CSV sales rows; results compared as ordered normalized cell strings.`;
+</script>
+</body>
+</html>

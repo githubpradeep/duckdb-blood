@@ -1,0 +1,90 @@
+namespace duckblood.default_value_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "column defaults on insert update merge metadata alter and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dv(id INTEGER DEFAULT 7, a INTEGER DEFAULT 1+1, b VARCHAR DEFAULT 'x'); INSERT INTO dv (id) VALUES (10); INSERT INTO dv DEFAULT VALUES; INSERT INTO dv VALUES (DEFAULT, DEFAULT, 'y'), (11, 5, DEFAULT); INSERT INTO dv (a, b) VALUES (9, 'z'); INSERT INTO dv (b) SELECT 'q'; UPDATE dv SET a = DEFAULT WHERE id = 10;")?
+    let rows = q(mut s, "SELECT id, a, b FROM dv ORDER BY id, b")?
+    assert rows.rows() == 6
+    assert row_str(rows, 0) == "7|2|q" && row_str(rows, 1) == "7|2|x" && row_str(rows, 2) == "7|2|y"
+    assert row_str(rows, 3) == "7|9|z" && row_str(rows, 4) == "10|2|x" && row_str(rows, 5) == "11|5|x"
+    let _ = exec_script(mut s, "MERGE INTO dv USING (VALUES (10)) src(id) USING (id) WHEN MATCHED THEN UPDATE SET b = DEFAULT; MERGE INTO dv USING (VALUES (12)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, DEFAULT, DEFAULT);")?
+    assert row_str(q(mut s, "SELECT id, a, b FROM dv WHERE id = 10")?, 0) == "10|2|x"
+    assert row_str(q(mut s, "SELECT id, a, b FROM dv WHERE id = 12")?, 0) == "12|2|x"
+    let _ = exec_script(mut s, "CREATE TABLE dm1(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4); MERGE INTO dm1 USING (VALUES (1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT DEFAULT VALUES; CREATE TABLE dm2(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4); MERGE INTO dm2 USING (VALUES (1)) src(id) ON dm2.id = src.id WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id); CREATE TABLE dm3(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4); MERGE INTO dm3 USING (VALUES (1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT BY NAME;")?
+    assert row_str(q(mut s, "SELECT id, a, b FROM dm1")?, 0) == "NULL|3|4"
+    assert row_str(q(mut s, "SELECT id, a, b FROM dm2")?, 0) == "1|3|4"
+    assert row_str(q(mut s, "SELECT id, a, b FROM dm3")?, 0) == "1|3|4"
+    let _ = exec_script(mut s, "CREATE SEQUENCE dsq; CREATE TABLE ds(a INTEGER DEFAULT nextval('dsq'), b INTEGER); INSERT INTO ds (b) VALUES (2), (4), (6); UPDATE ds SET a = DEFAULT WHERE b = 2;")?
+    let dsr = q(mut s, "SELECT a, b FROM ds ORDER BY a")?
+    assert dsr.rows() == 3 && row_str(dsr, 0) == "2|4" && row_str(dsr, 1) == "3|6" && row_str(dsr, 2) == "4|2"
+    assert row_str(q(mut s, "SELECT column_name, column_default FROM duckdb_columns WHERE table_name = 'dv' ORDER BY column_index")?, 1) == "a|1+1"
+    let _ = exec_script(mut s, "ALTER TABLE dv ADD COLUMN c INTEGER DEFAULT 42; INSERT INTO dv (id) VALUES (20);")?
+    assert row_str(q(mut s, "SELECT c FROM dv WHERE id = 10")?, 0) == "42"
+    assert row_str(q(mut s, "SELECT c FROM dv WHERE id = 20")?, 0) == "42"
+    let _ = exec_script(mut s, "CREATE TABLE dvf(id INTEGER, a INTEGER DEFAULT 8); INSERT INTO dvf (id, a) VALUES (1, 2), (2, 3); UPDATE dvf SET a = DEFAULT FROM (VALUES (1)) src(id) WHERE dvf.id = src.id;")?
+    let dff = q(mut s, "SELECT id, a FROM dvf ORDER BY id")?
+    assert dff.rows() == 2 && row_str(dff, 0) == "1|8" && row_str(dff, 1) == "2|3"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/defaults.dbld")?
+        let loaded = duckblood.persist.load_database("/defaults.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "INSERT INTO dv (id) VALUES (30); INSERT INTO ds (b) VALUES (8);")?
+        assert row_str(q(mut s2, "SELECT a, b, c FROM dv WHERE id = 30")?, 0) == "2|x|42"
+        assert row_str(q(mut s2, "SELECT a, b FROM ds WHERE b = 8")?, 0) == "5|8"
+    }
+}
+
+test "column default validation null override and errors" {
+    let s = duckblood.executor.Session.new()
+    assert expect_error(mut s, "CREATE TABLE bad1(a INTEGER DEFAULT (SELECT 42), b INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE bad2(a INTEGER DEFAULT SUM(42), b INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE bad3(a INTEGER DEFAULT row_number() OVER (), b INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE bad4(a INTEGER DEFAULT b+1, b INTEGER)")
+    let _ = exec_script(mut s, "CREATE TABLE dn(a INTEGER DEFAULT 5, b INTEGER NOT NULL DEFAULT 8); INSERT INTO dn (b) VALUES (1); INSERT INTO dn (a, b) VALUES (NULL, 2);")?
+    let r = q(mut s, "SELECT a, b FROM dn ORDER BY b")?
+    assert r.rows() == 2 && row_str(r, 0) == "5|1" && row_str(r, 1) == "NULL|2"
+    assert expect_error(mut s, "CREATE TABLE dnn(a INTEGER NOT NULL DEFAULT 1); INSERT INTO dnn (a) VALUES (NULL)")
+    assert expect_error(mut s, "CREATE TABLE dx(a INTEGER DEFAULT 1); INSERT INTO dx (a) DEFAULT VALUES")
+    let _ = exec_script(mut s, "PREPARE pd AS INSERT INTO dn (b) VALUES ($1); EXECUTE pd(9);")?
+    assert row_str(q(mut s, "SELECT a, b FROM dn WHERE b = 9")?, 0) == "5|9"
+}

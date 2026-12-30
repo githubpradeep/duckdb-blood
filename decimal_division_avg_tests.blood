@@ -1,0 +1,65 @@
+namespace duckblood.decimal_division_avg_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "decimal_division exact scale inference ties and errors" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1)), typeof(decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1))), decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 0), decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 10), decimal_division(1::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(3::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(5::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(7::DECIMAL(2,0), 8::DECIMAL(1,0), 2)")?
+    assert r.rows() == 1
+    assert row_str(r, 0) == "3.5257143|DECIMAL(10,7)|4|3.5257142857|0.12|0.38|0.62|0.88"
+    let neg = q(mut s, "SELECT decimal_division(-1::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(3::DECIMAL(2,0), -8::DECIMAL(1,0), 2), decimal_division(-5::DECIMAL(2,0), -8::DECIMAL(1,0), 2), decimal_division(-7::DECIMAL(2,0), 8::DECIMAL(1,0), 2)")?
+    assert neg.rows() == 1 && row_str(neg, 0) == "-0.12|-0.38|0.62|-0.88"
+    let scales = q(mut s, "SELECT typeof(decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 2)), decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 2), typeof(decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 10))")?
+    assert scales.rows() == 1 && row_str(scales, 0) == "DECIMAL(5,2)|3.53|DECIMAL(13,10)"
+    assert expect_error(mut s, "SELECT decimal_division(1.00::DECIMAL(5,2), 0.00::DECIMAL(5,2))")
+    assert expect_error(mut s, "SELECT decimal_division(9.99::DECIMAL(3,2), 0.1::DECIMAL(1,1), 0)")
+    assert expect_error(mut s, "SELECT decimal_division(1.0::DECIMAL(4,1), 3.0::DECIMAL(4,1), -1)")
+}
+
+test "decimal_average exact averaging named arguments and HugeInt SUM" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE prices(v DECIMAL(10,2)); INSERT INTO prices VALUES (10.00),(20.00),(NULL); CREATE TABLE odd_dec(v DECIMAL(5,0)); INSERT INTO odd_dec VALUES (3),(4); CREATE TABLE even_dec(v DECIMAL(5,0)); INSERT INTO even_dec VALUES (2),(3); CREATE TABLE null_dec(v DECIMAL(5,0)); INSERT INTO null_dec VALUES (NULL); CREATE TABLE high_dec(v DECIMAL(18,17)); INSERT INTO high_dec VALUES (0.10000000000000000),(0.20000000000000000),(0.30000000000000000);")?
+    let avg = q(mut s, "SELECT decimal_average(v), typeof(decimal_average(v)) FROM prices")?
+    assert avg.rows() == 1 && row_str(avg, 0) == "15.00|DECIMAL(10,2)"
+    let rounding = q(mut s, "SELECT (SELECT decimal_average(v) FROM odd_dec), (SELECT decimal_average(v) FROM even_dec), (SELECT decimal_average(v) FROM null_dec), (SELECT decimal_average(v) FROM high_dec), (SELECT decimal_average(v) FROM prices WHERE v > 1000)")?
+    assert rounding.rows() == 1 && row_str(rounding, 0) == "4|2|NULL|0.20000000000000000|NULL"
+    let named = q(mut s, "SELECT avg(x := 1.5::DECIMAL(4,1)), sum(arg := 2.5), sum(arg := i::HUGEINT), avg(i) FROM range(3) t(i)")?
+    assert named.rows() == 1 && row_str(named, 0) == "1.5|7.5|3|1.0"
+}

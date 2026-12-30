@@ -1,0 +1,4 @@
+name,age,score,active
+ann,30,9.5,true
+bob,25,,false
+"cy, jr",40,7.0,true

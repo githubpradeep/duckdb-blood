@@ -1,0 +1,121 @@
+namespace duckblood.stat_aggregate_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "median quantile_cont and quantile_disc aggregate and window forms" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT median(v), quantile_cont(v, 0.25), quantile_cont(v, 0.5), quantile_cont(v, 0.75), quantile_cont(v, 0.0), quantile_cont(v, 1.0), quantile_cont(v, -0.25), quantile_disc(v, 0.25), quantile_disc(v, -0.5) FROM (VALUES (1),(4),(2),(3)) t(v)")?
+    assert row_str(r, 0) == "2.5|1.75|2.5|3.25|1.0|4.0|3.25|1|3"
+    let empty = q(mut s, "SELECT median(v), quantile_cont(v, 0.5), quantile_disc(v, 0.5), median(1), quantile_cont(42, 0.5), quantile_disc(42, 0.5) FROM (VALUES (CAST(NULL AS INTEGER))) t(v) WHERE false")?
+    assert row_str(empty, 0) == "NULL|NULL|NULL|NULL|NULL|NULL"
+    let consts = q(mut s, "SELECT median(1), quantile_cont(42, 0.5), quantile_disc(42, 0.5), median(NULL), quantile_cont(NULL, 0.5), quantile_disc(NULL, 0.5)")?
+    assert row_str(consts, 0) == "1.0|42.0|42|NULL|NULL|NULL"
+    let typ = q(mut s, "SELECT median(s), quantile_disc(s, 0.5), quantile_disc(d, 0.5), quantile_disc(ts, 0.5) FROM (VALUES ('c', DATE '2024-01-03', TIMESTAMP '2024-01-03 12:00:00'), ('a', DATE '2024-01-01', TIMESTAMP '2024-01-01 12:00:00'), ('b', DATE '2024-01-02', TIMESTAMP '2024-01-02 12:00:00')) t(s, d, ts)")?
+    assert row_str(typ, 0) == "b|b|2024-01-02|2024-01-02 12:00:00"
+    let w = q(mut s, "SELECT v, median(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), quantile_cont(v, 0.5) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), quantile_disc(v, 1.0) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2),(4),(8)) t(v) ORDER BY v")?
+    assert row_str(w, 0) == "1|1.0|1.0|1"
+    assert row_str(w, 1) == "2|1.5|1.5|2"
+    assert row_str(w, 2) == "4|3.0|3.0|4"
+    assert row_str(w, 3) == "8|6.0|6.0|8"
+    assert expect_error(mut s, "SELECT quantile_cont(v, 1.1) FROM (VALUES (1)) t(v)")
+    assert expect_error(mut s, "SELECT quantile_cont(v, -1.1) FROM (VALUES (1)) t(v)")
+    assert expect_error(mut s, "SELECT quantile_cont(1, NULL)")
+    assert expect_error(mut s, "SELECT quantile_cont(1)")
+    assert expect_error(mut s, "SELECT quantile_disc(1, 0.5, 2)")
+    assert expect_error(mut s, "SELECT quantile_cont(s, 0.5) FROM (VALUES ('a')) t(s)")
+    let _ = exec_script(mut s, "CREATE TABLE qp(v INTEGER, q INTEGER); INSERT INTO qp VALUES (1, 1);")?
+    assert expect_error(mut s, "SELECT quantile_cont(v, q) FROM qp")
+    assert expect_error(mut s, "SELECT quantile_cont(v, q) OVER () FROM qp")
+}
+
+test "mode any_value product bit aggregates and windows" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ag(g INTEGER, v INTEGER, s VARCHAR); INSERT INTO ag VALUES (1,3,'b'),(1,7,'a'),(1,3,'b'),(1,NULL,NULL),(2,15,'z'),(2,31,'z');")?
+    let r = q(mut s, "SELECT g, mode(v), mode(s), any_value(v), any_value(s), product(v) FROM ag GROUP BY g ORDER BY g")?
+    assert row_str(r, 0) == "1|3|b|3|b|63.0"
+    assert row_str(r, 1) == "2|15|z|15|z|465.0"
+    let n = q(mut s, "SELECT any_value(v), mode(v), product(v) FROM (VALUES (NULL),(2),(3)) t(v)")?
+    assert row_str(n, 0) == "2|2|6.0"
+    let e = q(mut s, "SELECT mode(v), any_value(v), product(v), bit_and(v), bit_or(v), bit_xor(v) FROM ag WHERE false")?
+    assert row_str(e, 0) == "NULL|NULL|NULL|NULL|NULL|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE bits(i INTEGER); INSERT INTO bits VALUES (3),(7),(15),(31),(3),(15);")?
+    let b = q(mut s, "SELECT bit_and(i), bit_and(DISTINCT i), bit_or(i), bit_or(1), bit_xor(i), bit_xor(DISTINCT i), bit_xor(1) FROM bits")?
+    assert row_str(b, 0) == "3|3|31|1|24|20|0"
+    let w = q(mut s, "SELECT v, mode(v) OVER (ORDER BY v ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), any_value(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), product(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), bit_or(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(3),(3),(2)) t(v) ORDER BY v")?
+    assert row_str(w, 0) == "1|1|1|1.0|1"
+    assert row_str(w, 1) == "2|1|1|2.0|3"
+    assert row_str(w, 2) == "3|1|2|6.0|3"
+    assert row_str(w, 3) == "3|3|3|9.0|3"
+    let sv = q(mut s, "SELECT v, any_value(v ORDER BY v DESC) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(5),(2)) t(v) ORDER BY v")?
+    assert row_str(sv, 0) == "1|1"
+    assert expect_error(mut s, "SELECT bit_and()")
+    assert expect_error(mut s, "SELECT bit_or(1,2)")
+    assert expect_error(mut s, "SELECT bit_xor(s) FROM ag")
+    assert expect_error(mut s, "SELECT product(s) FROM ag")
+    assert expect_error(mut s, "SELECT mode()")
+    assert expect_error(mut s, "SELECT any_value()")
+}
+
+test "stddev and variance sample population aliases and windows" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT stddev_pop(v), stddev_samp(v), var_pop(v), var_samp(v) FROM (VALUES (1),(3),(5)) t(v)")?
+    assert row_str(r, 0) == "1.632993161855452|2.0|2.6666666666666665|4.0"
+    let same = q(mut s, "SELECT stddev(v), variance(v) FROM (VALUES (2),(4),(4),(4),(5),(5),(7),(9)) t(v)")?
+    assert row_str(same, 0) == "2.138089935299395|4.571428571428571"
+    let pop = q(mut s, "SELECT stddev_pop(v), stddev_samp(v), var_pop(v), var_samp(v) FROM (VALUES (2),(4),(4),(4),(5),(5),(7),(9)) t(v)")?
+    assert row_str(pop, 0) == "2.0|2.138089935299395|4.0|4.571428571428571"
+    let one = q(mut s, "SELECT stddev_pop(1), stddev_samp(1), var_pop(1), var_samp(1), stddev_pop(NULL), stddev(NULL)")?
+    assert row_str(one, 0) == "0.0|NULL|0.0|NULL|NULL|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE st(g INTEGER, v DOUBLE); INSERT INTO st VALUES (1,1),(1,3),(1,5),(2,10),(2,10),(3,NULL);")?
+    let w = q(mut s, "SELECT g, stddev_pop(v) OVER (PARTITION BY g), var_samp(v) OVER (PARTITION BY g) FROM st ORDER BY g, v NULLS LAST")?
+    assert row_str(w, 0) == "1|1.632993161855452|4.0"
+    assert row_str(w, 3) == "2|0.0|0.0"
+    assert row_str(w, 5) == "3|NULL|NULL"
+    let g = q(mut s, "SELECT g, stddev_samp(v), var_pop(v), min(v) FROM st GROUP BY g ORDER BY g")?
+    assert row_str(g, 0) == "1|2.0|2.6666666666666665|1.0"
+    assert row_str(g, 1) == "2|0.0|0.0|10.0"
+    assert row_str(g, 2) == "3|NULL|NULL|NULL"
+    let inf = q(mut s, "SELECT stddev(v), var_samp(v), var_pop(v) FROM (VALUES (1e301),(-1e301)) t(v)")?
+    assert row_str(inf, 0) == "inf|inf|inf"
+    let nan = q(mut s, "SELECT stddev(v), var_samp(v), var_pop(v) FROM (VALUES (1.0/0.0),(2.0)) t(v)")?
+    assert row_str(nan, 0) == "NaN|NaN|NaN"
+    assert expect_error(mut s, "SELECT stddev(s) FROM (VALUES ('a')) t(s)")
+    assert expect_error(mut s, "SELECT var_pop()")
+}

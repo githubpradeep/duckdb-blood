@@ -1,0 +1,111 @@
+namespace duckblood.json_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "JSON validation type extraction paths and arrow operators" {
+    let s = duckblood.executor.Session.new()
+    let valid = q(mut s, "SELECT json_valid('{\"a\":1}') AS a, json_valid('{bad}') AS b, json_valid('[1,2,]') AS c, json_valid('{\"x\":01}') AS d, json_valid('{\"x\":-0.1e+2}') AS e, json_valid('{\"bla\": inf}') AS f, json_valid('NaN') AS g")?
+    assert row_str(valid, 0) == "true|false|true|false|true|true|true"
+    let types = q(mut s, "SELECT json_type('{\"a\":1}') AS o, json_type('[1,2]') AS a, json_type('\"x\"') AS s, json_type('42') AS u, json_type('-4') AS i, json_type('1.5e2') AS d, json_type('true') AS b, json_type('null') AS n, json_type('NaN') AS nan")?
+    assert row_str(types, 0) == "OBJECT|ARRAY|VARCHAR|UBIGINT|BIGINT|DOUBLE|BOOLEAN|NULL|DOUBLE"
+    let ext = q(mut s, "SELECT json_extract('{\"a\":2,\"c\":[4,5,{\"f\":7}]}', '$.c[2].f') AS f, json_extract('{\"foo\": null}', '$.foo') AS jnull, json_extract('{\"foo\": null}', '$.bar') AS missing, json_extract_string('{\"s\":\"duck\",\"n\":42,\"z\":null,\"a\":[1,2]}', '$.s') AS s, json_extract_string('{\"z\":null}', '$.z') IS NULL AS zn, json_extract_string('{\"a\":[1,2]}', '$.a') AS arr")?
+    assert row_str(ext, 0) == "7|null|NULL|duck|true|[1,2]"
+    let paths = q(mut s, "SELECT json_extract('{\"my_field\": {\"my_nested_field\": [\"goose\", \"duck\"]}}', '/my_field/my_nested_field/1') AS p, json_extract('[1,2]', '$[1]') AS idx, json_extract('[1,2]', '$[#-1]') AS last, json_extract('[1,2]', '$[-2]') AS neg, json_extract('[1,2]', '$[1234567890123456789]') AS huge, json_extract('[[1,2]]', '$[0][1]') AS nested, json_extract('{\"a\":1}', '') AS root")?
+    assert row_str(paths, 0) == "\"duck\"|2|2|1|NULL|2|{\"a\":1}"
+    let arrows = q(mut s, "SELECT '{\"my_field\": {\"my_nested_field\": [\"goose\", \"duck\"]}}'->'my_field'->'my_nested_field'->>1 AS chain, ('{\"a\":1}'::JSON)->>'a' AS casted, json('{\"a\":2}')->>'a' AS jfn, json_structure('{\"duck\":\"goose\"}'->'duck') AS st")?
+    assert row_str(arrows, 0) == "duck|1|2|\"VARCHAR\""
+    let multi = q(mut s, "SELECT json_extract('{\"a\":2,\"c\":[4,5]}', ['$.c','$.a']) AS j, json_extract_string('{\"s\":\"duck\",\"n\":42,\"z\":null,\"a\":[1,2]}', ['$.s','$.n','$.z','$.a','$.missing']) AS s, json_exists('{\"duck\": null}', ['$.duck','$.goose']) AS e, json_type('{\"a\":1}', ['a','b']) AS t")?
+    assert row_str(multi, 0) == "[[4,5], 2]|[duck, 42, NULL, [1,2], NULL]|[true, false]|[UBIGINT, NULL]"
+    let wild = q(mut s, "SELECT json_extract('[{\"duck\":42},{\"duck\":43}]', '$[*].duck') AS a, json_extract('{\"duck\":42,\"goose\":43}', '$.*') AS b, json_extract('[{\"duck\":42},{\"duck\":43}]', '$.*') AS c")?
+    assert row_str(wild, 0) == "[42,43]|[42,43]|[]"
+    assert expect_error(mut s, "SELECT json_extract('not json', '$')")
+    assert expect_error(mut s, "SELECT json_extract('{\"a\":1}', '$$duck')")
+    assert expect_error(mut s, "SELECT json_extract('[1,2]', '$[12345678901234567890]')")
+}
+
+test "JSON creation functions keys length normalize and table persistence" {
+    let s = duckblood.executor.Session.new()
+    let create = q(mut s, "SELECT json_object('n', 42, 's', 'hi', 'b', true, 'arr', [1,2], 'nul', NULL) AS o, json_array(1, 'x', NULL) AS a, to_json({'a':1,'b':[2,3]}) AS t, json_quote({'n':42}) AS q")?
+    assert row_str(create, 0) == "{\"n\":42,\"s\":\"hi\",\"b\":true,\"arr\":[1,2],\"nul\":null}|[1,\"x\",null]|{\"a\":1,\"b\":[2,3]}|{\"n\":42}"
+    let misc = q(mut s, "SELECT json_normalize('{\"b\":{\"z\":1,\"a\":2},\"a\":3}') AS n, json_keys('{\"duck\":42,\"goose\":43}') AS k, json_keys('{\"duck\": {\"key1\": 42}, \"goose\": {\"key1\": 42, \"key2\": 43}}', '$.*') AS kw, json_array_length('[1,2,3,4]') AS l1, json_array_length('{\"one\":[1,2,3]}', '$.one') AS l2, json_array_length('[1,2,3,4]', ['$[2]','$[1]','$']) AS l3, json_exists('{\"duck\": null}', '$.duck') AS e1, json_exists('{\"duck\": null}', '$.goose') AS e2, json_type('{\"str\":\"quack\"}', 'str') AS ty")?
+    assert row_str(misc, 0) == "{\"a\":3,\"b\":{\"a\":2,\"z\":1}}|[duck, goose]|[[key1], [key1, key2]]|4|3|[0, 0, 4]|true|false|VARCHAR"
+    let _ = exec_script(mut s, "CREATE TABLE docs (id BIGINT, j JSON); INSERT INTO docs VALUES (1, '{\"a\":10,\"name\":\"ann\"}'), (2, '{\"a\":20,\"name\":\"bob\"}'), (3, NULL);")?
+    let rows = q(mut s, "SELECT id, j, json_valid(j), json_extract(j, '$.a'), j->>'name' FROM docs ORDER BY id")?
+    assert rows.rows() == 3
+    assert row_str(rows, 0) == "1|{\"a\":10,\"name\":\"ann\"}|true|10|ann"
+    assert row_str(rows, 1) == "2|{\"a\":20,\"name\":\"bob\"}|true|20|bob"
+    assert row_str(rows, 2) == "3|NULL|NULL|NULL|NULL"
+    let filtered = q(mut s, "SELECT COUNT(*) FROM docs WHERE json_extract(j, '$.a') = '20'")?
+    assert row_str(filtered, 0) == "1"
+    let _ = exec_script(mut s, "UPDATE docs SET j = '{\"a\":99,\"name\":\"zoe\"}' WHERE id = 1;")?
+    let upd = q(mut s, "SELECT j->>'name' FROM docs WHERE id = 1")?
+    assert row_str(upd, 0) == "zoe"
+    provide { std.sys.MemFs } {
+        let path = "/json_docs.dbld"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let loaded = duckblood.persist.recover_database(path)?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let r2 = q(mut s2, "SELECT id, json_extract_string(j, '$.name') FROM docs ORDER BY id")?
+        assert row_str(r2, 0) == "1|zoe"
+        assert row_str(r2, 1) == "2|bob"
+        assert row_str(r2, 2) == "3|NULL"
+    }
+}
+
+test "JSON parser escapes unicode quoted keys and error cases" {
+    let s = duckblood.executor.Session.new()
+    let esc = q(mut s, "SELECT json_valid('\"hello\\nworld\"') AS ok, json_valid('\" \\q \"') AS bad, json_valid('\" \\uab \"') AS short, json_valid('\" \\uabcd \"') AS uni, json_extract_string('{\"a.b\":1,\"c\":2}', '$.\"a.b\"') AS qk, json_extract('{\"a.b\":1}', '$.\"missing\"') AS miss")?
+    assert row_str(esc, 0) == "true|false|false|true|1|NULL"
+    let trailing = q(mut s, "SELECT json_extract('[1,2,3]', '$[#]') AS a, json_extract('[1,2,3]', '$[#-0]') AS b, json_extract('{\"a\":1,\"a\":2}', '$.\"a\"') AS dup, json_extract('{\"\":7}', '$.\"\"') AS empty")?
+    assert row_str(trailing, 0) == "NULL|NULL|1|7"
+    assert expect_error(mut s, "SELECT json_object('a')")
+    assert expect_error(mut s, "SELECT json_object(NULL, 1)")
+    assert expect_error(mut s, "SELECT json_extract('{\"a\":1}', '$[]')")
+    assert expect_error(mut s, "SELECT json_extract('{\"a\":1}', '$.a..')")
+    assert expect_error(mut s, "SELECT json_extract('[1,2]', '$[')")
+    assert expect_error(mut s, "SELECT json_object('a', 1, 'b')")
+}

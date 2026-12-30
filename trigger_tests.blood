@@ -1,0 +1,252 @@
+namespace duckblood.trigger_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "statement triggers timing ordering transition tables and update-of" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE target(id INTEGER, val INTEGER); CREATE TABLE log(seq INTEGER, label VARCHAR); CREATE SEQUENCE log_seq; CREATE TRIGGER bi BEFORE INSERT ON target FOR EACH STATEMENT INSERT INTO log VALUES (nextval('log_seq'), 'before'); CREATE TRIGGER ai AFTER INSERT ON target FOR EACH STATEMENT INSERT INTO log VALUES (nextval('log_seq'), 'after'); INSERT INTO target VALUES (1, 10);")?
+    let l = q(mut s, "SELECT seq, label FROM log ORDER BY seq")?
+    assert l.rows() == 2
+    assert row_str(l, 0) == "1|before" && row_str(l, 1) == "2|after"
+    let _ = exec_script(mut s, "CREATE TABLE st(id INTEGER); INSERT INTO st VALUES (1); CREATE TABLE sl(phase VARCHAR, cnt INTEGER); CREATE TRIGGER sb BEFORE INSERT ON st FOR EACH STATEMENT INSERT INTO sl SELECT 'before', COUNT(*) FROM st; CREATE TRIGGER sa AFTER INSERT ON st FOR EACH STATEMENT INSERT INTO sl SELECT 'after', COUNT(*) FROM st; INSERT INTO st VALUES (2);")?
+    let sl = q(mut s, "SELECT phase, cnt FROM sl ORDER BY phase")?
+    assert row_str(sl, 0) == "after|2" && row_str(sl, 1) == "before|1"
+    let _ = exec_script(mut s, "CREATE TABLE upd(id INTEGER, val INTEGER); INSERT INTO upd VALUES (1, 10); CREATE TABLE upd_log(phase VARCHAR, val INTEGER); CREATE TRIGGER ub BEFORE UPDATE ON upd FOR EACH STATEMENT INSERT INTO upd_log SELECT 'before', val FROM upd WHERE id = 1; CREATE TRIGGER ua AFTER UPDATE ON upd FOR EACH STATEMENT INSERT INTO upd_log SELECT 'after', val FROM upd WHERE id = 1; UPDATE upd SET val = 99 WHERE id = 1;")?
+    let ul = q(mut s, "SELECT phase, val FROM upd_log ORDER BY phase")?
+    assert row_str(ul, 0) == "after|99" && row_str(ul, 1) == "before|10"
+    let _ = exec_script(mut s, "CREATE TABLE uof(id INTEGER, a INTEGER, b INTEGER); INSERT INTO uof VALUES (1, 1, 1); CREATE TABLE uof_log(tag VARCHAR); CREATE TRIGGER uof_tr AFTER UPDATE OF a ON uof FOR EACH STATEMENT INSERT INTO uof_log VALUES ('a'); UPDATE uof SET b = 5;")?
+    assert q(mut s, "SELECT COUNT(*) FROM uof_log")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "UPDATE uof SET a = 9;")?
+    assert q(mut s, "SELECT COUNT(*) FROM uof_log")?.cell(0, 0).to_sql() == "1"
+    let _ = exec_script(mut s, "CREATE TABLE tt(id INTEGER, val INTEGER); INSERT INTO tt VALUES (1, 10), (2, 20); CREATE TABLE tt_log(id INTEGER, oldv INTEGER, newv INTEGER); CREATE TRIGGER tt_tr AFTER UPDATE ON tt REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO tt_log SELECT n.id, o.val, n.val FROM o JOIN n ON o.id = n.id; UPDATE tt SET val = val + 1;")?
+    let tl = q(mut s, "SELECT id, oldv, newv FROM tt_log ORDER BY id")?
+    assert row_str(tl, 0) == "1|10|11" && row_str(tl, 1) == "2|20|21"
+    let _ = exec_script(mut s, "CREATE TABLE del(id INTEGER); INSERT INTO del VALUES (1), (2); CREATE TABLE del_log(id INTEGER); CREATE TRIGGER del_tr AFTER DELETE ON del REFERENCING OLD TABLE AS o FOR EACH STATEMENT INSERT INTO del_log SELECT id FROM o; DELETE FROM del WHERE id = 1;")?
+    assert row_str(q(mut s, "SELECT id FROM del_log")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE TABLE z(id INTEGER); CREATE TABLE z_log(old_cnt INTEGER, new_cnt INTEGER); CREATE TRIGGER ztr AFTER UPDATE ON z REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO z_log SELECT (SELECT COUNT(*) FROM o), (SELECT COUNT(*) FROM n); UPDATE z SET id = 1 WHERE id = 99;")?
+    assert row_str(q(mut s, "SELECT old_cnt, new_cnt FROM z_log")?, 0) == "0|0"
+    let cat = q(mut s, "SELECT trigger_name, table_name, action_timing, event_manipulation, action_orientation, columns FROM duckdb_triggers WHERE trigger_name IN ('bi','uof_tr','tt_tr') ORDER BY trigger_name")?
+    assert row_str(cat, 0) == "bi|target|BEFORE|INSERT|STATEMENT|[]"
+    assert row_str(cat, 1) == "tt_tr|tt|AFTER|UPDATE|STATEMENT|[]"
+    assert row_str(cat, 2) == "uof_tr|uof|AFTER|UPDATE|STATEMENT|[a]"
+}
+
+test "row triggers old new values snapshot semantics and failure atomicity" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(id INTEGER, val INTEGER); CREATE TABLE audit(row_id INTEGER, old_val INTEGER, new_val INTEGER); CREATE TRIGGER ri AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.id, NULL, NEW.val); CREATE TRIGGER ru AFTER UPDATE ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.id, OLD.val, NEW.val); CREATE TRIGGER rd AFTER DELETE ON t FOR EACH ROW INSERT INTO audit VALUES (OLD.id, OLD.val, NULL); INSERT INTO t VALUES (1, 10), (2, 20); UPDATE t SET val = val + 1 WHERE id = 1; DELETE FROM t WHERE id = 2;")?
+    let a = q(mut s, "SELECT row_id, old_val, new_val FROM audit ORDER BY row_id, old_val NULLS FIRST, new_val NULLS FIRST")?
+    assert a.rows() == 4
+    assert row_str(a, 0) == "1|NULL|10"
+    assert row_str(a, 1) == "1|10|11"
+    assert row_str(a, 2) == "2|NULL|20"
+    assert row_str(a, 3) == "2|20|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE snap(id INTEGER); CREATE TABLE snap_log(id INTEGER, cnt INTEGER); CREATE TRIGGER snap_tr AFTER INSERT ON snap FOR EACH ROW INSERT INTO snap_log SELECT NEW.id, COUNT(*) FROM snap; INSERT INTO snap VALUES (1), (2), (3);")?
+    let sr = q(mut s, "SELECT DISTINCT cnt FROM snap_log")?
+    assert row_str(sr, 0) == "3"
+    assert q(mut s, "SELECT COUNT(*) FROM snap_log")?.cell(0, 0).to_sql() == "3"
+    let _ = exec_script(mut s, "CREATE TABLE sab(id INTEGER); CREATE TABLE sab_log(msg VARCHAR); CREATE TABLE suniq(id INTEGER UNIQUE); INSERT INTO suniq VALUES (777); CREATE TRIGGER sab_b BEFORE INSERT ON sab FOR EACH STATEMENT INSERT INTO suniq VALUES (777); CREATE TRIGGER sab_a AFTER INSERT ON sab FOR EACH STATEMENT INSERT INTO sab_log VALUES ('after');")?
+    assert expect_error(mut s, "INSERT INTO sab VALUES (1)")
+    assert q(mut s, "SELECT COUNT(*) FROM sab")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM sab_log")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE TABLE fa(id INTEGER); CREATE TABLE fa_log(msg VARCHAR); CREATE TABLE fa_u(id INTEGER UNIQUE); INSERT INTO fa_u VALUES (777); CREATE TRIGGER fa_b BEFORE INSERT ON fa FOR EACH STATEMENT INSERT INTO fa_log VALUES ('before'); CREATE TRIGGER fa_a AFTER INSERT ON fa FOR EACH STATEMENT INSERT INTO fa_u VALUES (777);")?
+    assert expect_error(mut s, "INSERT INTO fa VALUES (1)")
+    assert q(mut s, "SELECT COUNT(*) FROM fa")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM fa_log")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE TABLE body_t(id INTEGER); CREATE TABLE body_log(v INTEGER); INSERT INTO body_log VALUES (1); CREATE TRIGGER upd_body AFTER INSERT ON body_t FOR EACH STATEMENT UPDATE body_log SET v = v + 10; INSERT INTO body_t VALUES (1);")?
+    assert row_str(q(mut s, "SELECT v FROM body_log")?, 0) == "11"
+}
+
+test "trigger persistence catalog lifecycle validation and cleanup" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tp(id INTEGER, v INTEGER); CREATE TABLE tlog(tag VARCHAR, v INTEGER); CREATE TRIGGER tp_ins AFTER INSERT ON tp FOR EACH ROW INSERT INTO tlog VALUES ('i', NEW.v); ATTACH ':memory:' AS tc; CREATE SCHEMA tc.s; CREATE TABLE tc.s.a(id INTEGER); CREATE TABLE tc.s.al(id INTEGER); CREATE TRIGGER ta AFTER INSERT ON tc.s.a FOR EACH STATEMENT INSERT INTO tc.s.al VALUES (1);")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/triggers.dbld")?
+        let loaded = duckblood.persist.load_database("/triggers.dbld")?
+        assert loaded.triggers.len() == 2
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "INSERT INTO tp VALUES (1, 5);")?
+        assert row_str(q(mut s2, "SELECT tag, v FROM tlog")?, 0) == "i|5"
+        let cat = q(mut s2, "SELECT database_name, schema_name, trigger_name, table_name, action_timing, event_manipulation, action_orientation FROM duckdb_triggers ORDER BY trigger_name")?
+        assert cat.rows() == 2
+        assert row_str(cat, 0) == "tc|s|ta|a|AFTER|INSERT|STATEMENT"
+        assert row_str(cat, 1) == "memory|main|tp_ins|tp|AFTER|INSERT|ROW"
+        let _ = exec_script(mut s2, "DROP TRIGGER tp_ins ON tp; INSERT INTO tp VALUES (2, 6);")?
+        assert q(mut s2, "SELECT COUNT(*) FROM tlog")?.cell(0, 0).to_sql() == "1"
+        assert expect_error(mut s2, "DROP TRIGGER tp_ins ON tp")
+        let _ = exec_script(mut s2, "DROP TRIGGER IF EXISTS tp_ins ON tp;")?
+        let _ = exec_script(mut s2, "DETACH tc;")?
+        assert q(mut s2, "SELECT COUNT(*) FROM duckdb_triggers")?.cell(0, 0).to_sql() == "0"
+        assert expect_error(mut s2, "DROP TRIGGER x ON missing_table")
+    }
+    let _ = exec_script(mut s, "CREATE TABLE vt(id INTEGER); CREATE VIEW vv AS SELECT * FROM vt;")?
+    assert expect_error(mut s, "CREATE TRIGGER tv AFTER INSERT ON vv INSERT INTO vt VALUES (1)")
+    let _ = exec_script(mut s, "CREATE TABLE dup(id INTEGER); CREATE TABLE dlog(x INTEGER); CREATE TRIGGER dtr AFTER INSERT ON dup INSERT INTO dlog VALUES (1);")?
+    assert expect_error(mut s, "CREATE TRIGGER dtr AFTER INSERT ON dup INSERT INTO dlog VALUES (2)")
+    let _ = exec_script(mut s, "CREATE TRIGGER IF NOT EXISTS dtr AFTER INSERT ON dup INSERT INTO dlog VALUES (2); INSERT INTO dup VALUES (1);")?
+    assert row_str(q(mut s, "SELECT x FROM dlog")?, 0) == "1"
+    let _ = exec_script(mut s, "DROP TABLE dup;")?
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers WHERE trigger_name = 'dtr'")?.cell(0, 0).to_sql() == "0"
+}
+
+test "trigger when clauses and whole-row new old references" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tw(id INTEGER, val INTEGER); CREATE TABLE tw_log(tag VARCHAR, id INTEGER, a INTEGER, b INTEGER); CREATE TRIGGER tw_i AFTER INSERT ON tw FOR EACH ROW WHEN (NEW.val > 5 AND NEW IS NOT NULL) INSERT INTO tw_log VALUES ('ins', NEW.id, NEW.val, struct_extract(NEW, 'val')); CREATE TRIGGER tw_u AFTER UPDATE ON tw FOR EACH ROW WHEN (OLD.val < NEW.val) INSERT INTO tw_log VALUES ('upd', struct_extract(NEW, 'id'), struct_extract(OLD, 'val'), struct_extract(NEW, 'val')); CREATE TRIGGER tw_d AFTER DELETE ON tw FOR EACH ROW WHEN (OLD.id <> 2) INSERT INTO tw_log VALUES ('del', OLD.id, struct_extract(OLD, 'id'), OLD.val); INSERT INTO tw VALUES (1, 3), (2, 8), (3, 12); UPDATE tw SET val = val - 5 WHERE id = 1; UPDATE tw SET val = val + 5 WHERE id = 2; DELETE FROM tw WHERE id = 1; DELETE FROM tw WHERE id = 2;")?
+    let l = q(mut s, "SELECT tag, id, a, b FROM tw_log ORDER BY tag, id")?
+    assert l.rows() == 4
+    assert row_str(l, 0) == "del|1|1|-2"
+    assert row_str(l, 1) == "ins|2|8|8"
+    assert row_str(l, 2) == "ins|3|12|12"
+    assert row_str(l, 3) == "upd|2|8|13"
+    let _ = exec_script(mut s, "CREATE TABLE nx(id INTEGER, val INTEGER); CREATE TABLE nx_log(id INTEGER, val INTEGER); CREATE TRIGGER nx_tr AFTER INSERT ON nx FOR EACH ROW INSERT INTO nx_log SELECT NEW.*; INSERT INTO nx VALUES (4, 5);")?
+    assert row_str(q(mut s, "SELECT id, val FROM nx_log")?, 0) == "4|5"
+    let _ = exec_script(mut s, "CREATE TABLE sw(id INTEGER, val INTEGER); INSERT INTO sw VALUES (1, 10), (2, 20); CREATE TABLE sw_log(phase VARCHAR, cnt INTEGER); CREATE TRIGGER sw_tr AFTER UPDATE ON sw REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT WHEN ((SELECT COUNT(*) FROM o) > 1) INSERT INTO sw_log SELECT 'multi', COUNT(*) FROM n; UPDATE sw SET val = val + 1 WHERE id = 1; UPDATE sw SET val = val + 1;")?
+    let swl = q(mut s, "SELECT phase, cnt FROM sw_log")?
+    assert swl.rows() == 1 && row_str(swl, 0) == "multi|2"
+    let _ = exec_script(mut s, "CREATE TABLE bw(id INTEGER); CREATE TABLE bw_log(cnt INTEGER); CREATE TRIGGER bw_tr BEFORE INSERT ON bw FOR EACH STATEMENT WHEN ((SELECT COUNT(*) FROM bw) = 0) INSERT INTO bw_log SELECT COUNT(*) FROM bw; INSERT INTO bw VALUES (1); INSERT INTO bw VALUES (2);")?
+    let bwl = q(mut s, "SELECT cnt FROM bw_log")?
+    assert bwl.rows() == 1 && row_str(bwl, 0) == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers WHERE trigger_name = 'tw_i' AND sql LIKE '%WHEN (%'")?.cell(0, 0).to_sql() == "1"
+    let _ = exec_script(mut s, "CREATE TABLE pw(id INTEGER, v INTEGER); CREATE TABLE pw_log(v INTEGER); CREATE TRIGGER pw_tr AFTER INSERT ON pw FOR EACH ROW WHEN (NEW.v >= 10) INSERT INTO pw_log VALUES (NEW.v);")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/trigger_when.dbld")?
+        let loaded = duckblood.persist.load_database("/trigger_when.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "INSERT INTO pw VALUES (1, 5), (2, 15);")?
+        assert row_str(q(mut s2, "SELECT v FROM pw_log")?, 0) == "15"
+        assert q(mut s2, "SELECT COUNT(*) FROM duckdb_triggers WHERE trigger_name = 'pw_tr' AND sql LIKE '%WHEN (%'")?.cell(0, 0).to_sql() == "1"
+    }
+}
+
+test "merge trigger bodies numeric underscores and recursive suppression" {
+    let s = duckblood.executor.Session.new()
+    let nums = q(mut s, "SELECT 92_000.0, 1_000 + 2, 0.0_5")?
+    assert row_str(nums, 0) == "92000.0|1002|0.05"
+    let _ = exec_script(mut s, "CREATE TABLE mt_people(id INTEGER, name VARCHAR, salary FLOAT); CREATE TRIGGER mt_people_ins AFTER INSERT ON mt_people FOR EACH STATEMENT MERGE INTO mt_people USING (VALUES (3, 'Sarah', 95_000.0), (1, 'John', 105_000.0)) AS upserts(id, name, salary) ON (upserts.id = mt_people.id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT; INSERT INTO mt_people VALUES (1, 'John', 92_000.0), (2, 'Anna', 100_000.0); INSERT INTO mt_people VALUES (4, 'Mike', 80_000.0);")?
+    let people = q(mut s, "SELECT id, name, salary FROM mt_people ORDER BY id")?
+    assert people.rows() == 4
+    assert row_str(people, 0) == "1|John|105000.0" && row_str(people, 1) == "2|Anna|100000.0" && row_str(people, 2) == "3|Sarah|95000.0" && row_str(people, 3) == "4|Mike|80000.0"
+    let _ = exec_script(mut s, "CREATE TABLE mt_accounts(id INTEGER, balance INTEGER); CREATE TABLE mt_summary(id INTEGER, balance INTEGER, last_change INTEGER); CREATE TRIGGER mt_sync AFTER INSERT ON mt_accounts REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT MERGE INTO mt_summary USING new_rows ON (mt_summary.id = new_rows.id) WHEN MATCHED THEN UPDATE SET balance = new_rows.balance, last_change = new_rows.balance WHEN NOT MATCHED THEN INSERT (id, balance, last_change) VALUES (new_rows.id, new_rows.balance, new_rows.balance); INSERT INTO mt_accounts VALUES (1, 100), (2, 200); INSERT INTO mt_accounts VALUES (1, 150), (3, 300);")?
+    let summary = q(mut s, "SELECT id, balance, last_change FROM mt_summary ORDER BY id")?
+    assert summary.rows() == 3 && row_str(summary, 0) == "1|150|150" && row_str(summary, 1) == "2|200|200" && row_str(summary, 2) == "3|300|300"
+    let _ = exec_script(mut s, "CREATE TABLE mt_live(id INTEGER, amount INTEGER); INSERT INTO mt_live VALUES (1, 10), (2, 20); CREATE TABLE mt_arch(id INTEGER, amount INTEGER); CREATE TRIGGER mt_archive AFTER DELETE ON mt_live REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT MERGE INTO mt_arch USING old_rows ON (mt_arch.id = old_rows.id) WHEN NOT MATCHED THEN INSERT (id, amount) VALUES (old_rows.id, old_rows.amount); DELETE FROM mt_live WHERE id = 2;")?
+    assert row_str(q(mut s, "SELECT id, amount FROM mt_arch")?, 0) == "2|20"
+    let _ = exec_script(mut s, "CREATE TABLE mt_err_src(id INTEGER); CREATE TABLE mt_err_dst(id INTEGER); INSERT INTO mt_err_dst VALUES (1); CREATE TRIGGER mt_err AFTER INSERT ON mt_err_src REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT MERGE INTO mt_err_dst USING new_rows ON (mt_err_dst.id = new_rows.id) WHEN MATCHED THEN ERROR 'duplicate detected';")?
+    assert expect_error(mut s, "INSERT INTO mt_err_src VALUES (1)")
+    assert q(mut s, "SELECT COUNT(*) FROM mt_err_src")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE TABLE mt_own(id INTEGER); CREATE TABLE mt_own_log(msg VARCHAR); CREATE TRIGGER mt_own_tr AFTER INSERT ON mt_own FOR EACH STATEMENT INSERT INTO mt_own_log VALUES ('fired'); CREATE TABLE mt_src(id INTEGER);")?
+    assert expect_error(mut s, "CREATE TRIGGER mt_other AFTER INSERT ON mt_src REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT MERGE INTO mt_own USING new_rows ON (mt_own.id = new_rows.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (new_rows.id)")
+    let _ = exec_script(mut s, "CREATE TABLE mt_rt(id INTEGER); CREATE TABLE mt_rt2(id INTEGER);")?
+    assert expect_error(mut s, "CREATE TRIGGER mt_row_merge AFTER INSERT ON mt_rt FOR EACH ROW MERGE INTO mt_rt2 USING (SELECT 1 AS id) AS src ON (mt_rt2.id = src.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id)")
+    assert expect_error(mut s, "CREATE TRIGGER mt_before_row BEFORE INSERT ON mt_rt FOR EACH ROW INSERT INTO mt_rt2 VALUES (NEW.id)")
+    assert expect_error(mut s, "CREATE TRIGGER mt_ref_row AFTER INSERT ON mt_rt REFERENCING NEW TABLE AS nr FOR EACH ROW INSERT INTO mt_rt2 VALUES (NEW.id)")
+    assert expect_error(mut s, "CREATE TRIGGER mt_noref AFTER INSERT ON mt_rt FOR EACH ROW INSERT INTO mt_rt2 VALUES (1)")
+}
+
+test "temporary trigger rejection metadata and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tt_persist(i INTEGER); CREATE TABLE tt_audit(msg VARCHAR); CREATE TEMPORARY TABLE tt_tmp(i INTEGER); CREATE TEMPORARY TABLE tt_tmp_audit(msg VARCHAR);")?
+    assert expect_error(mut s, "CREATE TEMPORARY TRIGGER tt_bad AFTER INSERT ON tt_persist FOR EACH STATEMENT INSERT INTO tt_audit VALUES ('x')")
+    assert expect_error(mut s, "CREATE TEMP TRIGGER tt_bad AFTER INSERT ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('x')")
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE TRIGGER tt_trg AFTER INSERT ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('fired'); CREATE TRIGGER tt_upd AFTER UPDATE OF i ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('updated'); CREATE TRIGGER tt_p AFTER INSERT ON tt_persist FOR EACH STATEMENT INSERT INTO tt_audit VALUES ('persistent');")?
+    assert row_str(q(mut s, "SELECT database_name, trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_trg'")?, 0) == "temp|tt_trg|true"
+    assert row_str(q(mut s, "SELECT trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_p'")?, 0) == "tt_p|false"
+    let _ = exec_script(mut s, "ALTER TABLE tt_tmp RENAME COLUMN i TO j; INSERT INTO tt_tmp VALUES (1); UPDATE tt_tmp SET j = 2; INSERT INTO tt_persist VALUES (1);")?
+    let log = q(mut s, "SELECT msg FROM tt_tmp_audit ORDER BY msg")?
+    assert log.rows() == 2 && row_str(log, 0) == "fired" && row_str(log, 1) == "updated"
+    assert row_str(q(mut s, "SELECT msg FROM tt_audit")?, 0) == "persistent"
+    assert row_str(q(mut s, "SELECT database_name, trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_upd'")?, 0) == "temp|tt_upd|true"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/temp_triggers.dbld")?
+        let loaded = duckblood.persist.load_database("/temp_triggers.dbld")?
+        assert loaded.triggers.len() == 1
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT trigger_name, temporary FROM duckdb_triggers")?, 0) == "tt_p|false"
+        let _ = exec_script(mut s2, "INSERT INTO tt_persist VALUES (2);")?
+        assert q(mut s2, "SELECT COUNT(*) FROM tt_audit")?.cell(0, 0).to_sql() == "2"
+    }
+}
+
+test "pragma no-op and trigger catalog for_each metadata" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "PRAGMA disable_checkpoint_on_shutdown; PRAGMA verify_parallelism; PRAGMA threads = 2; CREATE TABLE prg_t(i INTEGER, j INTEGER); CREATE TABLE prg_log(id INTEGER, note VARCHAR); CREATE TRIGGER prg_tr AFTER UPDATE OF j ON prg_t FOR EACH STATEMENT INSERT INTO prg_log VALUES (1, 'stmt'); CREATE TRIGGER prg_row AFTER INSERT ON prg_t FOR EACH ROW WHEN (NEW.i > 0) INSERT INTO prg_log VALUES (NEW.i, 'row');")?
+    let cat = q(mut s, "SELECT trigger_name, for_each, columns, temporary FROM duckdb_triggers WHERE trigger_name LIKE 'prg_%' ORDER BY trigger_name")?
+    assert cat.rows() == 2
+    assert row_str(cat, 0) == "prg_row|ROW|[]|false"
+    assert row_str(cat, 1) == "prg_tr|STATEMENT|[j]|false"
+    let _ = exec_script(mut s, "INSERT INTO prg_t VALUES (5, 1); UPDATE prg_t SET j = 2; INSERT INTO prg_t VALUES (6, 1); UPDATE prg_t SET i = 9;")?
+    let log = q(mut s, "SELECT id, note FROM prg_log ORDER BY id")?
+    assert log.rows() == 3 && row_str(log, 0) == "1|stmt" && row_str(log, 1) == "5|row" && row_str(log, 2) == "6|row"
+}
+
+test "trigger referencing validation ordering and body catalog checks" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE trv_t(id INTEGER, j INTEGER); CREATE TABLE trv_log(id INTEGER, name VARCHAR); CREATE SEQUENCE trv_seq START 1; CREATE TRIGGER trv_b AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log VALUES (nextval('trv_seq'), 'b'); CREATE TRIGGER trv_a AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log VALUES (nextval('trv_seq'), 'a');")?
+    let _ = exec_script(mut s, "INSERT INTO trv_t VALUES (1, 1);")?
+    let ord = q(mut s, "SELECT id, name FROM trv_log ORDER BY id")?
+    assert ord.rows() == 2 && row_str(ord, 0) == "1|a" && row_str(ord, 1) == "2|b"
+    assert expect_error(mut s, "CREATE TRIGGER trv_bad AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_missing VALUES (1)")
+    assert expect_error(mut s, "CREATE TRIGGER trv_alias AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM nope")
+    assert expect_error(mut s, "CREATE TRIGGER trv_old_ins AFTER INSERT ON trv_t REFERENCING OLD TABLE AS o FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM o")
+    assert expect_error(mut s, "CREATE TRIGGER trv_new_del AFTER DELETE ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n")
+    assert expect_error(mut s, "CREATE TRIGGER trv_before BEFORE INSERT ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n")
+    assert expect_error(mut s, "CREATE TRIGGER trv_upof AFTER UPDATE OF j ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n")
+    assert expect_error(mut s, "CREATE TRIGGER trv_dup AFTER UPDATE ON trv_t REFERENCING OLD TABLE AS x OLD TABLE AS y FOR EACH STATEMENT INSERT INTO trv_log VALUES (1, 'x')")
+    assert expect_error(mut s, "CREATE TRIGGER trv_same AFTER UPDATE ON trv_t REFERENCING OLD TABLE AS x NEW TABLE AS x FOR EACH STATEMENT INSERT INTO trv_log VALUES (1, 'x')")
+    let _ = exec_script(mut s, "CREATE TABLE trv_rlog(id INTEGER); CREATE TRIGGER trv_res AFTER INSERT ON trv_t REFERENCING NEW TABLE AS __duckdb_trigger_base FOR EACH STATEMENT INSERT INTO trv_rlog SELECT id FROM __duckdb_trigger_base; INSERT INTO trv_t VALUES (77, 5);")?
+    assert row_str(q(mut s, "SELECT id FROM trv_rlog")?, 0) == "77"
+    assert q(mut s, "SELECT COUNT(*) FROM trv_log")?.cell(0, 0).to_sql() == "4"
+}
+
+test "row trigger validation guards" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE rvg_t(id INTEGER); CREATE TABLE rvg_log(x INTEGER); CREATE TABLE rvg_u(id INTEGER); CREATE TRIGGER rvg_s AFTER INSERT ON rvg_t FOR EACH STATEMENT INSERT INTO rvg_log VALUES (1);")?
+    assert expect_error(mut s, "CREATE TRIGGER rvg_r AFTER INSERT ON rvg_t FOR EACH ROW INSERT INTO rvg_log VALUES (NEW.id)")
+    assert expect_error(mut s, "CREATE TABLE rvg_bad(id INTEGER); CREATE TABLE rvg_gen(a INTEGER, b INTEGER GENERATED ALWAYS AS (a + 1)); CREATE TRIGGER rvg_g AFTER INSERT ON rvg_gen FOR EACH ROW INSERT INTO rvg_log VALUES (NEW.a)")
+    assert expect_error(mut s, "CREATE TABLE rvg_from(id INTEGER); CREATE TABLE rvg_from_log(id INTEGER); CREATE TRIGGER rvg_f AFTER INSERT ON rvg_from FOR EACH ROW INSERT INTO rvg_from_log SELECT id FROM new")
+    assert expect_error(mut s, "CREATE TABLE rvg_self(id INTEGER); CREATE TRIGGER rvg_self_tr AFTER INSERT ON rvg_self FOR EACH ROW INSERT INTO rvg_self VALUES (NEW.id + 1)")
+    let _ = exec_script(mut s, "CREATE TABLE rvg_a(id INTEGER); CREATE TABLE rvg_b(id INTEGER); CREATE TABLE rvg_c(id INTEGER); CREATE TRIGGER rvg_cb AFTER INSERT ON rvg_b FOR EACH ROW INSERT INTO rvg_c VALUES (NEW.id);")?
+    assert expect_error(mut s, "CREATE TRIGGER rvg_ca AFTER INSERT ON rvg_a FOR EACH ROW INSERT INTO rvg_b VALUES (NEW.id)")
+    let _ = exec_script(mut s, "CREATE TABLE rvg_ok(id INTEGER); CREATE TABLE rvg_ok_log(id INTEGER); CREATE TRIGGER rvg_ok_tr AFTER INSERT ON rvg_ok FOR EACH ROW INSERT INTO rvg_ok_log VALUES (NEW.id); INSERT INTO rvg_ok VALUES (5);")?
+    assert row_str(q(mut s, "SELECT id FROM rvg_ok_log")?, 0) == "5"
+}

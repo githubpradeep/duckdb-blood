@@ -1,0 +1,144 @@
+namespace duckblood.struct_map_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "struct literals field access nesting lists and casts" {
+    let s = duckblood.executor.Session.new()
+    let lit = q(mut s, "SELECT {'a': 1, 'b': 'hello'} AS s, {} AS e, {i: 'x'} AS u, struct_pack(a := 2, b := true) AS p, ROW(4, 5) AS r")?
+    assert lit.rows() == 1
+    assert row_str(lit, 0) == "{'a': 1, 'b': hello}|{}|{'i': x}|{'a': 2, 'b': true}|{'v1': 4, 'v2': 5}"
+    assert lit.schema.fields[0].ty == .Struct
+    let nested = q(mut s, "SELECT {'i': 1, 'j': {'a': 2, 'b': 3}} AS n, {'i': [1, 2, 3], 'j': NULL} AS l")?
+    assert row_str(nested, 0) == "{'i': 1, 'j': {'a': 2, 'b': 3}}|{'i': [1, 2, 3], 'j': NULL}"
+    let access = q(mut s, "SELECT ({'a': 7, 'b': {'c': 9}}).a AS a, {'a': 7, 'b': {'c': 9}}.b.c AS b, ({'a': 7, 'b': {'c': 9}})['b']['c'] AS c, struct_extract({'x': 42}, 'X') AS d")?
+    assert row_str(access, 0) == "7|9|9|42"
+    let arith = q(mut s, "SELECT {'a': 2}.a + 3 AS sum, abs({'a': -4}.a) AS ab, {'a': 2}.a * 2.5 AS mul")?
+    assert row_str(arith, 0) == "5|4|5.0"
+    let casted = q(mut s, "SELECT {'i': 1, 'j': 'hello'}::ROW(i BIGINT, j VARCHAR) AS s, NULL::STRUCT(a INTEGER) AS n")?
+    assert row_str(casted, 0) == "{'i': 1, 'j': hello}|NULL"
+    let list_struct = q(mut s, "SELECT [{'a': 1}, {'a': 2}], [{'a': 1}, {'a': 2}][2].a")?
+    assert row_str(list_struct, 0) == "[{'a': 1}, {'a': 2}]|2"
+    let cases = q(mut s, "SELECT CASE WHEN 1=0 THEN {'i': 1} ELSE {'i': 2} END AS c, CASE WHEN 1=1 THEN NULL ELSE {'i': 2} END AS n")?
+    assert row_str(cases, 0) == "{'i': 2}|NULL"
+    let eq = q(mut s, "SELECT {'a': 1, 'b': 2} = {'a': 1, 'b': 2} AS eq1, {'a': 1} = {'a': 2} AS eq2, {'a': 2} > {'a': 1} AS gt")?
+    assert row_str(eq, 0) == "true|false|true"
+    assert expect_error(mut s, "SELECT {'i': 3, 'i': 4}")
+    assert expect_error(mut s, "SELECT {'a': 1}.missing")
+    assert expect_error(mut s, "SELECT struct_extract(5, 'a')")
+}
+
+test "map literals operations functions and nested keys" {
+    let s = duckblood.executor.Session.new()
+    let lit = q(mut s, "SELECT MAP {} AS e, MAP {'a': 1, 'b': 2} AS m, MAP {'hello': 'world', 'HELLO': 'WORLD'} AS cs, MAP {1: 'x', 2: 'y'} AS ik")?
+    assert row_str(lit, 0) == "{}|{a=1, b=2}|{hello=world, HELLO=WORLD}|{1=x, 2=y}"
+    assert lit.schema.fields[1].ty == .Map
+    let idx = q(mut s, "SELECT MAP {'a': 10, 'b': 20}['a'] AS a, MAP {'a': 10}['z'] AS z, MAP {'a': 10}['a'] + 5 AS sum, MAP {'a': NULL}['a'] AS n")?
+    assert row_str(idx, 0) == "10|NULL|15|NULL"
+    let funcs = q(mut s, "SELECT map_keys(MAP {'x': 1, 'y': 2}) AS k, map_values(MAP {'x': 1, 'y': 2}) AS v, map_entries(MAP {'x': 1}) AS e, map_extract(MAP {'x': 1}, 'x') AS ex, map_extract(MAP {'x': 1}, 'z') AS miss, len(MAP {'x': 1, 'y': 2}) AS n, cardinality(MAP {}) AS z")?
+    assert row_str(funcs, 0) == "[x, y]|[1, 2]|[{'key': x, 'value': 1}]|[1]|[]|2|0"
+    let from_lists = q(mut s, "SELECT MAP([1, 2, 3], ['z', 'y', 'x']) AS m, MAP(NULL, [1, 2]) IS NULL AS n1, MAP([1, 2], NULL) IS NULL AS n2")?
+    assert row_str(from_lists, 0) == "{1=z, 2=y, 3=x}|true|true"
+    let keys = q(mut s, "SELECT MAP([[[1], [2]]], [7])[ [[1], [2]] ] AS lk, MAP([{'foo': true}, {'foo': false}], [4, 2])[ {'foo': false} ] AS sk")?
+    assert row_str(keys, 0) == "7|2"
+    let eq = q(mut s, "SELECT MAP {'x': 1, 'y': 2} = MAP {'x': 1, 'y': 2} AS eq, MAP {'x': 1} = MAP {'x': 2} AS ne")?
+    assert row_str(eq, 0) == "true|false"
+    assert expect_error(mut s, "SELECT MAP {NULL: 1}")
+    assert expect_error(mut s, "SELECT MAP {1: 'a', 1: 'b'}")
+    assert expect_error(mut s, "SELECT MAP([1, 2], [1])")
+    assert expect_error(mut s, "SELECT map_keys(5)")
+}
+
+test "struct and map table storage DML grouping and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, s STRUCT(a BIGINT, b VARCHAR), m MAP(VARCHAR, BIGINT)); INSERT INTO t VALUES (1, {'a': 10, 'b': 'x'}, MAP {'k': 5, 'j': 6}), (2, NULL, MAP {}), (3, {'a': 10, 'b': 'y'}, NULL);")?
+    let all = q(mut s, "SELECT id, s, s.a, s['b'], m, m['k'], m['z'] FROM t ORDER BY id")?
+    assert all.rows() == 3
+    assert row_str(all, 0) == "1|{'a': 10, 'b': x}|10|x|{k=5, j=6}|5|NULL"
+    assert row_str(all, 1) == "2|NULL|NULL|NULL|{}|NULL|NULL"
+    assert row_str(all, 2) == "3|{'a': 10, 'b': y}|10|y|NULL|NULL|NULL"
+    let _ = exec_script(mut s, "UPDATE t SET s = {'a': 11, 'b': 'z'}, m = MAP {'k': 9} WHERE id = 1;")?
+    let changed = q(mut s, "SELECT id, s.a, m['k'] FROM t WHERE id = 1")?
+    assert row_str(changed, 0) == "1|11|9"
+    let grp = q(mut s, "SELECT s.a, COUNT(*) FROM t GROUP BY s.a ORDER BY s.a")?
+    assert grp.rows() == 3
+    assert row_str(grp, 0) == "10|1"
+    assert row_str(grp, 1) == "11|1"
+    assert row_str(grp, 2) == "NULL|1"
+    let dist = q(mut s, "SELECT DISTINCT m FROM (VALUES (MAP {'a': 1}), (MAP {'a': 1}), (MAP {'a': 2})) v(m) ORDER BY m")?
+    assert dist.rows() == 2 && row_str(dist, 0) == "{a=1}" && row_str(dist, 1) == "{a=2}"
+    let _ = exec_script(mut s, "CREATE TABLE types AS SELECT {'a': 1, 'b': [2, 3]} AS s, MAP {1: {'x': TRUE}} AS m; INSERT INTO types VALUES ({'a': 9, 'b': []}, MAP {2: {'x': FALSE}});")?
+    let tr = q(mut s, "SELECT s, s['a'], m[1] FROM types ORDER BY s['a']")?
+    assert tr.rows() == 2
+    assert row_str(tr, 0) == "{'a': 1, 'b': [2, 3]}|1|{'x': true}"
+    assert tr.schema.fields[0].ty == .Struct && tr.schema.fields[2].ty == .Any
+    let _ = exec_script(mut s, "CREATE TABLE anyt AS SELECT {'a': 7}.a AS v; INSERT INTO anyt VALUES (8);")?
+    provide { std.sys.MemFs } {
+        let path = "/struct_map.dbld"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let loaded = duckblood.persist.recover_database(path)?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let r = q(mut s2, "SELECT id, s, s.a, m, m['k'] FROM t ORDER BY id")?
+        assert r.rows() == 3
+        assert row_str(r, 0) == "1|{'a': 11, 'b': z}|11|{k=9}|9"
+        assert row_str(r, 1) == "2|NULL|NULL|{}|NULL"
+        assert row_str(r, 2) == "3|{'a': 10, 'b': y}|10|NULL|NULL"
+        let tr2 = q(mut s2, "SELECT s, m FROM types ORDER BY s['a']")?
+        assert tr2.rows() == 2
+        assert row_str(tr2, 0) == "{'a': 1, 'b': [2, 3]}|{1={'x': true}}"
+        assert row_str(tr2, 1) == "{'a': 9, 'b': []}|{2={'x': false}}"
+        let av = q(mut s2, "SELECT v FROM anyt ORDER BY v")?
+        assert av.rows() == 2 && row_str(av, 0) == "7" && row_str(av, 1) == "8"
+        let _ = exec_script(mut s2, "INSERT INTO t VALUES (4, {'a': 20, 'b': 'w'}, MAP {'k': 99});")?
+        duckblood.persist.append_wal(s2.db, path)?
+        let recovered = duckblood.persist.recover_database(path)?
+        let s3 = duckblood.executor.Session.new()
+        s3.db = recovered
+        let r3 = q(mut s3, "SELECT id, s, m['k'] FROM t ORDER BY id")?
+        assert r3.rows() == 4
+        assert row_str(r3, 3) == "4|{'a': 20, 'b': w}|99"
+    }
+}

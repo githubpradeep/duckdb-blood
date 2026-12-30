@@ -1,0 +1,84 @@
+namespace duckblood.hugeint_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "HUGEINT and UHUGEINT casts arithmetic comparisons functions and errors" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT typeof(100::HUGEINT), 10000000000000000000::HUGEINT + 100::BIGINT, 100::HUGEINT + 0.5, typeof(100::UHUGEINT), 100::UHUGEINT + 0.5, concat('hello number ', 100::HUGEINT)")?
+    assert r.rows() == 1 && row_str(r, 0) == "HUGEINT|10000000000000000100|100.5|UHUGEINT|100.5|hello number 100"
+    let casts = q(mut s, "SELECT '1267650600228229401496703205376'::HUGEINT, '-1329227995784915872903807060280344576'::HUGEINT, '340282366920938463463374607431768211455'::UHUGEINT")?
+    assert casts.rows() == 1 && row_str(casts, 0) == "1267650600228229401496703205376|-1329227995784915872903807060280344576|340282366920938463463374607431768211455"
+    let cmp = q(mut s, "SELECT 42::HUGEINT < '1267650600228229401496703205376'::HUGEINT, 42::UHUGEINT >= 42::INTEGER, 42::HUGEINT < 42::UHUGEINT")?
+    assert cmp.rows() == 1 && row_str(cmp, 0) == "true|true|false"
+    let fnq = q(mut s, "SELECT abs('-1329227995784915872903807060280344576'::HUGEINT), sign('-1329227995784915872903807060280344576'::HUGEINT), round(1::HUGEINT,0), floor(1::UHUGEINT), ceil(0::UHUGEINT), LEAST(1::HUGEINT, '-1329227995784915872903807060280344576'::HUGEINT, 0::HUGEINT), GREATEST(1::UHUGEINT, '1329227995784915872903807060280344576'::UHUGEINT, 0::UHUGEINT)")?
+    assert fnq.rows() == 1
+    assert row_str(fnq, 0) == "1329227995784915872903807060280344576|-1|1|1|0|-1329227995784915872903807060280344576|1329227995784915872903807060280344576"
+    let tc = q(mut s, "SELECT TRY_CAST('170141183460469231731687303715884105728' AS HUGEINT), TRY_CAST('340282366920938463463374607431768211456' AS UHUGEINT), TRY_CAST('-1' AS UHUGEINT)")?
+    assert tc.rows() == 1 && row_str(tc, 0) == "NULL|NULL|NULL"
+    assert expect_error(mut s, "SELECT CAST('170141183460469231731687303715884105728' AS HUGEINT)")
+    assert expect_error(mut s, "SELECT CAST('170141183460469231731687303715884105728'::DOUBLE AS HUGEINT)")
+    assert expect_error(mut s, "SELECT CAST('-170141183460469231731687303715884105729'::DOUBLE AS HUGEINT)")
+    assert expect_error(mut s, "SELECT CAST('340282366920938463463374607431768211456' AS UHUGEINT)")
+    assert expect_error(mut s, "SELECT CAST('-1' AS UHUGEINT)")
+}
+
+test "HUGEINT table storage aggregates persistence and decimal FIRST/LAST/SUM" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE nums(h HUGEINT, u UHUGEINT); INSERT INTO nums VALUES (42::HUGEINT, 42::UHUGEINT), ('1267650600228229401496703205376'::HUGEINT, '1267650600228229401496703205376'::UHUGEINT); CREATE TABLE decs(d DECIMAL(4,1)); INSERT INTO decs VALUES (0.1), (0.2);")?
+    let rows = q(mut s, "SELECT h, u FROM nums ORDER BY h")?
+    assert rows.rows() == 2
+    assert row_str(rows, 0) == "42|42" && row_str(rows, 1) == "1267650600228229401496703205376|1267650600228229401496703205376"
+    let agg = q(mut s, "SELECT MIN(h), MAX(h), FIRST(h), LAST(h) FROM nums")?
+    assert agg.rows() == 1 && row_str(agg, 0) == "42|1267650600228229401496703205376|42|1267650600228229401496703205376"
+    let dec = q(mut s, "SELECT SUM(d)::VARCHAR, FIRST(d)::VARCHAR, LAST(d)::VARCHAR, typeof(SUM(d)) FROM decs")?
+    assert dec.rows() == 1 && row_str(dec, 0) == "0.3|0.1|0.2|DECIMAL(38,1)"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/hugeint_vals.dbld")?
+        let loaded = duckblood.persist.load_database("/hugeint_vals.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let rr = q(mut s2, "SELECT h, u FROM nums ORDER BY h")?
+        assert rr.rows() == 2 && row_str(rr, 1) == "1267650600228229401496703205376|1267650600228229401496703205376"
+        let ty = q(mut s2, "SELECT typeof(h), typeof(u) FROM nums LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "HUGEINT|UHUGEINT"
+        let dsum = q(mut s2, "SELECT SUM(d)::VARCHAR FROM decs")?
+        assert dsum.rows() == 1 && row_str(dsum, 0) == "0.3"
+    }
+}

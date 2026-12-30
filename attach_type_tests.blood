@@ -1,0 +1,99 @@
+namespace duckblood.attach_type_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "attach type options validation metadata replace and if-not-exists" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS ta (TYPE DUCKDB); CREATE TABLE ta.t(a INTEGER); INSERT INTO ta.t VALUES (1); ATTACH ':memory:' AS tb (TYPE SQLITE); CREATE TABLE tb.s(x INTEGER); INSERT INTO tb.s VALUES (5); ATTACH ':memory:' AS tc (TYPE duckdb, IO_MODE 'DIRECT_IO', READONLY 0);")?
+    assert row_str(q(mut s, "SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'ta'")?, 0) == "ta|duckdb|false"
+    assert row_str(q(mut s, "SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'tb'")?, 0) == "tb|sqlite|false"
+    assert row_str(q(mut s, "SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'tc'")?, 0) == "tc|duckdb|false"
+    assert row_str(q(mut s, "SELECT a FROM ta.t")?, 0) == "1"
+    assert row_str(q(mut s, "SELECT x FROM tb.s")?, 0) == "5"
+    assert error_message(mut s, "ATTACH ':memory:' AS bad1 (TYPE NULL)").contains("NULL is not supported")
+    assert error_message(mut s, "ATTACH ':memory:' AS bad2 (HELLO, OPTION 2)").contains("Unrecognized option")
+    assert error_message(mut s, "ATTACH ':memory:' AS bad3 (TYPE duckdb, TYPE sqlite)").contains("duplicate option")
+    assert error_message(mut s, "ATTACH ':memory:' AS bad4 (READONLY maybe)").contains("not a valid boolean")
+    assert error_message(mut s, "ATTACH ':memory:' AS ro (READONLY 1)").contains("read-only")
+    assert error_message(mut s, "ATTACH OR REPLACE IF NOT EXISTS ':memory:' AS both").contains("Cannot specify both")
+    assert error_message(mut s, "ATTACH ':memory:' alias_missing_as").contains("follows AS")
+    assert error_message(mut s, "ATTACH '/unsupported.extdb' AS ext (TYPE sqlite)").contains("not supported")
+    let _ = exec_script(mut s, "ATTACH IF NOT EXISTS ':memory:' AS ta (TYPE SQLITE);")?
+    assert row_str(q(mut s, "SELECT type FROM duckdb_databases WHERE database_name = 'ta'")?, 0) == "duckdb"
+    assert row_str(q(mut s, "SELECT a FROM ta.t")?, 0) == "1"
+    let _ = exec_script(mut s, "ATTACH OR REPLACE ':memory:' AS ta (TYPE sqlite);")?
+    assert row_str(q(mut s, "SELECT type FROM duckdb_databases WHERE database_name = 'ta'")?, 0) == "sqlite"
+    let _ = exec_script(mut s, "CREATE TABLE ta.t2(a INTEGER); INSERT INTO ta.t2 VALUES (9);")?
+    assert row_str(q(mut s, "SELECT a FROM ta.t2")?, 0) == "9"
+    let main_bytes = duckblood.persist.encode_database_file_bytes(s.db)?
+    let loaded = duckblood.persist.decode_database_with_wal_bytes(main_bytes, [])?
+    let s2 = duckblood.executor.Session.new()
+    s2.db = loaded
+    assert row_str(q(mut s2, "SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'tb'")?, 0) == "tb|sqlite|false"
+    assert row_str(q(mut s2, "SELECT type FROM duckdb_databases WHERE database_name = 'ta'")?, 0) == "sqlite"
+}
+
+test "attach readonly external metadata enforcement and detach does not rewrite" {
+    let base = duckblood.executor.Session.new()
+    let _ = exec_script(mut base, "CREATE TABLE rt(a INTEGER, b VARCHAR); INSERT INTO rt VALUES (1, 'one');")?
+    let bytes = duckblood.persist.encode_database_file_bytes(base.db)?
+    let s = duckblood.executor.Session.new()
+    s.db.add_file("/ro_attach.db", bytes.clone())
+    let _ = exec_script(mut s, "ATTACH '/ro_attach.db' AS ro (TYPE DUCKDB, READONLY 1);")?
+    assert row_str(q(mut s, "SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'ro'")?, 0) == "ro|duckdb|true"
+    assert row_str(q(mut s, "SELECT a, b FROM ro.rt")?, 0) == "1|one"
+    assert error_message(mut s, "CREATE TABLE ro.new_t(a INTEGER)").contains("read-only")
+    assert error_message(mut s, "INSERT INTO ro.rt VALUES (2, 'two')").contains("read-only")
+    assert error_message(mut s, "UPDATE ro.rt SET a = 9").contains("read-only")
+    assert error_message(mut s, "DELETE FROM ro.rt").contains("read-only")
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM ro.rt")?, 0) == "1"
+    let _ = exec_script(mut s, "DETACH ro;")?
+    assert match s.db.output_bytes("/ro_attach.db") {
+        .Some(_) => false,
+        .None => true,
+    }
+    let persisted = duckblood.persist.decode_database_with_wal_bytes(duckblood.persist.encode_database_file_bytes(s.db)?, [])?
+    assert persisted.attached.len() == 0
+    assert error_message(mut s, "ATTACH '/missing_ro.db' AS ro2 (TYPE DUCKDB, READONLY 1)").contains("does not exist")
+}

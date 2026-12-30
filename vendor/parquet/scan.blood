@@ -1,0 +1,1094 @@
+namespace parquet
+
+// General row materialization layered on the vendored parquet package's metadata, page
+// preparation, dictionary and encoding helpers. Supports flat REQUIRED/OPTIONAL columns with
+// INT32, INT64, DOUBLE and BYTE_ARRAY physical types, PLAIN / dictionary / DELTA_BINARY_PACKED
+// encodings and UNCOMPRESSED / SNAPPY / ZSTD / GZIP codecs.
+
+pub struct ScanColumn {
+    pub name: str
+    pub ty: duckblood.types.DataType
+    pub values: Vec<duckblood.types.Value>
+}
+
+pub struct ScanTable {
+    pub columns: Vec<ScanColumn>
+    pub row_count: u64
+}
+
+struct SNode {
+    name: str
+    rep: RepetitionType
+    is_leaf: bool
+    leaf_index: u64
+    is_list: bool
+    def_level: u64
+    rep_level: u64
+    children: Vec<u64>
+}
+
+struct SchemaTree {
+    nodes: Vec<SNode>
+    tops: Vec<u64>
+}
+
+struct NestEntry {
+    rep: u32
+    def: u32
+    val: duckblood.types.Value
+}
+
+struct LeafEntries {
+    entries: Vec<NestEntry>
+}
+
+fn build_snode_subtree(schema: Vec<SchemaElement>, idx: u64, pdef: u64, prep: u64, leaf_next: u64) -> (u64, u64, Vec<SNode>) fails { Error } {
+    if idx >= schema.len() {
+        fail .UnsupportedSchema { msg: "truncated schema tree" }
+    }
+    let el = schema[idx].clone()
+    let rep: RepetitionType = match el.repetition {
+        .Some(r) => r,
+        .None => .Optional,
+    }
+    let ndef: u64 = pdef + (if rep == .Required { 0u64 } else { 1u64 })
+    let nrep: u64 = prep + (if rep == .Repeated { 1u64 } else { 0u64 })
+    match el.phys_type {
+        .Some(_) => {
+            let one: Vec<SNode> = [SNode { name: el.name.clone(), rep: rep, is_leaf: true, leaf_index: leaf_next, is_list: false, def_level: ndef, rep_level: nrep, children: [] }]
+            (idx + 1u64, leaf_next + 1u64, one)
+        },
+        .None => {
+            let nchildren: i32 = match el.num_children {
+                .Some(c) => c,
+                .None => fail .UnsupportedSchema { msg: "schema group missing num_children" },
+            }
+            if nchildren < 0i32 {
+                fail .UnsupportedSchema { msg: "negative schema child count" }
+            }
+            let out: Vec<SNode> = [SNode { name: el.name.clone(), rep: rep, is_leaf: false, leaf_index: 0u64, is_list: el.is_list, def_level: ndef, rep_level: nrep, children: [] }]
+            let cur_idx: u64 = idx + 1u64
+            let cur_leaf: u64 = leaf_next
+            let root_children: Vec<u64> = []
+            for _ in 0..nchildren.to_u64() {
+                let sub = build_snode_subtree(schema, cur_idx, ndef, nrep, cur_leaf)?
+                cur_idx = sub.0
+                cur_leaf = sub.1
+                let base = out.len()
+                root_children.push(base)
+                for ni in 0..sub.2.len() {
+                    let nd0 = sub.2[ni].clone()
+                    let kids: Vec<u64> = []
+                    for ci in nd0.children.clone() {
+                        kids.push(ci + base)
+                    }
+                    out.push(SNode { name: nd0.name.clone(), rep: nd0.rep, is_leaf: nd0.is_leaf, leaf_index: nd0.leaf_index, is_list: nd0.is_list, def_level: nd0.def_level, rep_level: nd0.rep_level, children: kids })
+                }
+            }
+            out[0] = SNode { name: el.name.clone(), rep: rep, is_leaf: false, leaf_index: 0u64, is_list: el.is_list, def_level: ndef, rep_level: nrep, children: root_children }
+            (cur_idx, cur_leaf, out)
+        },
+    }
+}
+
+fn build_schema_tree(meta: FileMetaData) -> SchemaTree fails { Error } {
+    let schema = meta.schema.clone()
+    if schema.is_empty() {
+        fail .UnsupportedSchema { msg: "empty schema" }
+    }
+    let root_children: i32 = match schema[0].num_children {
+        .Some(c) => c,
+        .None => fail .UnsupportedSchema { msg: "root schema element missing num_children" },
+    }
+    if root_children < 0i32 {
+        fail .UnsupportedSchema { msg: "negative root child count" }
+    }
+    let nodes: Vec<SNode> = []
+    let tops: Vec<u64> = []
+    let cur_idx: u64 = 1u64
+    let cur_leaf: u64 = 0u64
+    for _ in 0..root_children.to_u64() {
+        let sub = build_snode_subtree(schema, cur_idx, 0u64, 0u64, cur_leaf)?
+        cur_idx = sub.0
+        cur_leaf = sub.1
+        let base = nodes.len()
+        tops.push(base)
+        for ni in 0..sub.2.len() {
+            let nd0 = sub.2[ni].clone()
+            let kids: Vec<u64> = []
+            for ci in nd0.children.clone() {
+                kids.push(ci + base)
+            }
+            nodes.push(SNode { name: nd0.name.clone(), rep: nd0.rep, is_leaf: nd0.is_leaf, leaf_index: nd0.leaf_index, is_list: nd0.is_list, def_level: nd0.def_level, rep_level: nd0.rep_level, children: kids })
+        }
+    }
+    if cur_idx != schema.len() || cur_leaf != meta.leaves.len() {
+        fail .UnsupportedSchema { msg: "inconsistent schema tree and leaf count" }
+    }
+    SchemaTree { nodes: nodes, tops: tops }
+}
+
+fn snode_leaves(tree: SchemaTree, node_idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nd = tree.nodes[node_idx].clone()
+    if nd.is_leaf {
+        out.push(nd.leaf_index)
+    } else {
+        for c in nd.children {
+            for li in snode_leaves(tree, c) {
+                out.push(li)
+            }
+        }
+    }
+    out
+}
+
+fn snode_type(tree: SchemaTree, node_idx: u64, meta: FileMetaData) -> duckblood.types.DataType fails { Error } {
+    let nd = tree.nodes[node_idx].clone()
+    if nd.is_leaf {
+        return scan_type(meta.leaves[nd.leaf_index].clone())?
+    }
+    if nd.is_list {
+        let rep_idx = nd.children[0]
+        let rep_nd = tree.nodes[rep_idx].clone()
+        let elem_idx: u64 = if rep_nd.is_leaf {
+            rep_idx
+        } else {
+            if rep_nd.children.len() == 0u64 {
+                fail .UnsupportedSchema { msg: "LIST group has no element" }
+            }
+            rep_nd.children[0]
+        }
+        let et = snode_type(tree, elem_idx, meta)?
+        return duckblood.types.list_of(et)
+    }
+    .Struct
+}
+
+fn split_leaf_rows(reps: Vec<u32>, defs: Vec<u32>, vals: Vec<duckblood.types.Value>, rg_rows: u64) -> Vec<Vec<NestEntry>> fails { Error } {
+    let rows: Vec<Vec<NestEntry>> = []
+    let cur: Vec<NestEntry> = []
+    for i in 0..reps.len() {
+        if i > 0u64 && reps[i] == 0u32 {
+            rows.push(cur.clone())
+            cur.clear()
+        }
+        cur.push(NestEntry { rep: reps[i], def: defs[i], val: vals[i].clone() })
+    }
+    if cur.len() > 0u64 {
+        rows.push(cur.clone())
+    }
+    if rows.len() != rg_rows {
+        fail .InvalidPage
+    }
+    rows
+}
+
+fn split_repeated_entries(entries: Vec<NestEntry>, rep_level: u64) -> Vec<Vec<NestEntry>> {
+    let chunks: Vec<Vec<NestEntry>> = []
+    let cur: Vec<NestEntry> = []
+    for e in entries {
+        if cur.len() > 0u64 && e.rep.to_u64() <= rep_level {
+            chunks.push(cur.clone())
+            cur.clear()
+        }
+        cur.push(e.clone())
+    }
+    if cur.len() > 0u64 {
+        chunks.push(cur.clone())
+    }
+    chunks
+}
+
+fn decode_nested_node(tree: SchemaTree, node_idx: u64, slices: Vec<Vec<NestEntry>>, meta: FileMetaData) -> duckblood.types.Value fails { Error } {
+    let nd = tree.nodes[node_idx].clone()
+    if nd.is_leaf {
+        let s = slices[nd.leaf_index].clone()
+        if s.len() == 0u64 {
+            return .Null
+        }
+        let e = s[0].clone()
+        if e.def.to_u64() == meta.leaves[nd.leaf_index].max_def_level {
+            return e.val
+        }
+        return .Null
+    }
+    let leaves = snode_leaves(tree.clone(), node_idx)
+    if leaves.len() == 0u64 {
+        return .Null
+    }
+    let rep_slice = slices[leaves[0]].clone()
+    if rep_slice.len() == 0u64 {
+        return .Null
+    }
+    let first_def = rep_slice[0].def.to_u64()
+    if nd.is_list {
+        if nd.rep == .Optional && first_def < nd.def_level {
+            return .Null
+        }
+        let rep_idx = nd.children[0]
+        let rep_nd = tree.nodes[rep_idx].clone()
+        if first_def < rep_nd.def_level {
+            return duckblood.types.Value.List([])
+        }
+        let elem_idx: u64 = if rep_nd.is_leaf {
+            rep_idx
+        } else {
+            if rep_nd.children.len() == 0u64 {
+                fail .UnsupportedSchema { msg: "LIST group has no element" }
+            }
+            rep_nd.children[0]
+        }
+        let elem_leaves = snode_leaves(tree.clone(), elem_idx)
+        let chunks_by_leaf: Vec<Vec<Vec<NestEntry>>> = []
+        for _ in 0..meta.leaves.len() {
+            let empty: Vec<Vec<NestEntry>> = []
+            chunks_by_leaf.push(empty)
+        }
+        let nchunks: u64 = 0
+        let first_set = false
+        for li in elem_leaves.clone() {
+            let ch = split_repeated_entries(slices[li].clone(), rep_nd.rep_level)
+            if !first_set {
+                nchunks = ch.len()
+                first_set = true
+            }
+            chunks_by_leaf[li] = ch
+        }
+        let out: Vec<duckblood.types.Value> = []
+        for k in 0..nchunks {
+            let child_slices: Vec<Vec<NestEntry>> = []
+            for li in 0..meta.leaves.len() {
+                let one: Vec<NestEntry> = []
+                child_slices.push(one)
+            }
+            for ei in 0..elem_leaves.len() {
+                let li = elem_leaves[ei]
+                if k < chunks_by_leaf[li].len() {
+                    child_slices[li] = chunks_by_leaf[li][k].clone()
+                } else {
+                    fail .InvalidPage
+                }
+            }
+            out.push(decode_nested_node(tree, elem_idx, child_slices, meta)?)
+        }
+        return duckblood.types.Value.List(out)
+    }
+    // Struct group.
+    if nd.rep == .Optional && first_def < nd.def_level {
+        return .Null
+    }
+    let fields: Vec<(str, duckblood.types.Value)> = []
+    for c in nd.children.clone() {
+        let cn = tree.nodes[c].clone()
+        let v = decode_nested_node(tree, c, slices, meta)?
+        fields.push((cn.name.clone(), v))
+    }
+    duckblood.types.Value.Struct(fields)
+}
+
+fn decode_page_non_null_values(
+    pp: PreparedPage,
+    body: [u8],
+    pt: PhysicalType,
+    has_dict: bool,
+    dict_len: u64,
+    is_decimal: bool,
+    is_tz: bool,
+    is_interval: bool,
+    fixed_len: u64,
+    dec_scale: i64,
+    mut sc: QueryScratch,
+) -> Vec<duckblood.types.Value> fails { Error } {
+    let vals: Vec<duckblood.types.Value> = []
+    if pp.non_null == 0u64 {
+        return vals
+    }
+    let pay_vec: Vec<u8> = if pp.in_page_buf {
+        sc.page_buf.view_of()[pp.val_start..pp.val_start + pp.val_len].to_vec()
+    } else {
+        body[pp.val_start..pp.val_start + pp.val_len].to_vec()
+    }
+    let pay: [u8] = pay_vec.view_of()
+    if pp.encoding == .Plain {
+        decode_plain_values(pay, pp.non_null, pt, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut vals)?
+    } else if pp.encoding == .Rle {
+        if pt != .Boolean {
+            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+        }
+        if pay.len() < 4u64 { fail .Truncated }
+        let enc_len = std.bytes.load_u32_le(pay, 0u64).to_u64()
+        if enc_len > pay.len() - 4u64 { fail .Truncated }
+        let _ = decode_rle_u32(pay[4..4 + enc_len], 1u64, pp.non_null, mut sc.codes)?
+        for i in 0..pp.non_null {
+            vals.push(.Bool(sc.codes[i] != 0u32))
+        }
+    } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+        if !has_dict { fail .InvalidDictionary }
+        decode_dict_values(pay, pp.non_null, pt, dict_len, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut sc, mut vals)?
+    } else if pp.encoding == .DeltaBinaryPacked {
+        decode_delta_values(pay, pp.non_null, pt, mut sc, mut vals)?
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+    if vals.len() != pp.non_null {
+        fail .InvalidPage
+    }
+    vals
+}
+
+fn read_nested_leaf_chunk(chunk: [u8], codec: CompressionCodec, leaf: LeafColumn, mut sc: QueryScratch) -> LeafEntries fails { Error } {
+    let pt: PhysicalType = leaf.phys_type
+    let is_decimal: bool = leaf.converted_type == .Some(5) && (pt == .ByteArray || pt == .FixedLenByteArray)
+    let is_tz: bool = leaf.converted_type == .Some(10) && pt == .Int64
+    let is_interval: bool = leaf.converted_type == .Some(21) && pt == .FixedLenByteArray
+    let fixed_len: u64 = if leaf.type_length > 0i32 { leaf.type_length.to_u64() } else { 0u64 }
+    let dec_scale: i64 = match leaf.scale { .Some(v) => v.to_i64(), .None => 0i64 }
+    let entries: Vec<NestEntry> = []
+    let pos: u64 = 0u64
+    let has_dict = false
+    let dict_len: u64 = 0u64
+    while pos < chunk.len() {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        if body_off > chunk.len() || comp_len > chunk.len() - body_off {
+            fail .Truncated
+        }
+        let body: [u8] = chunk[body_off..body_off + comp_len]
+        pos = body_off + comp_len
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, fixed_len, mut sc)?
+            has_dict = true
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        let pp = prepare_nested_data_page(hdr, body, codec, leaf, mut sc)?
+        let vals = decode_page_non_null_values(pp, body, pt, has_dict, dict_len, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut sc)?
+        let vi: u64 = 0u64
+        for i in 0..pp.num_values {
+            let def = sc.def_values[i]
+            let rep = sc.rep_values[i]
+            if def.to_u64() == leaf.max_def_level {
+                if vi >= vals.len() { fail .InvalidPage }
+                entries.push(NestEntry { rep: rep, def: def, val: vals[vi].clone() })
+                vi += 1u64
+            } else {
+                entries.push(NestEntry { rep: rep, def: def, val: duckblood.types.Value.Null })
+            }
+        }
+        if vi != vals.len() {
+            fail .InvalidPage
+        }
+    }
+    LeafEntries { entries: entries }
+}
+
+fn read_nested_rows(file: [u8], meta: FileMetaData, tree: SchemaTree, top_node: u64, rg_i: u64, rg_rows: u64, mut sc: QueryScratch) -> Vec<duckblood.types.Value> fails { Error } {
+    let leaves = snode_leaves(tree, top_node)
+    let rows_by_leaf: Vec<Vec<Vec<NestEntry>>> = []
+    for li in 0..meta.leaves.len() {
+        let empty: Vec<Vec<NestEntry>> = []
+        rows_by_leaf.push(empty)
+    }
+    for li in leaves.clone() {
+        let (codec, _, start, clen) = resolve_chunk_loc(meta, rg_i, li, file.len())?
+        let chunk: [u8] = file[start..start + clen]
+        let le = read_nested_leaf_chunk(chunk, codec, meta.leaves[li].clone(), mut sc)?
+        let reps: Vec<u32> = []
+        let defs: Vec<u32> = []
+        let vals: Vec<duckblood.types.Value> = []
+        for e in le.entries {
+            reps.push(e.rep)
+            defs.push(e.def)
+            vals.push(e.val.clone())
+        }
+        rows_by_leaf[li] = split_leaf_rows(reps, defs, vals, rg_rows)?
+    }
+    let out: Vec<duckblood.types.Value> = []
+    for r in 0..rg_rows {
+        let slices: Vec<Vec<NestEntry>> = []
+        for li in 0..meta.leaves.len() {
+            let one: Vec<NestEntry> = []
+            slices.push(one)
+        }
+        for ei in 0..leaves.len() {
+            let li = leaves[ei]
+            slices[li] = rows_by_leaf[li][r].clone()
+        }
+        out.push(decode_nested_node(tree, top_node, slices, meta)?)
+    }
+    out
+}
+
+priv fn scan_type(leaf: LeafColumn) -> duckblood.types.DataType fails { Error } {
+    if leaf.converted_type == .Some(5) {
+        let p: i64 = match leaf.precision { .Some(v) => v.to_i64(), .None => 0i64 }
+        let sc: i64 = match leaf.scale { .Some(v) => v.to_i64(), .None => 0i64 }
+        if p < 1i64 || p > 39i64 || sc < 0i64 || sc > p {
+            fail .UnsupportedSchema { msg: "unsupported Parquet DECIMAL precision/scale" }
+        }
+        return .Decimal(p, sc)
+    }
+    if leaf.converted_type == .Some(10) && leaf.phys_type == .Int64 {
+        return .TimestampTz
+    }
+    if leaf.converted_type == .Some(21) {
+        if leaf.phys_type != .FixedLenByteArray || leaf.type_length != 12i32 {
+            fail .UnsupportedSchema { msg: "Parquet INTERVAL converted type requires FIXED_LEN_BYTE_ARRAY(12)" }
+        }
+        return .Interval
+    }
+    match leaf.phys_type {
+        .Boolean => .Boolean,
+        .Int32 | .Int64 => .Integer,
+        .Float | .Double => .Double,
+        .ByteArray => .Varchar,
+        _ => fail .UnsupportedType { code: physical_type_code(leaf.phys_type) },
+    }
+}
+
+fn scan_twos_lo(lo: u64) -> u64 {
+    if lo == 0u64 { 0u64 } else { 18446744073709551615u64 - lo + 1u64 }
+}
+
+fn scan_twos_hi(hi: u64, lo: u64) -> u64 {
+    if lo == 0u64 { 18446744073709551615u64 - hi + 1u64 } else { 18446744073709551615u64 - hi }
+}
+
+priv fn interval_from_parquet12(raw: [u8]) -> duckblood.types.Value fails { Error } {
+    if raw.len() != 12u64 {
+        fail .UnsupportedSchema { msg: "invalid Parquet INTERVAL byte length" }
+    }
+    let months = std.bytes.load_i32_le(raw, 0u64).to_i64()
+    let days = std.bytes.load_i32_le(raw, 4u64).to_i64()
+    let millis = std.bytes.load_u32_le(raw, 8u64).to_i64()
+    .Interval(months, days, millis * 1000i64)
+}
+
+priv fn decimal_from_be(raw: [u8], sc: i64) -> duckblood.types.Value fails { Error } {
+    let n0 = raw.len()
+    if n0 == 0u64 {
+        return .Decimal(false, 0u64, 0u64, sc)
+    }
+    let first_neg = (raw[0] & 0x80u8) != 0u8
+    let start: u64 = 0u64
+    while start + 1u64 < n0 {
+        let rem = n0 - start
+        if first_neg {
+            if rem <= 16u64 || raw[start] != 0xffu8 { break }
+            start += 1u64
+        } else {
+            if rem <= 17u64 || raw[start] != 0x00u8 { break }
+            start += 1u64
+        }
+    }
+    let n = n0 - start
+    if n > 17u64 {
+        fail .UnsupportedSchema { msg: "Parquet DECIMAL value exceeds 128 bits" }
+    }
+    if n == 17u64 {
+        if raw[start] != 0u8 {
+            fail .UnsupportedSchema { msg: "Parquet DECIMAL value exceeds 128 bits" }
+        }
+        let hi = std.bytes.load_u64_be(raw[start + 1u64..start + 17u64], 0u64)
+        let lo = std.bytes.load_u64_be(raw[start + 1u64..start + 17u64], 8u64)
+        return .Decimal(false, hi, lo, sc)
+    }
+    let raw = raw[start..n0]
+    let neg = (raw[0] & 0x80u8) != 0u8
+    let fill: u8 = if neg { 0xffu8 } else { 0x00u8 }
+    let arr: Vec<u8> = Vec.with_capacity_u8(16u64)
+    arr.resize_u8(16u64, fill)
+    let off = 16u64 - n
+    for i in 0..n {
+        arr[off + i] = raw[i]
+    }
+    let raw_hi = std.bytes.load_u64_be(arr.view_of(), 0u64)
+    let raw_lo = std.bytes.load_u64_be(arr.view_of(), 8u64)
+    let hi: u64 = if neg { scan_twos_hi(raw_hi, raw_lo) } else { raw_hi }
+    let lo: u64 = if neg { scan_twos_lo(raw_lo) } else { raw_lo }
+    .Decimal(neg && (hi != 0u64 || lo != 0u64), hi, lo, sc)
+}
+
+priv fn scan_text(bytes: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .UnsupportedSchema { msg: "non-UTF-8 BYTE_ARRAY value" },
+    }
+}
+
+priv fn decode_plain_values(pay: [u8], count: u64, pt: PhysicalType, is_decimal: bool, is_tz: bool, is_interval: bool, fixed_len: u64, sc: i64, mut vals: Vec<duckblood.types.Value>) fails { Error } {
+    if pt == .Boolean {
+        let need = (count + 7u64) / 8u64
+        if need > pay.len() {
+            fail .Truncated
+        }
+        for i in 0..count {
+            let bi = i >> 3u64
+            let bit = (pay[bi] >> (i & 7u64).to_u8()) & 1u8
+            vals.push(.Bool(bit != 0u8))
+        }
+    } else if pt == .Float {
+        if count > pay.len() / 4 {
+            fail .Truncated
+        }
+        for i in 0..count {
+            let bits32 = std.bytes.load_u32_le(pay, i * 4)
+            vals.push(.Float(std.f32.from_bits(bits32).to_f64()))
+        }
+    } else if pt == .Int32 {
+        if count > pay.len() / 4 {
+            fail .Truncated
+        }
+        for i in 0..count {
+            vals.push(.Int(std.bytes.load_i32_le(pay, i * 4).to_i64()))
+        }
+    } else if pt == .Int64 {
+        if count > pay.len() / 8 {
+            fail .Truncated
+        }
+        for i in 0..count {
+            let v = std.bytes.load_i64_le(pay, i * 8)
+            if is_tz { vals.push(.TimestampTz(v)) } else { vals.push(.Int(v)) }
+        }
+    } else if pt == .Double {
+        if count > pay.len() / 8 {
+            fail .Truncated
+        }
+        for i in 0..count {
+            vals.push(.Float(std.f64.from_bits(std.bytes.load_u64_le(pay, i * 8))))
+        }
+    } else if pt == .ByteArray {
+        let pos: u64 = 0
+        let plen = pay.len()
+        for _ in 0..count {
+            if plen - pos < 4 {
+                fail .Truncated
+            }
+            let slen = std.bytes.load_u32_le(pay, pos).to_u64()
+            pos += 4
+            if slen > plen - pos {
+                fail .Truncated
+            }
+            if is_decimal {
+                vals.push(decimal_from_be(pay[pos..pos + slen], sc)?)
+            } else {
+                vals.push(.Text(scan_text(pay[pos..pos + slen])?))
+            }
+            pos += slen
+        }
+    } else if pt == .FixedLenByteArray {
+        if fixed_len == 0u64 || count > pay.len() / fixed_len {
+            fail .Truncated
+        }
+        for i in 0..count {
+            let start = i * fixed_len
+            let raw = pay[start..start + fixed_len]
+            if is_decimal {
+                vals.push(decimal_from_be(raw, sc)?)
+            } else if is_interval {
+                vals.push(interval_from_parquet12(raw)?)
+            } else {
+                fail .UnsupportedType { code: physical_type_code(pt) }
+            }
+        }
+    } else {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+}
+
+priv fn decode_dict_values(pay: [u8], count: u64, pt: PhysicalType, dict_len: u64, is_decimal: bool, is_tz: bool, is_interval: bool, fixed_len: u64, dec_scale: i64, mut sc: QueryScratch, mut vals: Vec<duckblood.types.Value>) fails { Error } {
+    decode_dict_codes(pay, count, mut sc.codes)?
+    if sc.codes.len() < count {
+        fail .InvalidDictionary
+    }
+    for i in 0..count {
+        let code = sc.codes[i].to_u64()
+        if code >= dict_len {
+            fail .InvalidDictionary
+        }
+        if pt == .Boolean {
+            vals.push(.Bool(sc.dict_i32[code] != 0i32))
+        } else if pt == .Float {
+            vals.push(.Float(sc.dict_f64[code]))
+        } else if pt == .Int32 {
+            vals.push(.Int(sc.dict_i32[code].to_i64()))
+        } else if pt == .Int64 {
+            if is_tz { vals.push(.TimestampTz(sc.dict_i64[code])) } else { vals.push(.Int(sc.dict_i64[code])) }
+        } else if pt == .Double {
+            vals.push(.Float(sc.dict_f64[code]))
+        } else if pt == .ByteArray {
+            let off0 = sc.dict_str_off[code]
+            let off1 = sc.dict_str_off[code + 1]
+            let slice: [u8] = sc.dict_str_data.view_of()[off0..off1]
+            if is_decimal { vals.push(decimal_from_be(slice, dec_scale)?) } else { vals.push(.Text(scan_text(slice)?)) }
+        } else if pt == .FixedLenByteArray {
+            let off0 = sc.dict_str_off[code]
+            let off1 = sc.dict_str_off[code + 1]
+            let slice: [u8] = sc.dict_str_data.view_of()[off0..off1]
+            if slice.len() != fixed_len {
+                fail .InvalidDictionary
+            }
+            if is_decimal {
+                vals.push(decimal_from_be(slice, dec_scale)?)
+            } else if is_interval {
+                vals.push(interval_from_parquet12(slice)?)
+            } else {
+                fail .UnsupportedType { code: physical_type_code(pt) }
+            }
+        } else {
+            fail .UnsupportedType { code: physical_type_code(pt) }
+        }
+    }
+}
+
+priv fn decode_delta_values(pay: [u8], count: u64, pt: PhysicalType, mut sc: QueryScratch, mut vals: Vec<duckblood.types.Value>) fails { Error } {
+    if pt != .Int32 && pt != .Int64 {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+    decode_delta_binary_packed_i64(pay, count, pt == .Int32, mut sc.delta_vals)?
+    if sc.delta_vals.len() < count {
+        fail .InvalidDelta
+    }
+    for i in 0..count {
+        vals.push(.Int(sc.delta_vals[i]))
+    }
+}
+
+priv fn decode_data_page_values(pp: PreparedPage, body: [u8], pt: PhysicalType, has_dict: bool, dict_len: u64, is_decimal: bool, is_tz: bool, is_interval: bool, fixed_len: u64, dec_scale: i64, mut sc: QueryScratch, mut out: Vec<duckblood.types.Value>) fails { Error } {
+    if pp.non_null == 0 {
+        for _ in 0..pp.num_values {
+            out.push(duckblood.types.Value.Null)
+        }
+        return
+    }
+    let pay_vec: Vec<u8> = if pp.in_page_buf {
+        sc.page_buf.view_of()[pp.val_start..pp.val_start + pp.val_len].to_vec()
+    } else {
+        body[pp.val_start..pp.val_start + pp.val_len].to_vec()
+    }
+    let pay: [u8] = pay_vec.view_of()
+    let vals: Vec<duckblood.types.Value> = []
+    if pp.encoding == .Plain {
+        decode_plain_values(pay, pp.non_null, pt, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut vals)?
+    } else if pp.encoding == .Rle {
+        if pt != .Boolean {
+            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+        }
+        if pay.len() < 4u64 {
+            fail .Truncated
+        }
+        let enc_len = std.bytes.load_u32_le(pay, 0u64).to_u64()
+        if enc_len > pay.len() - 4u64 {
+            fail .Truncated
+        }
+        let _ = decode_rle_u32(pay[4..4 + enc_len], 1u64, pp.non_null, mut sc.codes)?
+        if sc.codes.len() < pp.non_null {
+            fail .InvalidPage
+        }
+        for i in 0..pp.non_null {
+            vals.push(.Bool(sc.codes[i] != 0u32))
+        }
+    } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+        if !has_dict {
+            fail .InvalidDictionary
+        }
+        decode_dict_values(pay, pp.non_null, pt, dict_len, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut sc, mut vals)?
+    } else if pp.encoding == .DeltaBinaryPacked {
+        decode_delta_values(pay, pp.non_null, pt, mut sc, mut vals)?
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+    if pp.all_valid {
+        if vals.len() != pp.num_values {
+            fail .InvalidPage
+        }
+        for i in 0..vals.len() {
+            out.push(vals[i].clone())
+        }
+        return
+    }
+    let vi: u64 = 0
+    for r in 0..pp.num_values {
+        let word: u64 = sc.def_bits[r >> 6]
+        let bit: u64 = (word >> (r & 63)) & 1
+        if bit == 1 {
+            if vi >= vals.len() {
+                fail .InvalidPage
+            }
+            out.push(vals[vi].clone())
+            vi += 1
+        } else {
+            out.push(duckblood.types.Value.Null)
+        }
+    }
+    if vi != vals.len() {
+        fail .InvalidPage
+    }
+}
+
+fn page_stats_can_match(ci: ColumnIndex, page_idx: u64, leaf: LeafColumn, pred: Predicate, page_rows: u64) -> bool {
+    let st = Statistics.empty()
+    let null_page = ci.null_pages[page_idx]
+    st.null_count = match ci.null_counts {
+        .Some(nc) => {
+            if page_idx < nc.len() { .Some(nc[page_idx]) } else { .None }
+        },
+        .None => if null_page { .Some(page_rows.to_i64()) } else { .None },
+    }
+    if !null_page {
+        st.min_value = ci.min_values[page_idx].clone()
+        st.max_value = ci.max_values[page_idx].clone()
+        st.has_min_value = true
+        st.has_max_value = true
+    }
+    stats_can_match(st, page_rows.to_i64(), leaf, pred)
+}
+
+fn validate_page_layout(oi: OffsetIndex, n_pages: u64, rg_rows: u64) -> bool {
+    if rg_rows == 0 || oi.page_locations.len() != n_pages || n_pages == 0 {
+        return false
+    }
+    let prev: u64 = 0
+    for i in 0..n_pages {
+        let loc = oi.page_locations[i].clone()
+        if loc.first_row_index < 0 {
+            return false
+        }
+        let fr = loc.first_row_index.to_u64()
+        if i == 0 {
+            if fr != 0 {
+                return false
+            }
+        } else if fr <= prev || fr >= rg_rows {
+            return false
+        }
+        prev = fr
+    }
+    true
+}
+
+/// Use ColumnIndex/OffsetIndex (when present) to clear rows belonging to pages whose min/max
+/// statistics prove they cannot satisfy a predicate. Returns true when any row was pruned.
+fn apply_page_index_selection(file: [u8], meta: FileMetaData, rg_i: u64, rg_rows: u64, preds: Vec<Predicate>, mut sc: QueryScratch) -> bool fails { Error } {
+    let reset = false
+    let pruned = false
+    for pi in 0..preds.len() {
+        let ci = preds[pi].col_index
+        let oi_opt = read_offset_index_slice(file, meta, rg_i, ci)?
+        if oi_opt is .None {
+            continue
+        }
+        let oi = match oi_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let col_opt = read_column_index_slice(file, meta, rg_i, ci)?
+        if col_opt is .None {
+            continue
+        }
+        let col_index = match col_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let npages = oi.page_locations.len()
+        if !validate_page_layout(oi.clone(), col_index.null_pages.len(), rg_rows) {
+            continue
+        }
+        if npages != col_index.min_values.len() || npages != col_index.max_values.len() {
+            continue
+        }
+        if !reset {
+            bitset_reset(mut sc.sel_bits, rg_rows, true)?
+            reset = true
+        }
+        for p in 0..npages {
+            let start = oi.page_locations[p].first_row_index.to_u64()
+            let end: u64 = if p + 1 < npages { oi.page_locations[p + 1].first_row_index.to_u64() } else { rg_rows }
+            if end <= start {
+                continue
+            }
+            let page_rows = end - start
+            if !page_stats_can_match(col_index, p, meta.leaves[ci], preds[pi], page_rows) {
+                bitset_clear_range(mut sc.sel_bits.view_of_mut(), start, page_rows)
+                pruned = true
+            }
+        }
+    }
+    pruned
+}
+
+priv fn read_scan_chunk(chunk: [u8], codec: CompressionCodec, leaf: LeafColumn, rg_rows: u64, use_sel: bool, mut sc: QueryScratch) -> Vec<duckblood.types.Value> fails { Error } {
+    let pt: PhysicalType = leaf.phys_type
+    let is_decimal: bool = leaf.converted_type == .Some(5) && (pt == .ByteArray || pt == .FixedLenByteArray)
+    let is_tz: bool = leaf.converted_type == .Some(10) && pt == .Int64
+    let is_interval: bool = leaf.converted_type == .Some(21) && pt == .FixedLenByteArray
+    let fixed_len: u64 = if leaf.type_length > 0i32 { leaf.type_length.to_u64() } else { 0u64 }
+    let dec_scale: i64 = match leaf.scale { .Some(v) => v.to_i64(), .None => 0i64 }
+    let is_optional: bool = leaf.repetition == .Optional
+    let out: Vec<duckblood.types.Value> = []
+    let pos: u64 = 0
+    let seen: u64 = 0
+    let has_dict = false
+    let dict_len: u64 = 0
+    while seen < rg_rows {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        if body_off > chunk.len() || comp_len > chunk.len() - body_off {
+            fail .Truncated
+        }
+        let body: [u8] = chunk[body_off..body_off + comp_len]
+        pos = body_off + comp_len
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, fixed_len, mut sc)?
+            has_dict = true
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        let page_nv: u64 = data_page_num_values(hdr)?
+        if page_nv > rg_rows - seen {
+            fail .InvalidPage
+        }
+        if use_sel && !bitset_any_in_range(sc.sel_bits, seen, page_nv) {
+            seen += page_nv
+            continue
+        }
+        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        if pp.num_values != page_nv {
+            fail .InvalidPage
+        }
+        let page_vals: Vec<duckblood.types.Value> = []
+        decode_data_page_values(pp, body, pt, has_dict, dict_len, is_decimal, is_tz, is_interval, fixed_len, dec_scale, mut sc, mut page_vals)?
+        if use_sel {
+            if page_vals.len() != page_nv {
+                fail .InvalidPage
+            }
+            for j in 0..page_nv {
+                if bitset_test(sc.sel_bits, seen + j) {
+                    out.push(page_vals[j].clone())
+                }
+            }
+        } else {
+            for j in 0..page_vals.len() {
+                out.push(page_vals[j].clone())
+            }
+        }
+        seen += page_nv
+    }
+    if seen != rg_rows {
+        fail .InvalidPage
+    }
+    out
+}
+
+/// Return leaf column names and engine types without decoding data pages.
+pub fn scan_schema_slice(file: [u8]) -> Vec<(str, duckblood.types.DataType)> fails { Error } {
+    let meta = read_metadata_slice(file)?
+    let tree = build_schema_tree(meta.clone())?
+    let out: Vec<(str, duckblood.types.DataType)> = []
+    for ti in 0..tree.tops.len() {
+        let ni = tree.tops[ti]
+        let nd = tree.nodes[ni].clone()
+        out.push((nd.name.clone(), snode_type(tree, ni, meta)?))
+    }
+    out
+}
+
+/// Materialize selected leaf columns (indices into the file schema) and skip row groups that
+/// cannot satisfy any of `preds` according to Parquet min/max statistics. Projection indices
+/// are returned in the requested order; the outer engine filter still evaluates the original
+/// predicate over surviving rows, so row-group pruning never changes results.
+pub fn read_table_slice_projected(file: [u8], projection: Vec<u64>, preds: Vec<Predicate>) -> ScanTable fails { Error } {
+    let meta = read_metadata_slice(file)?
+    let tree = build_schema_tree(meta.clone())?
+    let ncols: u64 = meta.leaves.len()
+    let ntop: u64 = tree.tops.len()
+    if ncols == 0 || ntop == 0 {
+        fail .UnsupportedSchema { msg: "Parquet file has no leaf columns" }
+    }
+    for pi in 0..projection.len() {
+        if projection[pi] >= ntop {
+            fail .InvalidQuery { msg: "projection column index out of range" }
+        }
+    }
+    let columns: Vec<ScanColumn> = []
+    for pi in 0..projection.len() {
+        let ni = tree.tops[projection[pi]]
+        let nd = tree.nodes[ni].clone()
+        let ty = snode_type(tree, ni, meta)?
+        columns.push(ScanColumn { name: nd.name.clone(), ty: ty, values: [] })
+    }
+    let has_nested = false
+    for ti in 0..ntop {
+        if !tree.nodes[tree.tops[ti]].is_leaf {
+            has_nested = true
+        }
+    }
+    let preds_eff: Vec<Predicate> = if has_nested { [] } else { preds }
+    let sc = QueryScratch.new()
+    let total_rows: u64 = 0
+    for rg_i in 0..meta.row_groups.len() {
+        if preds_eff.len() > 0 {
+            if !row_group_can_match(meta, rg_i, preds_eff)? {
+                continue
+            }
+            if !row_group_bloom_can_match(file, meta, rg_i, preds_eff) {
+                continue
+            }
+        }
+        let rg = meta.row_groups[rg_i].clone()
+        let rg_rows: u64 = rg.num_rows.to_u64()
+        if rg.columns.len() != ncols {
+            fail .InvalidPage
+        }
+        if rg_rows > MAX_RG_ROWS {
+            fail .SizeLimit
+        }
+        let use_sel = if preds_eff.len() > 0 && rg_rows > 0 {
+            apply_page_index_selection(file, meta, rg_i, rg_rows, preds_eff, mut sc)?
+        } else {
+            false
+        }
+        let selected_rows: u64 = if use_sel { bitset_count(sc.sel_bits, bitset_words(rg_rows)) } else { rg_rows }
+        if selected_rows == 0 {
+            continue
+        }
+        if projection.len() == 0 {
+            total_rows += selected_rows
+            continue
+        }
+        for pi in 0..projection.len() {
+            let ni = tree.tops[projection[pi]]
+            let nd = tree.nodes[ni].clone()
+            if nd.is_leaf {
+                let ci = nd.leaf_index
+                let (codec, nvals, start, clen) = resolve_chunk_loc(meta, rg_i, ci, file.len())?
+                if nvals != rg_rows {
+                    fail .InvalidPage
+                }
+                let chunk: [u8] = file[start..start + clen]
+                let vals = read_scan_chunk(chunk, codec, meta.leaves[ci].clone(), rg_rows, use_sel, mut sc)?
+                if vals.len() != selected_rows {
+                    fail .InvalidPage
+                }
+                for vi in 0..vals.len() {
+                    columns[pi].values.push(vals[vi].clone())
+                }
+            } else {
+                if use_sel {
+                    fail .UnsupportedSchema { msg: "predicate selection on nested Parquet columns is not supported" }
+                }
+                let vals = read_nested_rows(file, meta, tree, ni, rg_i, rg_rows, mut sc)?
+                if vals.len() != rg_rows {
+                    fail .InvalidPage
+                }
+                for vi in 0..vals.len() {
+                    columns[pi].values.push(vals[vi].clone())
+                }
+            }
+        }
+        total_rows += selected_rows
+    }
+    ScanTable { columns: columns, row_count: total_rows }
+}
+
+/// Materialize every row group and column of a flat Parquet file.
+priv fn read_table_slice(file: [u8]) -> ScanTable fails { Error } {
+    let schema = scan_schema_slice(file)?
+    let projection: Vec<u64> = []
+    for i in 0..schema.len() {
+        projection.push(i)
+    }
+    let no_preds: Vec<Predicate> = []
+    read_table_slice_projected(file, projection, no_preds)?
+}
+
+test "parquet row materialization on upstream DuckDB test file" {
+    provide { std.sys.Host } {
+        let path = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/data/parquet-testing/required_dictionary_single_page.parquet"
+        let bytes = std.sys.Fs.read(path)?
+        let t = read_table_slice(bytes)?
+        assert t.row_count == 6001
+        assert t.columns.len() == 1
+        assert t.columns[0].ty == .Integer
+        assert t.columns[0].values.len() == 6001
+        assert duckblood.types.value_identical(t.columns[0].values[0], .Int(1))
+        assert duckblood.types.value_identical(t.columns[0].values[6000], .Int(1))
+    }
+}
+
+test "parquet page index and bloom metadata parsing with page-level pruning" {
+    provide { std.sys.Host } {
+        let base = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/data/parquet-testing"
+        let bytes = std.sys.Fs.read("${base}/page_index/spark_row_groups_v2.parquet")?
+        let meta = read_metadata_slice(bytes)?
+        assert meta.row_groups.len() == 1
+        assert meta.row_groups[0].num_rows == 4000
+        let cc = meta.row_groups[0].columns[0]
+        assert cc.offset_index_offset is .Some(_)
+        assert cc.column_index_offset is .Some(_)
+        let oi_opt = read_offset_index_slice(bytes, meta.clone(), 0, 0)?
+        let ci_opt = read_column_index_slice(bytes, meta.clone(), 0, 0)?
+        match oi_opt {
+            .Some(oi) => {
+                assert oi.page_locations.len() == 16
+                assert oi.page_locations[0].first_row_index == 0
+                assert oi.page_locations[12].first_row_index == 3000
+                assert oi.page_locations[15].first_row_index == 3750
+            },
+            .None => assert false,
+        }
+        match ci_opt {
+            .Some(ci) => {
+                assert ci.null_pages.len() == 16
+                assert ci.min_values.len() == 16 && ci.max_values.len() == 16
+                assert ci.boundary_order == 1
+                assert ci.null_counts is .Some(_)
+            },
+            .None => assert false,
+        }
+        // Row-group stats cover all 4000 rows, but page indexes prune to one 250-row page.
+        let eq: Vec<Predicate> = [Predicate { col_index: 0, op: .Eq, value: PredValue.Int { v: 3000 } }]
+        assert row_group_can_match(meta.clone(), 0, eq.clone())?
+        let projected = read_table_slice_projected(bytes, [0], eq)?
+        assert projected.row_count == 250
+        assert projected.columns[0].values.len() == 250
+        assert duckblood.types.value_identical(projected.columns[0].values[0], .Int(3000))
+        assert duckblood.types.value_identical(projected.columns[0].values[249], .Int(3249))
+        let range_preds: Vec<Predicate> = [
+            Predicate { col_index: 0, op: .Ge, value: PredValue.Int { v: 3000 } },
+            Predicate { col_index: 0, op: .Lt, value: PredValue.Int { v: 3250 } },
+        ]
+        let range_proj = read_table_slice_projected(bytes, [0], range_preds)?
+        assert range_proj.row_count == 250
+        assert duckblood.types.value_identical(range_proj.columns[0].values[0], .Int(3000))
+        // A predicate outside the page index range prunes every page.
+        let none_q: Vec<Predicate> = [Predicate { col_index: 0, op: .Eq, value: PredValue.Int { v: 99999 } }]
+        let none_proj = read_table_slice_projected(bytes, [0], none_q)?
+        assert none_proj.row_count == 0
+        // Bloom-filter metadata offset/length and raw block parsing.
+        let bbytes = std.sys.Fs.read("${base}/multi_bloom_a.parquet")?
+        let bmeta = read_metadata_slice(bbytes)?
+        let bcc = bmeta.row_groups[0].columns[0]
+        match bcc.meta_data {
+            .Some(cm) => {
+                assert cm.bloom_filter_offset is .Some(_)
+                assert cm.bloom_filter_length == .Some(47)
+            },
+            .None => assert false,
+        }
+        let bf_opt = read_bloom_filter_slice(bbytes, bmeta, 0, 0)?
+        match bf_opt {
+            .Some(bf) => assert bf.len() == 47,
+            .None => assert false,
+        }
+        // Files without page indexes still parse and report None.
+        let plain = std.sys.Fs.read("${base}/file_row_number.parquet")?
+        let pmeta = read_metadata_slice(plain)?
+        assert read_offset_index_slice(plain, pmeta.clone(), 0, 0)? is .None
+        assert read_column_index_slice(plain, pmeta, 0, 0)? is .None
+    }
+}

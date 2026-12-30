@@ -1,0 +1,73 @@
+namespace duckblood.window_exclude_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "window frame EXCLUDE variants over ROWS RANGE and GROUPS" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE p(k INTEGER, id INTEGER, v INTEGER); INSERT INTO p VALUES (1,1,10),(1,2,20),(2,3,30),(3,4,40);")?
+    let rows = q(mut s, "SELECT id, SUM(v) OVER w_cur, SUM(v) OVER w_grp, SUM(v) OVER w_ties, SUM(v) OVER w_no FROM p WINDOW w_cur AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW), w_grp AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP), w_ties AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), w_no AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) ORDER BY id")?
+    assert rows.rows() == 4
+    let e = ["1|90|70|80|100", "2|80|70|90|100", "3|70|70|100|100", "4|60|60|100|100"]
+    for i in 0..4 { assert row_str(rows, i) == e[i] }
+    let rng = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES), COUNT(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP), SUM(v) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES) FROM p ORDER BY id")?
+    assert rng.rows() == 4
+    let er = ["1|10|0|10", "2|20|0|20", "3|30|0|30", "4|40|0|40"]
+    for i in 0..4 { assert row_str(rng, i) == er[i] }
+    let vals = q(mut s, "SELECT id, FIRST_VALUE(v) OVER w, LAST_VALUE(v) OVER w, NTH_VALUE(v, 2) OVER w FROM p WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id")?
+    assert vals.rows() == 4
+    let ev = ["1|20|40|30", "2|10|40|30", "3|10|40|20", "4|10|30|20"]
+    for i in 0..4 { assert row_str(vals, i) == ev[i] }
+    let noord = q(mut s, "SELECT id, SUM(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), SUM(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM p ORDER BY id")?
+    assert noord.rows() == 4
+    let en = ["1|10|NULL", "2|20|NULL", "3|30|NULL", "4|40|NULL"]
+    for i in 0..4 { assert row_str(noord, i) == en[i] }
+    let filt = q(mut s, "SELECT id, SUM(v) FILTER (WHERE v > 10) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM p ORDER BY id")?
+    assert row_str(filt, 0) == "1|90" && row_str(filt, 1) == "2|70" && row_str(filt, 2) == "3|60" && row_str(filt, 3) == "4|50"
+}
+
+test "window frame EXCLUDE validation" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(i INTEGER); INSERT INTO t VALUES (1),(2);")?
+    assert expect_error(mut s, "SELECT LEAD(i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t")
+    assert expect_error(mut s, "SELECT LAG(i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT ROW_NUMBER() OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t")
+    assert expect_error(mut s, "SELECT RANK() OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t")
+    assert expect_error(mut s, "SELECT SUM(i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE BOGUS) FROM t")
+}

@@ -1,0 +1,87 @@
+namespace duckblood.dynamic_lateral_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "LATERAL dynamic read_csv and read_parquet path expressions" {
+    let s = duckblood.executor.Session.new()
+    s.db.add_file("/dyn/a.csv", std.bytes.of_str("id,val\n1,10\n2,20\n"))
+    s.db.add_file("/dyn/b.csv", std.bytes.of_str("id,val\n3,30\n4,40\n"))
+    let _ = exec_script(mut s, "CREATE TABLE paths (name VARCHAR, p VARCHAR); INSERT INTO paths VALUES ('a', '/dyn/a.csv'), ('b', '/dyn/b.csv'), ('none', NULL);")?
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT p.name, c.id FROM paths AS p LEFT JOIN LATERAL read_csv(p.p) AS c(id, val) ON true")?[0])?.message
+    assert plan.contains("DYNAMIC read_csv")
+    let csv = q(mut s, "SELECT p.name, c.id, c.val FROM paths AS p LEFT JOIN LATERAL read_csv(p.p) AS c(id, val) ON true ORDER BY p.name, c.id")?
+    assert csv.rows() == 5
+    assert row_str(csv, 0) == "a|1|10"
+    assert row_str(csv, 1) == "a|2|20"
+    assert row_str(csv, 2) == "b|3|30"
+    assert row_str(csv, 3) == "b|4|40"
+    assert row_str(csv, 4) == "none|NULL|NULL"
+    // Dynamic CSV with header=false (schema inferred from first candidate, cast at runtime).
+    s.db.add_file("/dyn/nohdr.csv", std.bytes.of_str("5,50\n6,60\n"))
+    let _ = exec_script(mut s, "CREATE TABLE hp (p VARCHAR); INSERT INTO hp VALUES ('/dyn/nohdr.csv');")?
+    let nohdr = q(mut s, "SELECT h.a, h.b FROM hp CROSS JOIN LATERAL read_csv(hp.p, false) AS h(a, b) ORDER BY h.a")?
+    assert nohdr.rows() == 2
+    assert row_str(nohdr, 0) == "5|50"
+    assert row_str(nohdr, 1) == "6|60"
+    // Dynamic Parquet paths from COPY outputs.
+    let _ = exec_script(mut s, "CREATE TABLE psrc (id BIGINT, val BIGINT); INSERT INTO psrc VALUES (1, 100), (2, 200), (3, 300), (4, 400); COPY (SELECT * FROM psrc WHERE id <= 2) TO '/dyn/a.parquet' (FORMAT PARQUET); COPY (SELECT * FROM psrc WHERE id > 2) TO '/dyn/b.parquet' (FORMAT PARQUET); CREATE TABLE ppaths (name VARCHAR, p VARCHAR); INSERT INTO ppaths VALUES ('a', '/dyn/a.parquet'), ('b', '/dyn/b.parquet');")?
+    let parquet_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT pp.name, q.id FROM ppaths AS pp CROSS JOIN LATERAL read_parquet(pp.p) AS q(id, val)")?[0])?.message
+    assert parquet_plan.contains("DYNAMIC read_parquet")
+    let pq = q(mut s, "SELECT pp.name, q.id, q.val FROM ppaths AS pp CROSS JOIN LATERAL read_parquet(pp.p) AS q(id, val) ORDER BY pp.name, q.id")?
+    assert pq.rows() == 4
+    assert row_str(pq, 0) == "a|1|100"
+    assert row_str(pq, 1) == "a|2|200"
+    assert row_str(pq, 2) == "b|3|300"
+    assert row_str(pq, 3) == "b|4|400"
+    // Missing dynamic path fails at execution; a different-schema file fails cast/count checks.
+    let _ = exec_script(mut s, "CREATE TABLE badp (p VARCHAR); INSERT INTO badp VALUES ('/dyn/missing.csv');")?
+    assert expect_error(mut s, "SELECT * FROM badp CROSS JOIN LATERAL read_csv(p) AS x(id, val)")
+    let s2 = duckblood.executor.Session.new()
+    s2.db.add_file("/mix/a.csv", std.bytes.of_str("x\n1\n"))
+    let _ = exec_script(mut s2, "CREATE TABLE mp (p VARCHAR); INSERT INTO mp VALUES ('/mix/wrong.csv');")?
+    s2.db.add_file("/mix/wrong.csv", std.bytes.of_str("x,y\n1,2\n"))
+    assert expect_error(mut s2, "SELECT * FROM mp CROSS JOIN LATERAL read_csv(p) AS r(x, y)")
+}

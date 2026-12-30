@@ -1,0 +1,79 @@
+namespace duckblood.timestamptz_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "TIMESTAMPTZ offsets casts validation and SET settings" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "SET Calendar='gregorian'; SET TimeZone='UTC';")?
+    let r = q(mut s, "SELECT TIMESTAMPTZ '2021-11-15 02:30:00', '2021-11-15 02:30:00'::TIMESTAMP::TIMESTAMPTZ, '1880-05-15T12:00:00+00:50:20'::TIMESTAMPTZ, '2025-01-01T08:00:00+08'::TIMESTAMPTZ, '2025-01-01T08:00:00+08'::TIMESTAMP, '2020-12-31 21:25:58.745232+0215'::TIMESTAMPTZ, typeof(TIMESTAMPTZ '2021-11-15 02:30:00')")?
+    assert r.rows() == 1
+    assert row_str(r, 0) == "2021-11-15 02:30:00+00|2021-11-15 02:30:00+00|1880-05-15 11:09:40+00|2025-01-01 00:00:00+00|2025-01-01 08:00:00|2020-12-31 19:10:58.745232+00|TIMESTAMP WITH TIME ZONE"
+    let est = q(mut s, "SELECT '2021-05-25 04:55:03.382494 EST'::TIMESTAMPTZ, '2020-12-31 21:25:58.745232-0215'::TIMESTAMPTZ, '2020-01-01 12:30:45+05:30:15'::TIMESTAMP")?
+    assert est.rows() == 1 && row_str(est, 0) == "2021-05-25 09:55:03.382494+00|2020-12-31 23:40:58.745232+00|2020-01-01 12:30:45"
+    let tc = q(mut s, "SELECT TRY_CAST('2020-01-01T00:00:00+24' AS TIMESTAMPTZ), TRY_CAST('2020-01-01T00:00:00+14:60' AS TIMESTAMPTZ), TRY_CAST('2020-01-01T00:00:00+00:00:60' AS TIMESTAMPTZ), TRY_CAST('2020-01-01 12:30:45+05:' AS TIMESTAMP)")?
+    assert tc.rows() == 1 && row_str(tc, 0) == "NULL|NULL|NULL|NULL"
+    assert expect_error(mut s, "SELECT '2020-01-01 12:30:45+05:'::TIMESTAMP")
+    assert expect_error(mut s, "SELECT '2021-04-29 10:50:09-05'::TIMESTAMPTZ::DATE")
+    assert expect_error(mut s, "SELECT '2021-04-29 10:50:09-05'::TIMESTAMPTZ::TIME")
+}
+
+test "TIMESTAMPTZ table storage comparisons and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tzvals (id BIGINT, t TIMESTAMPTZ); INSERT INTO tzvals VALUES (1, TIMESTAMPTZ '2021-11-15 02:30:00+00'), (2, '2025-01-01 08:00:00+08'::TIMESTAMPTZ), (3, NULL);")?
+    let rows = q(mut s, "SELECT id, t FROM tzvals ORDER BY id")?
+    assert rows.rows() == 3
+    assert row_str(rows, 0) == "1|2021-11-15 02:30:00+00"
+    assert row_str(rows, 1) == "2|2025-01-01 00:00:00+00"
+    assert row_str(rows, 2) == "3|NULL"
+    let eq = q(mut s, "SELECT COUNT(*) FROM tzvals WHERE t = '2025-01-01 00:00:00+00'::TIMESTAMPTZ")?
+    assert eq.rows() == 1 && row_str(eq, 0) == "1"
+    let ty = q(mut s, "SELECT typeof(t) FROM tzvals LIMIT 1")?
+    assert ty.rows() == 1 && row_str(ty, 0) == "TIMESTAMP WITH TIME ZONE"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/timestamptz_vals.dbld")?
+        let loaded = duckblood.persist.load_database("/timestamptz_vals.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let rr = q(mut s2, "SELECT id, t FROM tzvals ORDER BY id")?
+        assert rr.rows() == 3 && row_str(rr, 0) == "1|2021-11-15 02:30:00+00" && row_str(rr, 1) == "2|2025-01-01 00:00:00+00"
+        let ty2 = q(mut s2, "SELECT typeof(t) FROM tzvals LIMIT 1")?
+        assert ty2.rows() == 1 && row_str(ty2, 0) == "TIMESTAMP WITH TIME ZONE"
+    }
+}

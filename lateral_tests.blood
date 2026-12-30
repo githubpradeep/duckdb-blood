@@ -1,0 +1,135 @@
+namespace duckblood.lateral_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "LATERAL derived tables cross inner and left joins" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR); CREATE TABLE u (uid BIGINT, ref BIGINT, v BIGINT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'); INSERT INTO u VALUES (10, 1, 100), (11, 1, 5), (12, 2, 50), (13, 2, 7);")?
+    // Correlated top-1-per-left-row lateral join with LIMIT inside the lateral query.
+    let top = q(mut s, "SELECT t.id, s.uid, s.v FROM t, LATERAL (SELECT uid, v FROM u WHERE u.ref = t.id ORDER BY v DESC LIMIT 1) AS s ORDER BY t.id")?
+    assert top.rows() == 2
+    assert row_str(top, 0) == "1|10|100"
+    assert row_str(top, 1) == "2|12|50"
+    // Unqualified outer reference resolves against the left schema.
+    let unq = q(mut s, "SELECT t.id, s.uid FROM t CROSS JOIN LATERAL (SELECT uid FROM u WHERE ref = id) AS s ORDER BY t.id, s.uid")?
+    assert unq.rows() == 4
+    assert row_str(unq, 0) == "1|10"
+    assert row_str(unq, 1) == "1|11"
+    assert row_str(unq, 2) == "2|12"
+    assert row_str(unq, 3) == "2|13"
+    // Left lateral join emits NULL-extended rows for left rows with no matches.
+    let left = q(mut s, "SELECT t.id, s.uid FROM t LEFT JOIN LATERAL (SELECT uid FROM u WHERE u.ref = t.id AND u.v > 20) AS s ON true ORDER BY t.id, s.uid")?
+    assert left.rows() == 3
+    assert row_str(left, 0) == "1|10"
+    assert row_str(left, 1) == "2|12"
+    assert row_str(left, 2) == "3|NULL"
+    // Aggregation inside the lateral subquery.
+    let agg = q(mut s, "SELECT t.id, s.n FROM t LEFT JOIN LATERAL (SELECT COUNT(*) AS n, SUM(u.v) AS total FROM u WHERE u.ref = t.id) AS s ON true ORDER BY t.id")?
+    assert agg.rows() == 3
+    assert row_str(agg, 0) == "1|2"
+    assert row_str(agg, 1) == "2|2"
+    assert row_str(agg, 2) == "3|0"
+    // A two-table left side exposes both relations to the lateral subquery (depth 0).
+    let _ = exec_script(mut s, "CREATE TABLE dept (did BIGINT, label VARCHAR); CREATE TABLE emp (eid BIGINT, dept_id BIGINT, salary BIGINT); INSERT INTO dept VALUES (1, 'eng'), (2, 'ops'); INSERT INTO emp VALUES (100, 1, 50), (101, 1, 70), (102, 2, 40);")?
+    let chain = q(mut s, "SELECT d.did, e.eid, s.cnt FROM dept AS d JOIN emp AS e ON e.dept_id = d.did CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt FROM emp AS x WHERE x.dept_id = d.did AND x.salary >= e.salary) AS s ORDER BY d.did, e.eid")?
+    assert chain.rows() == 3
+    assert row_str(chain, 0) == "1|100|2"
+    assert row_str(chain, 1) == "1|101|1"
+    assert row_str(chain, 2) == "2|102|1"
+    // EXPLAIN shows the lateral operator.
+    let stmts = duckblood.parser.parse_sql("EXPLAIN SELECT t.id, s.uid FROM t, LATERAL (SELECT uid FROM u WHERE u.ref = t.id) AS s")?
+    let outcome = s.execute(stmts[0])?
+    assert outcome.message.contains("LATERAL CROSS JOIN")
+}
+
+test "LATERAL nested correlation and filter pushdown stay correct" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE a (id BIGINT, grp BIGINT); CREATE TABLE b (id BIGINT, a_id BIGINT); INSERT INTO a VALUES (1, 1), (2, 1), (3, 2); INSERT INTO b VALUES (10, 1), (11, 1), (12, 2), (13, 3), (14, 3);")?
+    // Join and filter inside the lateral subquery, including a nested scalar subquery.
+    let r = q(mut s, "SELECT a.id, s.id FROM a JOIN LATERAL (SELECT b.id FROM b WHERE b.a_id = a.id AND b.id > (SELECT MIN(x.id) FROM b AS x WHERE x.a_id = a.id)) AS s ON true ORDER BY a.id")?
+    assert r.rows() == 2
+    assert row_str(r, 0) == "1|11"
+    assert row_str(r, 1) == "3|14"
+    // Lateral over a scan whose filter references the outer row; optimizer filter pushdown must keep outer columns.
+    let r2 = q(mut s, "SELECT a.id, s.id FROM a LEFT JOIN LATERAL (SELECT b.id FROM b WHERE b.a_id = a.id) AS s ON s.id > 11 ORDER BY a.id, s.id")?
+    assert r2.rows() == 4
+    assert row_str(r2, 0) == "1|NULL"
+    assert row_str(r2, 1) == "2|12"
+    assert row_str(r2, 2) == "3|13"
+    assert row_str(r2, 3) == "3|14"
+    let r3 = q(mut s, "SELECT a.id, s.id FROM a CROSS JOIN LATERAL (SELECT b.id FROM b JOIN (SELECT 1 AS k) AS const ON true WHERE b.a_id = a.id) AS s ORDER BY a.id, s.id")?
+    assert r3.rows() == 5
+    assert row_str(r3, 0) == "1|10"
+    assert row_str(r3, 4) == "3|14"
+}
+
+test "RIGHT and FULL LATERAL joins preserve unmatched rows and ON conditions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT); CREATE TABLE u (uid BIGINT, ref BIGINT, v BIGINT); INSERT INTO t VALUES (1), (2), (3); INSERT INTO u VALUES (10, 1, 100), (11, 1, 5), (12, 2, 60);")?
+    let right = q(mut s, "SELECT t.id, s.uid FROM t RIGHT JOIN LATERAL (SELECT uid, v FROM u WHERE u.ref = t.id) AS s ON s.v > 50 ORDER BY t.id, s.uid")?
+    assert right.rows() == 3
+    assert row_str(right, 0) == "1|10"
+    assert row_str(right, 1) == "2|12"
+    assert row_str(right, 2) == "NULL|11"
+    let full = q(mut s, "SELECT t.id, s.uid FROM t FULL JOIN LATERAL (SELECT uid, v FROM u WHERE u.ref = t.id) AS s ON s.v > 50 ORDER BY t.id, s.uid")?
+    assert full.rows() == 4
+    assert row_str(full, 0) == "1|10"
+    assert row_str(full, 1) == "2|12"
+    assert row_str(full, 2) == "3|NULL"
+    assert row_str(full, 3) == "NULL|11"
+    // ON false inside RIGHT LATERAL emits the right row NULL-extended on the left per left row.
+    let right_on = q(mut s, "SELECT t.id, s.k FROM t RIGHT JOIN LATERAL (SELECT t.id * 10 AS k) AS s ON s.k = 20 ORDER BY t.id, s.k")?
+    assert right_on.rows() == 3
+    assert row_str(right_on, 0) == "2|20"
+    assert row_str(right_on, 1) == "NULL|10"
+    assert row_str(right_on, 2) == "NULL|30"
+    let full_on = q(mut s, "SELECT t.id, s.k FROM t FULL JOIN LATERAL (SELECT t.id * 10 AS k) AS s ON s.k = 20 ORDER BY t.id, s.k")?
+    assert full_on.rows() == 5
+    assert row_str(full_on, 0) == "1|NULL"
+    assert row_str(full_on, 1) == "2|20"
+    assert row_str(full_on, 2) == "3|NULL"
+    assert row_str(full_on, 3) == "NULL|10"
+    assert row_str(full_on, 4) == "NULL|30"
+    // Empty lateral results: RIGHT emits no rows; FULL still preserves every left row.
+    let right_empty = q(mut s, "SELECT t.id, s.k FROM t RIGHT JOIN LATERAL (SELECT 1 AS k WHERE t.id = 99) AS s ON true ORDER BY t.id")?
+    assert right_empty.rows() == 0
+    let full_empty = q(mut s, "SELECT t.id, s.k FROM t FULL JOIN LATERAL (SELECT 1 AS k WHERE t.id = 99) AS s ON true ORDER BY t.id")?
+    assert full_empty.rows() == 3
+    assert row_str(full_empty, 0) == "1|NULL"
+    assert row_str(full_empty, 2) == "3|NULL"
+    let right_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT t.id, s.uid FROM t RIGHT JOIN LATERAL (SELECT uid FROM u WHERE u.ref = t.id) AS s ON true")?[0])?.message
+    assert right_plan.contains("LATERAL RIGHT JOIN")
+    let full_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT t.id, s.uid FROM t FULL JOIN LATERAL (SELECT uid FROM u WHERE u.ref = t.id) AS s ON true")?[0])?.message
+    assert full_plan.contains("LATERAL FULL JOIN")
+}

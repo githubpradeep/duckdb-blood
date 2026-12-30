@@ -1,0 +1,84 @@
+namespace duckblood.interval_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "INTERVAL literals formatting arithmetic comparison casts and errors" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT INTERVAL '2 years', INTERVAL '2Y 1 M', INTERVAL '2Y 1 month 1 M 3S 20mS 16uS', INTERVAL '-2Y 4 days 5 Hours 1 MinUteS 3S 20mS 16uS', INTERVAL '05:12:34.567890', INTERVAL '0.05 MONTH', INTERVAL '0.00005 MILLENNIUM'")?
+    assert r.rows() == 1
+    assert row_str(r, 0) == "2 years|2 years 00:01:00|2 years 1 month 00:01:03.020016|-2 years 4 days 05:01:03.020016|05:12:34.56789|1 day 12:00:00|1 month"
+    let ago = q(mut s, "SELECT INTERVAL '2Y 4 days 1 MinUteS 3S 20mS 16uS ago', INTERVAL '@2mons 1H', INTERVAL '35:10:00'")?
+    assert ago.rows() == 1 && row_str(ago, 0) == "-2 years -4 days -00:01:03.020016|2 months 01:00:00|35:10:00"
+    let cmp = q(mut s, "SELECT INTERVAL '30' DAY = INTERVAL '1' MONTH, INTERVAL '30' HOUR <= INTERVAL '1' DAY, INTERVAL '1' YEAR = INTERVAL '12' MONTH, INTERVAL '1' MONTH - INTERVAL '4' DAY = INTERVAL '26' DAY, INTERVAL '1' DAY - INTERVAL '1' HOUR = INTERVAL '23' HOUR")?
+    assert cmp.rows() == 1 && row_str(cmp, 0) == "true|false|true|true|true"
+    let arith = q(mut s, "SELECT DATE '1992-03-01' + INTERVAL '1' YEAR, DATE '2008-05-17' + INTERVAL '30' DAY, DATE '2008-05-17' + INTERVAL '1' MONTH, TIMESTAMP '2024-01-31 12:00:00' + INTERVAL '1' MONTH, DATE '2024-03-31' - INTERVAL '1' MONTH")?
+    assert arith.rows() == 1
+    assert row_str(arith, 0) == "1993-03-01 00:00:00|2008-06-16 00:00:00|2008-06-17 00:00:00|2024-02-29 12:00:00|2024-02-29 00:00:00"
+    let casts = q(mut s, "SELECT '5 days'::INTERVAL, CAST(INTERVAL '14 months' AS VARCHAR), TRY_CAST('   ' AS INTERVAL), TRY_CAST('2147483648 days' AS INTERVAL), TRY_CAST('42.5' AS INTERVAL), typeof(INTERVAL '1' DAY)")?
+    assert casts.rows() == 1 && row_str(casts, 0) == "5 days|1 year 2 months|NULL|NULL|00:00:42.5|INTERVAL"
+    assert expect_error(mut s, "SELECT CAST('AAAA' AS INTERVAL)")
+    assert expect_error(mut s, "SELECT CAST('3 doopiedoos' AS INTERVAL)")
+    assert expect_error(mut s, "SELECT CAST('2147483648 days' AS INTERVAL)")
+    assert expect_error(mut s, "SELECT CAST('-2147483648 days ago' AS INTERVAL)")
+    assert expect_error(mut s, "SELECT CAST('9223372036854775808 microseconds' AS INTERVAL)")
+}
+
+test "INTERVAL table storage distinct update persistence and TRY_CAST" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE iv (id BIGINT, t INTERVAL); INSERT INTO iv VALUES (1, INTERVAL '20' DAY), (2, INTERVAL '1' YEAR), (3, INTERVAL '1' MONTH);")?
+    let d = q(mut s, "SELECT COUNT(DISTINCT t) FROM iv")?
+    assert d.rows() == 1 && row_str(d, 0) == "3"
+    let _ = exec_script(mut s, "UPDATE iv SET t = INTERVAL '1' MONTH WHERE t = INTERVAL '20' DAY;")?
+    let rows = q(mut s, "SELECT id, t FROM iv ORDER BY id")?
+    assert rows.rows() == 3
+    assert row_str(rows, 0) == "1|1 month" && row_str(rows, 1) == "2|1 year" && row_str(rows, 2) == "3|1 month"
+    let grouped = q(mut s, "SELECT t, COUNT(*) FROM iv GROUP BY t ORDER BY t")?
+    assert grouped.rows() == 2 && row_str(grouped, 0) == "1 month|2" && row_str(grouped, 1) == "1 year|1"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/interval_vals.dbld")?
+        let loaded = duckblood.persist.load_database("/interval_vals.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let rr = q(mut s2, "SELECT id, t FROM iv ORDER BY id")?
+        assert rr.rows() == 3 && row_str(rr, 0) == "1|1 month" && row_str(rr, 1) == "2|1 year"
+        let tc = q(mut s2, "SELECT TRY_CAST('3 years 2 doy' AS INTERVAL), TRY_CAST('42 seconds' AS INTERVAL), TRY_CAST(NULL AS INTERVAL)")?
+        assert tc.rows() == 1 && row_str(tc, 0) == "NULL|00:00:42|NULL"
+    }
+}

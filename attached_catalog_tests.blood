@@ -1,0 +1,105 @@
+namespace duckblood.attached_catalog_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "attached catalogs support nested schemas qualified DML views and USE" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS db2; CREATE SCHEMA db2.a; CREATE SCHEMA db2.a.b; CREATE TABLE db2.a.tt(x INTEGER); CREATE TABLE db2.a.b.deep(y INTEGER); INSERT INTO db2.a.tt VALUES (5),(6); INSERT INTO db2.a.b.deep VALUES (8);")?
+    assert s.db.attached.len() == 1 && s.db.attached[0].name == "db2"
+    assert row_str(q(mut s, "SELECT SUM(x) FROM db2.a.tt")?, 0) == "11"
+    assert row_str(q(mut s, "SELECT y FROM db2.a.b.deep")?, 0) == "8"
+    let _ = exec_script(mut s, "CREATE VIEW db2.a.v AS SELECT x * 2 AS y FROM db2.a.tt; UPDATE db2.a.tt SET x = 7 WHERE x = 6; DELETE FROM db2.a.tt WHERE x = 5; INSERT INTO db2.a.tt VALUES (10);")?
+    let vr = q(mut s, "SELECT y FROM db2.a.v ORDER BY y")?
+    assert vr.rows() == 2 && row_str(vr, 0) == "14" && row_str(vr, 1) == "20"
+    let _ = exec_script(mut s, "USE db2.a;")?
+    assert row_str(q(mut s, "SELECT current_schema()")?, 0) == "a"
+    assert row_str(q(mut s, "SELECT x FROM tt ORDER BY x")?, 0) == "7"
+    let _ = exec_script(mut s, "CREATE TABLE local1(z INTEGER); INSERT INTO local1 VALUES (9);")?
+    assert row_str(q(mut s, "SELECT z FROM local1")?, 0) == "9"
+    assert row_str(q(mut s, "SELECT z FROM db2.a.local1")?, 0) == "9"
+    let _ = exec_script(mut s, "USE memory; CREATE TABLE memt(k INTEGER); INSERT INTO memt VALUES (1);")?
+    assert row_str(q(mut s, "SELECT current_schema()")?, 0) == "main"
+    assert row_str(q(mut s, "SELECT k FROM memt")?, 0) == "1"
+    let _ = exec_script(mut s, "DETACH db2;")?
+    assert s.db.attached.len() == 0
+    assert expect_error(mut s, "SELECT * FROM db2.a.tt")
+}
+
+test "attached catalogs schemas views indexes persist through DBLD9" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS cat2; CREATE SCHEMA cat2.s; CREATE TABLE cat2.s.t(a INTEGER, b VARCHAR); INSERT INTO cat2.s.t VALUES (1,'one'),(2,'two'); CREATE INDEX cat2.s.idx ON cat2.s.t(a); CREATE VIEW cat2.s.v AS SELECT a, b FROM cat2.s.t;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/attached.dbld")?
+        let loaded = duckblood.persist.load_database("/attached.dbld")?
+        assert loaded.attached.len() == 1 && loaded.attached[0].name == "cat2"
+        assert loaded.attached[0].schemas.len() == 2
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT b FROM cat2.s.t WHERE a = 2")?, 0) == "two"
+        assert row_str(q(mut s2, "SELECT b FROM cat2.s.v ORDER BY a")?, 1) == "two"
+        let _ = exec_script(mut s2, "UPDATE cat2.s.t SET b = 'TWO' WHERE a = 2; INSERT INTO cat2.s.t VALUES (3,'three');")?
+        assert row_str(q(mut s2, "SELECT b FROM cat2.s.t ORDER BY a")?, 1) == "TWO"
+        duckblood.persist.save_database(s2.db, "/attached2.dbld")?
+        let loaded2 = duckblood.persist.load_database("/attached2.dbld")?
+        let s3 = duckblood.executor.Session.new()
+        s3.db = loaded2
+        assert row_str(q(mut s3, "SELECT COUNT(*) FROM cat2.s.t")?, 0) == "3"
+        assert expect_error(mut s3, "SELECT * FROM t")
+    }
+}
+
+test "attached catalog validation errors and detach cascade cleanup" {
+    let s = duckblood.executor.Session.new()
+    assert expect_error(mut s, "ATTACH ':memory:' AS memory")
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS db2; CREATE SCHEMA db2.s; CREATE TABLE db2.s.t(a INTEGER); INSERT INTO db2.s.t VALUES (1);")?
+    assert expect_error(mut s, "ATTACH ':memory:' AS db2")
+    assert expect_error(mut s, "CREATE TABLE db2.s.t(a INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE db2.missing.t(a INTEGER)")
+    assert expect_error(mut s, "CREATE SCHEMA db2.missing.child")
+    assert expect_error(mut s, "SET schema = 'db2.missing'")
+    assert expect_error(mut s, "USE missing_catalog")
+    assert expect_error(mut s, "DROP SCHEMA db2.s")
+    let _ = exec_script(mut s, "DROP SCHEMA db2.s CASCADE;")?
+    assert !s.db.has_schema("db2.s")
+    assert expect_error(mut s, "SELECT * FROM db2.s.t")
+    let _ = exec_script(mut s, "DETACH db2;")?
+    assert expect_error(mut s, "DETACH db2")
+    let _ = exec_script(mut s, "DETACH IF EXISTS db2;")?
+}

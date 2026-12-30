@@ -1,0 +1,1909 @@
+/// Row-level MVCC transaction layer: committed version chains with begin/end commit
+/// timestamps, snapshot-isolated transaction views, local insert/update/delete overlays,
+/// first-committer-wins write conflict detection, and commit/rollback.
+namespace duckblood.mvcc
+
+@derive(Copy, Eq, Show)
+pub enum TxState {
+    Active
+    Committed
+    Aborted
+}
+
+/// One committed row version. `end_ts == 0` marks the currently live version.
+struct VersionedRow {
+    pub row_id: u64
+    pub begin_ts: u64
+    pub end_ts: u64
+    pub values: Vec<duckblood.types.Value>
+}
+
+struct MvccTable {
+    pub name: str
+    pub columns: Vec<duckblood.storage.ColumnDef>
+    pub rows: Vec<VersionedRow>
+    pub next_row_id: u64
+}
+
+struct LocalInsert {
+    temp_id: u64
+    values: Vec<duckblood.types.Value>
+}
+
+struct LocalUpdate {
+    row_id: u64
+    expected_begin_ts: u64
+    values: Vec<duckblood.types.Value>
+}
+
+struct LocalChanges {
+    table: str
+    inserts: Vec<LocalInsert>
+    updates: Vec<LocalUpdate>
+    deletes: Vec<(u64, u64)>
+}
+
+struct TxContext {
+    pub id: u64
+    pub snapshot_ts: u64
+    pub state: TxState
+    changes: Vec<LocalChanges>
+    next_temp: u64
+}
+
+struct MvccDatabase {
+    pub tables: Vec<MvccTable>
+    txs: Vec<TxContext>
+    next_tx_id: u64
+    pub commit_seq: u64
+}
+
+priv fn MvccDatabase.new() -> MvccDatabase {
+    MvccDatabase { tables: [], txs: [], next_tx_id: 1, commit_seq: 0 }
+}
+
+priv fn find_table(db: MvccDatabase, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() {
+        if duckblood.types.eq_name(db.tables[i].name.clone(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn table_index(db: MvccDatabase, name: str) -> u64 fails { duckblood.types.SqlError } {
+    match find_table(db, name) {
+        .Some(i) => i,
+        .None => fail duckblood.types.SqlError { message: "table '$name' not found" },
+    }
+}
+
+priv fn tx_index(db: MvccDatabase, tx_id: u64) -> u64 fails { duckblood.types.SqlError } {
+    for i in 0..db.txs.len() {
+        if db.txs[i].id == tx_id {
+            return i
+        }
+    }
+    fail duckblood.types.SqlError { message: "transaction $tx_id not found" }
+}
+
+priv fn require_active(db: MvccDatabase, tx_id: u64) -> u64 fails { duckblood.types.SqlError } {
+    let ti = tx_index(db, tx_id)?
+    if db.txs[ti].state != .Active {
+        fail duckblood.types.SqlError { message: "transaction $tx_id is not active" }
+    }
+    ti
+}
+
+priv fn coerce_row(columns: Vec<duckblood.storage.ColumnDef>, row: Vec<duckblood.types.Value>) -> Vec<duckblood.types.Value> fails { duckblood.types.SqlError } {
+    if row.len() != columns.len() {
+        fail duckblood.types.SqlError { message: "MVCC row expects ${columns.len()} values, got ${row.len()}" }
+    }
+    let out: Vec<duckblood.types.Value> = []
+    for i in 0..columns.len() {
+        let v = row[i].clone()
+        if v.is_null() {
+            if columns[i].not_null {
+                fail duckblood.types.SqlError { message: "NOT NULL constraint failed: ${columns[i].name}" }
+            }
+            out.push(duckblood.types.Value.Null)
+        } else {
+            out.push(duckblood.types.cast_value(v, columns[i].ty)?)
+        }
+    }
+    out
+}
+
+/// Add a baseline committed row (timestamp 0) for fixture setup before transactions begin.
+priv fn MvccDatabase.insert_committed(mut db: MvccDatabase, table: str, row: Vec<duckblood.types.Value>) -> u64 fails { duckblood.types.SqlError } {
+    let ti = table_index(db, table)?
+    let vals = coerce_row(db.tables[ti].columns.clone(), row)?
+    let rid = db.tables[ti].next_row_id
+    db.tables[ti].next_row_id += 1
+    db.tables[ti].rows.push(VersionedRow { row_id: rid, begin_ts: 0, end_ts: 0, values: vals })
+    rid
+}
+
+priv fn MvccDatabase.create_table(mut db: MvccDatabase, name: str, columns: Vec<duckblood.storage.ColumnDef>) -> () fails { duckblood.types.SqlError } {
+    match find_table(db, name) {
+        .Some(_) => fail duckblood.types.SqlError { message: "table '$name' already exists" },
+        .None => (),
+    }
+    db.tables.push(MvccTable { name: name.clone(), columns: columns.clone(), rows: [], next_row_id: 1 })
+}
+
+/// Allocate a new transaction id and take the current commit sequence as its snapshot.
+priv fn MvccDatabase.begin(mut db: MvccDatabase) -> u64 {
+    let id = db.next_tx_id
+    db.next_tx_id += 1
+    db.txs.push(TxContext { id: id, snapshot_ts: db.commit_seq, state: .Active, changes: [], next_temp: 1 })
+    id
+}
+
+priv fn MvccDatabase.tx_state(db: MvccDatabase, tx_id: u64) -> TxState fails { duckblood.types.SqlError } {
+    let ti = tx_index(db, tx_id)?
+    db.txs[ti].state
+}
+
+priv fn MvccDatabase.tx_snapshot(db: MvccDatabase, tx_id: u64) -> u64 fails { duckblood.types.SqlError } {
+    let ti = tx_index(db, tx_id)?
+    db.txs[ti].snapshot_ts
+}
+
+priv fn find_changes(changes: Vec<LocalChanges>, table: str) -> Option<u64> {
+    for i in 0..changes.len() {
+        if duckblood.types.eq_name(changes[i].table.clone(), table) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_changes(mut db: MvccDatabase, ti: u64, table: str) -> u64 {
+    match find_changes(db.txs[ti].changes, table) {
+        .Some(i) => i,
+        .None => {
+            let idx = db.txs[ti].changes.len()
+            db.txs[ti].changes.push(LocalChanges { table: table.clone(), inserts: [], updates: [], deletes: [] })
+            idx
+        },
+    }
+}
+
+priv fn visible_at_version(table: MvccTable, row_id: u64, snapshot_ts: u64) -> Option<VersionedRow> {
+    for i in 0..table.rows.len() {
+        let r = table.rows[i].clone()
+        if r.row_id == row_id && r.begin_ts <= snapshot_ts && (r.end_ts == 0 || r.end_ts > snapshot_ts) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn live_version(rows: Vec<VersionedRow>, row_id: u64) -> Option<VersionedRow> {
+    for i in 0..rows.len() {
+        if rows[i].row_id == row_id && rows[i].end_ts == 0 {
+            return .Some(rows[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_deleted(deletes: Vec<(u64, u64)>, row_id: u64) -> bool {
+    for i in 0..deletes.len() {
+        if deletes[i].0 == row_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_update(updates: Vec<LocalUpdate>, row_id: u64) -> Option<u64> {
+    for i in 0..updates.len() {
+        if updates[i].row_id == row_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_insert(inserts: Vec<LocalInsert>, temp_id: u64) -> Option<u64> {
+    for i in 0..inserts.len() {
+        if inserts[i].temp_id == temp_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_delete(deletes: Vec<(u64, u64)>, row_id: u64) -> Option<u64> {
+    for i in 0..deletes.len() {
+        if deletes[i].0 == row_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_insert(items: Vec<LocalInsert>, index: u64) -> Vec<LocalInsert> {
+    let out: Vec<LocalInsert> = []
+    for i in 0..items.len() {
+        if i != index {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn remove_update(items: Vec<LocalUpdate>, index: u64) -> Vec<LocalUpdate> {
+    let out: Vec<LocalUpdate> = []
+    for i in 0..items.len() {
+        if i != index {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn MvccDatabase.insert(mut db: MvccDatabase, tx_id: u64, table: str, row: Vec<duckblood.types.Value>) -> u64 fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    let tbl_i = table_index(db, table)?
+    let vals = coerce_row(db.tables[tbl_i].columns.clone(), row)?
+    let ci = ensure_changes(mut db, ti, table)
+    let temp_seq = db.txs[ti].next_temp
+    db.txs[ti].next_temp += 1
+    let temp_id = (1u64 << 63) | (tx_id << 32) | temp_seq
+    let lc = db.txs[ti].changes[ci].clone()
+    let mut_inserts = lc.inserts
+    mut_inserts.push(LocalInsert { temp_id: temp_id, values: vals })
+    let replaced = LocalChanges { table: lc.table, inserts: mut_inserts, updates: lc.updates, deletes: lc.deletes }
+    db.txs[ti].changes[ci] = replaced
+    temp_id
+}
+
+priv fn MvccDatabase.update(mut db: MvccDatabase, tx_id: u64, table: str, row_id: u64, row: Vec<duckblood.types.Value>) -> () fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    let tbl_i = table_index(db, table)?
+    let vals = coerce_row(db.tables[tbl_i].columns.clone(), row)?
+    let ci = ensure_changes(mut db, ti, table)
+    let lc = db.txs[ti].changes[ci].clone()
+    // Updating a row inserted earlier in the same transaction edits the local insert directly.
+    match find_insert(lc.inserts.clone(), row_id) {
+        .Some(ii) => {
+            db.txs[ti].changes[ci].inserts[ii] = LocalInsert { temp_id: row_id, values: vals }
+            return
+        },
+        .None => (),
+    }
+    if is_deleted(lc.deletes, row_id) {
+        fail duckblood.types.SqlError { message: "row $row_id is not visible to transaction $tx_id" }
+    }
+    let snap = db.txs[ti].snapshot_ts
+    let expected = match visible_at_version(db.tables[tbl_i], row_id, snap) {
+        .Some(v) => v.begin_ts,
+        .None => fail duckblood.types.SqlError { message: "row $row_id is not visible to transaction $tx_id" },
+    }
+    match find_update(lc.updates.clone(), row_id) {
+        .Some(ui) => {
+            db.txs[ti].changes[ci].updates[ui] = LocalUpdate { row_id: row_id, expected_begin_ts: expected, values: vals }
+        },
+        .None => {
+            let mut_updates = lc.updates
+            mut_updates.push(LocalUpdate { row_id: row_id, expected_begin_ts: expected, values: vals })
+            db.txs[ti].changes[ci].updates = mut_updates
+        },
+    }
+}
+
+priv fn MvccDatabase.delete(mut db: MvccDatabase, tx_id: u64, table: str, row_id: u64) -> () fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    let tbl_i = table_index(db, table)?
+    let ci = ensure_changes(mut db, ti, table)
+    let lc = db.txs[ti].changes[ci].clone()
+    match find_insert(lc.inserts.clone(), row_id) {
+        .Some(ii) => {
+            db.txs[ti].changes[ci].inserts = remove_insert(lc.inserts, ii)
+            return
+        },
+        .None => (),
+    }
+    if is_deleted(lc.deletes, row_id) {
+        return
+    }
+    let snap = db.txs[ti].snapshot_ts
+    let expected = match visible_at_version(db.tables[tbl_i], row_id, snap) {
+        .Some(v) => v.begin_ts,
+        .None => fail duckblood.types.SqlError { message: "row $row_id is not visible to transaction $tx_id" },
+    }
+    let mut_deletes = lc.deletes
+    match find_update(lc.updates.clone(), row_id) {
+        .Some(ui) => {
+            db.txs[ti].changes[ci].updates = remove_update(lc.updates, ui)
+        },
+        .None => (),
+    }
+    mut_deletes.push((row_id, expected))
+    db.txs[ti].changes[ci].deletes = mut_deletes
+}
+
+/// Read the rows visible to an active transaction, including its local writes.
+priv fn MvccDatabase.scan(db: MvccDatabase, tx_id: u64, table: str) -> Vec<(u64, Vec<duckblood.types.Value>)> fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    let tbl_i = table_index(db, table)?
+    let snapshot = db.txs[ti].snapshot_ts
+    let out: Vec<(u64, Vec<duckblood.types.Value>)> = []
+    let lc = LocalChanges { table: table.clone(), inserts: [], updates: [], deletes: [] }
+    match find_changes(db.txs[ti].changes, table) {
+        .Some(ci) => lc = db.txs[ti].changes[ci].clone(),
+        .None => (),
+    }
+    let tbl = db.tables[tbl_i]
+    // Emit each row at most once using the visible committed version.
+    for i in 0..tbl.rows.len() {
+        let r = tbl.rows[i].clone()
+        if r.begin_ts > snapshot || (r.end_ts != 0 && r.end_ts <= snapshot) {
+            continue
+        }
+        if is_deleted(lc.deletes, r.row_id) {
+            continue
+        }
+        let vals = match find_update(lc.updates, r.row_id) {
+            .Some(ui) => lc.updates[ui].values.clone(),
+            .None => r.values.clone(),
+        }
+        out.push((r.row_id, vals))
+    }
+    for i in 0..lc.inserts.len() {
+        out.push((lc.inserts[i].temp_id, lc.inserts[i].values.clone()))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Historical snapshot read: rows visible at commit timestamp `snapshot_ts`.
+priv fn MvccDatabase.scan_at(db: MvccDatabase, table: str, snapshot_ts: u64) -> Vec<(u64, Vec<duckblood.types.Value>)> fails { duckblood.types.SqlError } {
+    let tbl_i = table_index(db, table)?
+    let out: Vec<(u64, Vec<duckblood.types.Value>)> = []
+    let tbl = db.tables[tbl_i]
+    for i in 0..tbl.rows.len() {
+        let r = tbl.rows[i].clone()
+        if r.begin_ts <= snapshot_ts && (r.end_ts == 0 || r.end_ts > snapshot_ts) {
+            out.push((r.row_id, r.values))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn MvccDatabase.versions(db: MvccDatabase, table: str) -> Vec<VersionedRow> fails { duckblood.types.SqlError } {
+    let tbl_i = table_index(db, table)?
+    db.tables[tbl_i].rows.clone()
+}
+
+priv fn mark_aborted(mut db: MvccDatabase, tx_id: u64) -> () fails { duckblood.types.SqlError } {
+    let ti = tx_index(db, tx_id)?
+    db.txs[ti].state = .Aborted
+    db.txs[ti].changes = []
+}
+
+priv fn MvccDatabase.rollback(mut db: MvccDatabase, tx_id: u64) -> () fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    db.txs[ti].state = .Aborted
+    db.txs[ti].changes = []
+}
+
+/// Commit a transaction. Validates every updated/deleted row still has the same live
+/// version it saw at its snapshot; on conflict the transaction is aborted atomically.
+priv fn MvccDatabase.commit(mut db: MvccDatabase, tx_id: u64) -> u64 fails { duckblood.types.SqlError } {
+    let ti = require_active(db, tx_id)?
+    let changes = db.txs[ti].changes.clone()
+    // Validate all touched committed rows before mutating anything.
+    for ci in 0..changes.len() {
+        let lc = changes[ci].clone()
+        let tbl_i = table_index(db, lc.table.clone())?
+        let rows = db.tables[tbl_i].rows.clone()
+        for ui in 0..lc.updates.len() {
+            let u = lc.updates[ui].clone()
+            match live_version(rows, u.row_id) {
+                .Some(cur) => {
+                    if cur.begin_ts != u.expected_begin_ts {
+                        mark_aborted(mut db, tx_id)?
+                        fail duckblood.types.SqlError { message: "transaction conflict: row ${u.row_id} modified by another transaction" }
+                    }
+                },
+                .None => {
+                    mark_aborted(mut db, tx_id)?
+                    fail duckblood.types.SqlError { message: "transaction conflict: row ${u.row_id} deleted by another transaction" }
+                },
+            }
+        }
+        for di in 0..lc.deletes.len() {
+            let d = lc.deletes[di]
+            match live_version(rows, d.0) {
+                .Some(cur) => {
+                    if cur.begin_ts != d.1 {
+                        mark_aborted(mut db, tx_id)?
+                        fail duckblood.types.SqlError { message: "transaction conflict: row ${d.0} modified by another transaction" }
+                    }
+                },
+                .None => {
+                    mark_aborted(mut db, tx_id)?
+                    fail duckblood.types.SqlError { message: "transaction conflict: row ${d.0} deleted by another transaction" }
+                },
+            }
+        }
+    }
+    let commit_ts = db.commit_seq + 1
+    db.commit_seq = commit_ts
+    for ci in 0..changes.len() {
+        let lc = changes[ci].clone()
+        let tbl_i = table_index(db, lc.table.clone())?
+        let tbl = db.tables[tbl_i].clone()
+        for ui in 0..lc.updates.len() {
+            let u = lc.updates[ui].clone()
+            for ri in 0..tbl.rows.len() {
+                if tbl.rows[ri].row_id == u.row_id && tbl.rows[ri].end_ts == 0 {
+                    tbl.rows[ri].end_ts = commit_ts
+                }
+            }
+            tbl.rows.push(VersionedRow { row_id: u.row_id, begin_ts: commit_ts, end_ts: 0, values: u.values })
+        }
+        for di in 0..lc.deletes.len() {
+            let rid = lc.deletes[di].0
+            for ri in 0..tbl.rows.len() {
+                if tbl.rows[ri].row_id == rid && tbl.rows[ri].end_ts == 0 {
+                    tbl.rows[ri].end_ts = commit_ts
+                }
+            }
+        }
+        for ii in 0..lc.inserts.len() {
+            let ins = lc.inserts[ii].clone()
+            let rid = tbl.next_row_id
+            tbl.next_row_id += 1
+            tbl.rows.push(VersionedRow { row_id: rid, begin_ts: commit_ts, end_ts: 0, values: ins.values })
+        }
+        db.tables[tbl_i] = tbl
+    }
+    db.txs[ti].state = .Committed
+    db.txs[ti].changes = []
+    commit_ts
+}
+
+/// Reclaim historical versions hidden from every snapshot >= `oldest_active_snapshot`.
+priv fn MvccDatabase.gc_versions(mut db: MvccDatabase, table: str, oldest_active_snapshot: u64) -> u64 fails { duckblood.types.SqlError } {
+    let tbl_i = table_index(db, table)?
+    let tbl = db.tables[tbl_i].clone()
+    let kept: Vec<VersionedRow> = []
+    let removed: u64 = 0
+    for i in 0..tbl.rows.len() {
+        let r = tbl.rows[i].clone()
+        if r.end_ts != 0 && r.end_ts <= oldest_active_snapshot {
+            removed += 1
+        } else {
+            kept.push(r)
+        }
+    }
+    db.tables[tbl_i].rows = kept
+    removed
+}
+
+// ---------- Shared multi-session SQL coordinator ----------
+
+struct TableMap {
+    table: str
+    row_ids: Vec<u64>
+}
+
+struct MvccConnection {
+    tx_id: Option<u64>
+    session: duckblood.executor.Session
+    maps: Vec<TableMap>
+    temp_snapshot: Option<duckblood.storage.Database>
+}
+
+struct MvccServer {
+    mvcc: MvccDatabase
+    templates: Vec<duckblood.storage.Table>
+    views: Vec<duckblood.storage.ViewDef>
+    conns: Vec<MvccConnection>
+}
+
+priv fn MvccServer.new() -> MvccServer {
+    MvccServer { mvcc: MvccDatabase.new(), templates: [], views: [], conns: [] }
+}
+
+priv fn template_index(server: MvccServer, name: str) -> Option<u64> {
+    for i in 0..server.templates.len() {
+        if duckblood.types.eq_name(server.templates[i].name.clone(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn empty_table_like(t: duckblood.storage.Table) -> duckblood.storage.Table {
+    let out = duckblood.storage.Table.new(t.name.clone(), t.columns.clone())
+    out.unique_sets = t.unique_sets.clone()
+    out.foreign_keys = t.foreign_keys.clone()
+    out
+}
+
+priv fn build_view(server: MvccServer, tx_id: Option<u64>, snapshot_ts: u64) -> (duckblood.storage.Database, Vec<TableMap>) fails { duckblood.types.SqlError } {
+    let db = duckblood.storage.Database.empty()
+    let maps: Vec<TableMap> = []
+    for ti in 0..server.mvcc.tables.len() {
+        let info = server.mvcc.tables[ti].clone()
+        let pairs = match tx_id {
+            .Some(tx) => server.mvcc.scan(tx, info.name.clone())?,
+            .None => server.mvcc.scan_at(info.name.clone(), snapshot_ts)?,
+        }
+        let tbl = match template_index(server, info.name.clone()) {
+            .Some(tmpl_i) => empty_table_like(server.templates[tmpl_i].clone()),
+            .None => duckblood.storage.Table.new(info.name.clone(), info.columns.clone()),
+        }
+        let ids: Vec<u64> = []
+        for pi in 0..pairs.len() {
+            let pair = pairs[pi].clone()
+            tbl.append_row(pair.1.clone())?
+            ids.push(pair.0)
+        }
+        db.tables.push(tbl)
+        maps.push(TableMap { table: info.name.clone(), row_ids: ids })
+    }
+    for vi in 0..server.views.len() {
+        db.views.push(server.views[vi].clone())
+    }
+    (db, maps)
+}
+
+priv fn temp_state_of(db: duckblood.storage.Database) -> duckblood.storage.Database {
+    let out = duckblood.storage.Database.empty()
+    for t in db.tables {
+        if duckblood.storage.is_temp_object_name(t.name) {
+            out.tables.push(t.clone())
+        }
+    }
+    for v in db.views {
+        if duckblood.storage.is_temp_object_name(v.name) {
+            out.views.push(v.clone())
+        }
+    }
+    for idx in db.indexes {
+        if duckblood.storage.is_temp_object_name(idx.name) || duckblood.storage.is_temp_object_name(idx.table) {
+            out.indexes.push(idx.clone())
+        }
+    }
+    for m in db.macros {
+        if duckblood.storage.is_temp_object_name(m.name) {
+            out.macros.push(m.clone())
+        }
+    }
+    for sq in db.sequences {
+        if duckblood.storage.is_temp_object_name(sq.name) {
+            out.sequences.push(sq.clone())
+        }
+    }
+    out.time_zone = db.time_zone.clone()
+    out.default_null_order_first = db.default_null_order_first
+    out.search_path = db.search_path.clone()
+    out
+}
+
+priv fn with_temp_state(db: duckblood.storage.Database, source: duckblood.storage.Database) -> duckblood.storage.Database {
+    let ts = temp_state_of(source)
+    let out = db.clone()
+    for t in ts.tables {
+        match out.stored_table_index(t.name.clone()) {
+            .Some(i) => out.tables[i] = t.clone(),
+            .None => out.tables.push(t.clone()),
+        }
+    }
+    for v in ts.views {
+        match out.stored_view_index(v.name.clone()) {
+            .Some(i) => out.views[i] = v.clone(),
+            .None => out.views.push(v.clone()),
+        }
+    }
+    for idx in ts.indexes {
+        match out.stored_index_index(idx.name.clone()) {
+            .Some(i) => out.indexes[i] = idx.clone(),
+            .None => out.indexes.push(idx.clone()),
+        }
+    }
+    for m in ts.macros {
+        match out.stored_macro_index(m.name.clone()) {
+            .Some(i) => out.macros[i] = m.clone(),
+            .None => out.macros.push(m.clone()),
+        }
+    }
+    for sq in ts.sequences {
+        match out.stored_sequence_index(sq.name.clone()) {
+            .Some(i) => out.sequences[i] = sq.clone(),
+            .None => out.sequences.push(sq.clone()),
+        }
+    }
+    out.time_zone = ts.time_zone.clone()
+    out.default_null_order_first = ts.default_null_order_first
+    out.search_path = ts.search_path.clone()
+    out
+}
+
+priv fn truncate_commit_delete_temps(db: duckblood.storage.Database) -> duckblood.storage.Database {
+    let out = db.clone()
+    let n = out.tables.len()
+    for i in 0..n {
+        let t = out.tables[i].clone()
+        if t.on_commit_delete && duckblood.storage.is_temp_object_name(t.name) {
+            t.groups = []
+            t.total_rows = 0
+            out.put_table(t)
+        }
+    }
+    out
+}
+
+priv fn table_rows(db: duckblood.storage.Database, table: str) -> Vec<Vec<duckblood.types.Value>> fails { duckblood.types.SqlError } {
+    let t = db.table(table)?
+    let all = t.read_all()?
+    let out: Vec<Vec<duckblood.types.Value>> = []
+    for r in 0..all.chunk.row_count {
+        let row: Vec<duckblood.types.Value> = []
+        for c in 0..t.columns.len() {
+            row.push(all.chunk.cell(c, r))
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn row_equal(a: Vec<duckblood.types.Value>, b: Vec<duckblood.types.Value>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !duckblood.types.value_identical(a[i].clone(), b[i].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn deleted_positions(before: Vec<Vec<duckblood.types.Value>>, after: Vec<Vec<duckblood.types.Value>>) -> Vec<u64> fails { duckblood.types.SqlError } {
+    let removed: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() {
+        if j < after.len() && row_equal(before[i].clone(), after[j].clone()) {
+            i += 1
+            j += 1
+        } else {
+            removed.push(i)
+            i += 1
+        }
+    }
+    if j != after.len() {
+        fail duckblood.types.SqlError { message: "internal: could not match deleted rows to table row ids" }
+    }
+    removed
+}
+
+priv fn map_row_id(maps: Vec<TableMap>, table: str, index: u64) -> u64 fails { duckblood.types.SqlError } {
+    for i in 0..maps.len() {
+        if duckblood.types.eq_name(maps[i].table.clone(), table) {
+            if index >= maps[i].row_ids.len() {
+                fail duckblood.types.SqlError { message: "internal: row id mapping out of range" }
+            }
+            return maps[i].row_ids[index]
+        }
+    }
+    fail duckblood.types.SqlError { message: "internal: missing row id mapping for '$table'" }
+}
+
+priv fn apply_dml_step(mut server: MvccServer, conn: MvccConnection, stmt: duckblood.ast.ParsedStatement) -> (MvccConnection, duckblood.executor.ExecOutcome) fails { duckblood.types.SqlError } {
+    let mut_conn = conn.clone()
+    let target: (str, u64) = match stmt.kind.clone() {
+        .Insert { table, .. } => (table.clone(), 0),
+        .InsertQuery { table, .. } => (table.clone(), 0),
+        .Update { table, .. } => (table.clone(), 1),
+        .Delete { table, .. } => (table.clone(), 2),
+        _ => fail duckblood.types.SqlError { message: "internal: non-DML statement in DML step" },
+    }
+    let tx = match mut_conn.tx_id {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "internal: DML step without active transaction" },
+    }
+    let target_table = mut_conn.session.db.table(target.0.clone())?
+    let mvcc_table = target_table.name.clone()
+    if duckblood.storage.is_temp_object_name(mvcc_table) {
+        let outcome = mut_conn.session.execute(stmt)?
+        return (mut_conn, outcome)
+    }
+    let before = table_rows(mut_conn.session.db, target.0.clone())?
+    let outcome = mut_conn.session.execute(stmt)?
+    let after = table_rows(mut_conn.session.db, target.0.clone())?
+    if target.1 == 0 {
+        for i in before.len()..after.len() {
+            let _ = server.mvcc.insert(tx, mvcc_table, after[i].clone())?
+        }
+    } else if target.1 == 1 {
+        if before.len() != after.len() {
+            fail duckblood.types.SqlError { message: "internal: UPDATE changed row count" }
+        }
+        for i in 0..before.len() {
+            if !row_equal(before[i].clone(), after[i].clone()) {
+                let rid = map_row_id(mut_conn.maps, mvcc_table, i)?
+                server.mvcc.update(tx, mvcc_table, rid, after[i].clone())?
+            }
+        }
+    } else {
+        let removed = deleted_positions(before, after)?
+        for di in 0..removed.len() {
+            let rid = map_row_id(mut_conn.maps, mvcc_table, removed[di])?
+            server.mvcc.delete(tx, mvcc_table, rid)?
+        }
+    }
+    let temp_holder = temp_state_of(mut_conn.session.db.clone())
+    let rebuilt = build_view(server, mut_conn.tx_id, 0)?
+    mut_conn.session.db = with_temp_state(rebuilt.0, temp_holder)
+    mut_conn.session.snapshot = .None
+    mut_conn.session.in_tx = false
+    mut_conn.maps = rebuilt.1
+    (mut_conn, outcome)
+}
+
+priv fn sync_catalog(mut server: MvccServer, db: duckblood.storage.Database) fails { duckblood.types.SqlError } {
+    // Add newly created tables to the MVCC store and copy any initial rows (CTAS).
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if duckblood.storage.is_temp_object_name(t.name) {
+            continue
+        }
+        match find_table(server.mvcc, t.name.clone()) {
+            .Some(_) => (),
+            .None => {
+                server.mvcc.create_table(t.name.clone(), t.columns.clone())?
+                let all = t.read_all()?
+                for r in 0..all.chunk.row_count {
+                    let row: Vec<duckblood.types.Value> = []
+                    for c in 0..t.columns.len() {
+                        row.push(all.chunk.cell(c, r))
+                    }
+                    let _ = server.mvcc.insert_committed(t.name, row)?
+                }
+            },
+        }
+    }
+    // Drop MVCC tables removed from the catalog.
+    let kept: Vec<MvccTable> = []
+    for i in 0..server.mvcc.tables.len() {
+        let name = server.mvcc.tables[i].name.clone()
+        if db.has_stored_table(name) {
+            kept.push(server.mvcc.tables[i].clone())
+        }
+    }
+    server.mvcc.tables = kept
+    let templates: Vec<duckblood.storage.Table> = []
+    for ti in 0..db.tables.len() {
+        if !duckblood.storage.is_temp_object_name(db.tables[ti].name) {
+            templates.push(empty_table_like(db.tables[ti].clone()))
+        }
+    }
+    server.templates = templates
+    let persistent_views: Vec<duckblood.storage.ViewDef> = []
+    for v in db.views {
+        if !duckblood.storage.is_temp_object_name(v.name) {
+            persistent_views.push(v.clone())
+        }
+    }
+    server.views = persistent_views
+}
+
+priv fn any_active(server: MvccServer) -> bool {
+    for i in 0..server.conns.len() {
+        if server.conns[i].tx_id is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn MvccServer.connect(mut server: MvccServer) -> u64 {
+    let id = server.conns.len()
+    server.conns.push(MvccConnection { tx_id: .None, session: duckblood.executor.Session.new(), maps: [], temp_snapshot: .None })
+    id
+}
+
+priv fn MvccServer.from_database(mut server: MvccServer, db: duckblood.storage.Database) -> MvccServer fails { duckblood.types.SqlError } {
+    sync_catalog(mut server, db)?
+    server.clone()
+}
+
+priv fn MvccServer.execute_sql(mut server: MvccServer, conn_id: u64, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    if conn_id >= server.conns.len() {
+        fail duckblood.types.SqlError { message: "MVCC connection $conn_id not found" }
+    }
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for si in 0..stmts.len() {
+        let outcome = MvccServer.execute_statement(mut server, conn_id, stmts[si].clone())?
+        match outcome.result {
+            .Some(r) => { last = .Some(r) },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn MvccServer.execute_statement(mut server: MvccServer, conn_id: u64, stmt: duckblood.ast.ParsedStatement) -> duckblood.executor.ExecOutcome fails { duckblood.types.SqlError } {
+    if conn_id >= server.conns.len() {
+        fail duckblood.types.SqlError { message: "MVCC connection $conn_id not found" }
+    }
+    let kind = stmt.kind.clone()
+    match kind {
+        .Begin => {
+            let conn = server.conns[conn_id].clone()
+            if conn.tx_id is .Some(_) {
+                fail duckblood.types.SqlError { message: "transaction already active" }
+            }
+            let tx = server.mvcc.begin()
+            let view = build_view(server, .Some(tx), 0)?
+            let temp_snap = temp_state_of(conn.session.db.clone())
+            let temp_holder = conn.session.db.clone()
+            let mut_conn = conn
+            mut_conn.tx_id = .Some(tx)
+            mut_conn.session.db = with_temp_state(view.0, temp_holder)
+            mut_conn.session.snapshot = .None
+            mut_conn.session.in_tx = false
+            mut_conn.maps = view.1
+            mut_conn.temp_snapshot = .Some(temp_snap)
+            server.conns[conn_id] = mut_conn
+            duckblood.executor.ExecOutcome { result: .None, message: "BEGIN" }
+        },
+        .Commit => {
+            let conn = server.conns[conn_id].clone()
+            let tx = match conn.tx_id {
+                .Some(t) => t,
+                .None => fail duckblood.types.SqlError { message: "no active transaction to COMMIT" },
+            }
+            let committed: Option<u64> = try {
+                .Some(server.mvcc.commit(tx)?)
+            } catch {
+                duckblood.types.SqlError { .. } => .None,
+            }
+            let mut_conn = conn
+            let temp_holder = mut_conn.session.db.clone()
+            mut_conn.tx_id = .None
+            mut_conn.maps = []
+            mut_conn.temp_snapshot = .None
+            match committed {
+                .Some(_) => {
+                    let rebuilt = build_view(server, .None, server.mvcc.commit_seq)?
+                    mut_conn.session.db = truncate_commit_delete_temps(with_temp_state(rebuilt.0, temp_holder))
+                    mut_conn.session.snapshot = .None
+                    mut_conn.session.in_tx = false
+                    server.conns[conn_id] = mut_conn
+                    duckblood.executor.ExecOutcome { result: .None, message: "COMMIT" }
+                },
+                .None => {
+                    server.conns[conn_id] = mut_conn
+                    fail duckblood.types.SqlError { message: "transaction conflict: aborted on COMMIT" }
+                },
+            }
+        },
+        .Rollback => {
+            let conn = server.conns[conn_id].clone()
+            let tx = match conn.tx_id {
+                .Some(t) => t,
+                .None => fail duckblood.types.SqlError { message: "no active transaction to ROLLBACK" },
+            }
+            server.mvcc.rollback(tx)?
+            let temp_holder = match conn.temp_snapshot.clone() {
+                .Some(snap) => snap,
+                .None => temp_state_of(conn.session.db.clone()),
+            }
+            let mut_conn = conn
+            mut_conn.tx_id = .None
+            mut_conn.maps = []
+            mut_conn.temp_snapshot = .None
+            let rebuilt = build_view(server, .None, server.mvcc.commit_seq)?
+            mut_conn.session.db = with_temp_state(rebuilt.0, temp_holder)
+            mut_conn.session.snapshot = .None
+            mut_conn.session.in_tx = false
+            server.conns[conn_id] = mut_conn
+            duckblood.executor.ExecOutcome { result: .None, message: "ROLLBACK" }
+        },
+        .Insert { .. } | .InsertQuery { .. } | .Update { .. } | .Delete { .. } => {
+            let conn = server.conns[conn_id].clone()
+            if conn.tx_id is .Some(_) {
+                let applied = apply_dml_step(mut server, conn, stmt)?
+                server.conns[conn_id] = applied.0
+                applied.1
+            } else {
+                let tx = server.mvcc.begin()
+                let view = build_view(server, .Some(tx), 0)?
+                let mut_session = duckblood.executor.Session { db: with_temp_state(view.0, conn.session.db.clone()), snapshot: .None, in_tx: false, prepared: [] }
+                let temp_conn = MvccConnection { tx_id: .Some(tx), session: mut_session, maps: view.1, temp_snapshot: .None }
+                let applied: Option<(MvccConnection, duckblood.executor.ExecOutcome)> = try {
+                    .Some(apply_dml_step(mut server, temp_conn, stmt)?)
+                } catch {
+                    duckblood.types.SqlError { message } => {
+                        let _ = try { server.mvcc.rollback(tx)?; true } catch { duckblood.types.SqlError { .. } => false }
+                        fail duckblood.types.SqlError { message: message.clone() }
+                    },
+                }
+                let pair = match applied {
+                    .Some(p) => p,
+                    .None => fail duckblood.types.SqlError { message: "internal: autocommit DML failed" },
+                }
+                server.mvcc.commit(tx)?
+                let mut_saved = conn
+                mut_saved.session.db = pair.0.session.db
+                mut_saved.session.snapshot = .None
+                mut_saved.session.in_tx = false
+                mut_saved.tx_id = .None
+                mut_saved.maps = []
+                mut_saved.temp_snapshot = .None
+                server.conns[conn_id] = mut_saved
+                pair.1
+            }
+        },
+        .CreateTable { .. } | .CreateTableAs { .. } | .CreateType { .. } | .DropTable { .. } | .AlterTable { .. } | .CreateView { .. } | .DropView { .. } | .RefreshMaterializedView { .. } | .CreateMacro { .. } | .DropMacro { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .DropSequence { .. } | .CreateTrigger { .. } | .DropTrigger { .. } | .CreateSchema { .. } | .DropSchema { .. } | .Attach { .. } | .Detach { .. } => {
+            if any_active(server) {
+                fail duckblood.types.SqlError { message: "DDL is not supported while MVCC transactions are active" }
+            }
+            let conn = server.conns[conn_id].clone()
+            let view = build_view(server, .None, server.mvcc.commit_seq)?
+            let mut_session = duckblood.executor.Session { db: with_temp_state(view.0, conn.session.db.clone()), snapshot: .None, in_tx: false, prepared: [] }
+            let outcome = mut_session.execute(stmt)?
+            sync_catalog(mut server, mut_session.db.clone())?
+            let mut_conn = conn
+            mut_conn.session = mut_session
+            server.conns[conn_id] = mut_conn
+            outcome
+        },
+        .CreateIndex { .. } | .DropIndex { .. } => {
+            fail duckblood.types.SqlError { message: "indexes are not supported in the MVCC shared-connection coordinator yet" }
+        },
+        .Query(_) | .Describe { .. } | .ShowTables | .CopyTo { .. } | .CopyFrom { .. } | .Set { .. } | .Use { .. } | .Load { .. } | .Truncate { .. } | .Prepare { .. } | .Execute { .. } | .Deallocate { .. } | .Merge { .. } => {
+            let conn = server.conns[conn_id].clone()
+            if conn.tx_id is .Some(_) {
+                let mut_conn = conn
+                let outcome = mut_conn.session.execute(stmt)?
+                server.conns[conn_id] = mut_conn
+                outcome
+            } else {
+                let view = build_view(server, .None, server.mvcc.commit_seq)?
+                let mut_conn = conn
+                mut_conn.session.db = with_temp_state(view.0, mut_conn.session.db.clone())
+                mut_conn.session.snapshot = .None
+                mut_conn.session.in_tx = false
+                let outcome = mut_conn.session.execute(stmt)?
+                server.conns[conn_id] = mut_conn
+                outcome
+            }
+        },
+    }
+}
+
+// ---------- Durable MVCC snapshot (DBLM1) over DBLB1/DBLW2 block storage ----------
+
+struct MvCursor {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn mv_read_u8(mut c: MvCursor) -> u8 fails { duckblood.types.SqlError } {
+    if c.pos >= c.data.len() {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: unexpected end" }
+    }
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn mv_read_u32(mut c: MvCursor) -> u32 fails { duckblood.types.SqlError } {
+    if c.pos > c.data.len() || c.data.len() - c.pos < 4 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: truncated u32" }
+    }
+    let v = std.bytes.load_u32_le(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn mv_read_u64(mut c: MvCursor) -> u64 fails { duckblood.types.SqlError } {
+    if c.pos > c.data.len() || c.data.len() - c.pos < 8 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: truncated u64" }
+    }
+    let v = std.bytes.load_u64_le(c.data, c.pos)
+    c.pos += 8
+    v
+}
+
+priv fn mv_read_bytes(mut c: MvCursor, n: u64) -> Vec<u8> fails { duckblood.types.SqlError } {
+    if c.pos > c.data.len() || n > c.data.len() - c.pos {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: truncated payload" }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    out.push_bytes(c.data[c.pos..c.pos + n])
+    c.pos += n
+    out
+}
+
+priv fn mv_read_str(mut c: MvCursor) -> str fails { duckblood.types.SqlError } {
+    let n = mv_read_u32(mut c)?.to_u64()
+    if c.pos > c.data.len() || n > c.data.len() - c.pos {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: truncated string" }
+    }
+    let slice = c.data[c.pos..c.pos + n]
+    c.pos += n
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: invalid UTF-8" },
+    }
+}
+
+priv fn mv_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    for i in 0..s.len() {
+        out.push_byte(s.byte(i))
+    }
+}
+
+priv fn mv_push_row_cells(mut out: std.bytes.Bytes, values: Vec<duckblood.types.Value>) fails { duckblood.types.SqlError } {
+    out.push_u32_le(values.len().to_u32())
+    for ci in 0..values.len() {
+        let cell = duckblood.persist.encode_value_cell(values[ci].clone())
+        out.push_u32_le(cell.len().to_u32())
+        out.push_bytes(cell.view_of())
+    }
+}
+
+priv fn mv_read_row_cells(mut cur: MvCursor, columns: Vec<duckblood.storage.ColumnDef>) -> Vec<duckblood.types.Value> fails { duckblood.types.SqlError } {
+    let n = mv_read_u32(mut cur)?.to_u64()
+    if n != columns.len() {
+        fail duckblood.types.SqlError { message: "corrupt MVCC transaction state: row width mismatch" }
+    }
+    let values: Vec<duckblood.types.Value> = []
+    for ci in 0..n {
+        let cell_len = mv_read_u32(mut cur)?.to_u64()
+        let cell_bytes = mv_read_bytes(mut cur, cell_len)?
+        let raw = duckblood.persist.decode_value_cell(cell_bytes)?
+        if raw.is_null() {
+            values.push(duckblood.types.Value.Null)
+        } else {
+            values.push(duckblood.types.cast_value(raw, columns[ci].ty)?)
+        }
+    }
+    values
+}
+
+priv fn encode_mvcc_snapshot(server: MvccServer) -> Vec<u8> fails { duckblood.types.SqlError } {
+    let catalog = duckblood.storage.Database.empty()
+    for i in 0..server.templates.len() {
+        catalog.tables.push(server.templates[i].clone())
+    }
+    for i in 0..server.views.len() {
+        catalog.views.push(server.views[i].clone())
+    }
+    let cat_enc = duckblood.persist.encode_database(catalog)?
+    let cat_bytes = std.bytes.Bytes.into_vec(move cat_enc)
+    let out = std.bytes.Bytes.with_capacity(512 + cat_bytes.len())
+    out.push_bytes(b"DBLM1")
+    out.push_u32_le(cat_bytes.len().to_u32())
+    out.push_bytes(cat_bytes.view_of())
+    out.push_u64_le(server.mvcc.commit_seq)
+    out.push_u64_le(server.mvcc.next_tx_id)
+    out.push_u32_le(server.mvcc.tables.len().to_u32())
+    for ti in 0..server.mvcc.tables.len() {
+        let tbl = server.mvcc.tables[ti].clone()
+        mv_push_str(mut out, tbl.name.clone())
+        out.push_u32_le(tbl.columns.len().to_u32())
+        out.push_u64_le(tbl.next_row_id)
+        out.push_u32_le(tbl.rows.len().to_u32())
+        for ri in 0..tbl.rows.len() {
+            let vr = tbl.rows[ri].clone()
+            if vr.values.len() != tbl.columns.len() {
+                fail duckblood.types.SqlError { message: "corrupt MVCC state: row width mismatch" }
+            }
+            out.push_u64_le(vr.row_id)
+            out.push_u64_le(vr.begin_ts)
+            out.push_u64_le(vr.end_ts)
+            for ci in 0..vr.values.len() {
+                let cell = duckblood.persist.encode_value_cell(vr.values[ci].clone())
+                out.push_u32_le(cell.len().to_u32())
+                out.push_bytes(cell.view_of())
+            }
+        }
+    }
+    // Versioned active-transaction and connection-binding section (older snapshots end here).
+    out.push_u32_le(1u32)
+    let active_count: u32 = 0u32
+    for ti in 0..server.mvcc.txs.len() {
+        if server.mvcc.txs[ti].state == .Active {
+            active_count += 1u32
+        }
+    }
+    out.push_u32_le(active_count)
+    for ti in 0..server.mvcc.txs.len() {
+        let tx = server.mvcc.txs[ti].clone()
+        if tx.state != .Active {
+            continue
+        }
+        out.push_u64_le(tx.id)
+        out.push_u64_le(tx.snapshot_ts)
+        out.push_u64_le(tx.next_temp)
+        out.push_u32_le(tx.changes.len().to_u32())
+        for ci in 0..tx.changes.len() {
+            let lc = tx.changes[ci].clone()
+            mv_push_str(mut out, lc.table.clone())
+            out.push_u32_le(lc.inserts.len().to_u32())
+            for ii in 0..lc.inserts.len() {
+                out.push_u64_le(lc.inserts[ii].temp_id)
+                mv_push_row_cells(mut out, lc.inserts[ii].values.clone())?
+            }
+            out.push_u32_le(lc.updates.len().to_u32())
+            for ui in 0..lc.updates.len() {
+                out.push_u64_le(lc.updates[ui].row_id)
+                out.push_u64_le(lc.updates[ui].expected_begin_ts)
+                mv_push_row_cells(mut out, lc.updates[ui].values.clone())?
+            }
+            out.push_u32_le(lc.deletes.len().to_u32())
+            for di in 0..lc.deletes.len() {
+                out.push_u64_le(lc.deletes[di].0)
+                out.push_u64_le(lc.deletes[di].1)
+            }
+        }
+    }
+    let max_active_conn: i64 = -1i64
+    for ci in 0..server.conns.len() {
+        if server.conns[ci].tx_id is .Some(_) {
+            max_active_conn = ci.to_i64()
+        }
+    }
+    let nconn_persist: u64 = if max_active_conn >= 0i64 { (max_active_conn + 1i64).to_u64() } else { 0u64 }
+    out.push_u32_le(nconn_persist.to_u32())
+    for ci in 0..nconn_persist {
+        match server.conns[ci].tx_id {
+            .Some(id) => {
+                out.push_byte(1u8)
+                out.push_u64_le(id)
+            },
+            .None => out.push_byte(0u8),
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_mvcc_snapshot(data: Vec<u8>) -> MvccServer fails { duckblood.types.SqlError } {
+    let cur = MvCursor { data: data.clone(), pos: 0 }
+    let magic: [u8] = [68, 66, 76, 77, 49]
+    for i in 0..5 {
+        if mv_read_u8(mut cur)? != magic[i] {
+            fail duckblood.types.SqlError { message: "not an MVCC snapshot (bad magic)" }
+        }
+    }
+    let cat_len = mv_read_u32(mut cur)?.to_u64()
+    let cat_bytes = mv_read_bytes(mut cur, cat_len)?
+    let catalog = duckblood.persist.decode_database(cat_bytes)?
+    let mut_srv = MvccServer { mvcc: MvccDatabase.new(), templates: catalog.tables.clone(), views: catalog.views.clone(), conns: [] }
+    mut_srv.mvcc.commit_seq = mv_read_u64(mut cur)?
+    mut_srv.mvcc.next_tx_id = mv_read_u64(mut cur)?
+    let ntab = mv_read_u32(mut cur)?.to_u64()
+    if ntab > 100000 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many tables" }
+    }
+    for _ in 0..ntab {
+        let name = mv_read_str(mut cur)?
+        let ncols = mv_read_u32(mut cur)?.to_u64()
+        let next_row_id = mv_read_u64(mut cur)?
+        let nversions = mv_read_u32(mut cur)?.to_u64()
+        let columns = match template_index(mut_srv, name.clone()) {
+            .Some(ti) => mut_srv.templates[ti].columns.clone(),
+            .None => fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: missing schema for table '$name'" },
+        }
+        if columns.len() != ncols {
+            fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: column count mismatch" }
+        }
+        let rows: Vec<VersionedRow> = []
+        for _ in 0..nversions {
+            let row_id = mv_read_u64(mut cur)?
+            let begin_ts = mv_read_u64(mut cur)?
+            let end_ts = mv_read_u64(mut cur)?
+            let values: Vec<duckblood.types.Value> = []
+            for ci in 0..ncols {
+                let cell_len = mv_read_u32(mut cur)?.to_u64()
+                let cell_bytes = mv_read_bytes(mut cur, cell_len)?
+                let raw = duckblood.persist.decode_value_cell(cell_bytes)?
+                if raw.is_null() {
+                    values.push(duckblood.types.Value.Null)
+                } else {
+                    values.push(duckblood.types.cast_value(raw, columns[ci].ty)?)
+                }
+            }
+            rows.push(VersionedRow { row_id: row_id, begin_ts: begin_ts, end_ts: end_ts, values: values })
+        }
+        mut_srv.mvcc.tables.push(MvccTable { name: name, columns: columns.clone(), rows: rows, next_row_id: next_row_id })
+    }
+    if cur.pos == cur.data.len() {
+        return mut_srv
+    }
+    let section_ver = mv_read_u32(mut cur)?
+    if section_ver != 1u32 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: unsupported active transaction section version $section_ver" }
+    }
+    let ntx = mv_read_u32(mut cur)?.to_u64()
+    if ntx > 100000u64 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many active transactions" }
+    }
+    let active_txs: Vec<TxContext> = []
+    for _ in 0..ntx {
+        let tx_id = mv_read_u64(mut cur)?
+        let snapshot_ts = mv_read_u64(mut cur)?
+        let next_temp = mv_read_u64(mut cur)?
+        let nchanges = mv_read_u32(mut cur)?.to_u64()
+        if nchanges > 100000u64 {
+            fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many transaction changes" }
+        }
+        let changes: Vec<LocalChanges> = []
+        for _ in 0..nchanges {
+            let table = mv_read_str(mut cur)?
+            let columns = match template_index(mut_srv, table.clone()) {
+                .Some(ti) => mut_srv.templates[ti].columns.clone(),
+                .None => fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: active transaction references missing table '$table'" },
+            }
+            let nins = mv_read_u32(mut cur)?.to_u64()
+            if nins > 10000000u64 {
+                fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many local inserts" }
+            }
+            let inserts: Vec<LocalInsert> = []
+            for _ in 0..nins {
+                let temp_id = mv_read_u64(mut cur)?
+                let vals = mv_read_row_cells(mut cur, columns)?
+                inserts.push(LocalInsert { temp_id: temp_id, values: vals })
+            }
+            let nup = mv_read_u32(mut cur)?.to_u64()
+            if nup > 10000000u64 {
+                fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many local updates" }
+            }
+            let updates: Vec<LocalUpdate> = []
+            for _ in 0..nup {
+                let row_id = mv_read_u64(mut cur)?
+                let expected = mv_read_u64(mut cur)?
+                let vals = mv_read_row_cells(mut cur, columns)?
+                updates.push(LocalUpdate { row_id: row_id, expected_begin_ts: expected, values: vals })
+            }
+            let ndel = mv_read_u32(mut cur)?.to_u64()
+            if ndel > 10000000u64 {
+                fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many local deletes" }
+            }
+            let deletes: Vec<(u64, u64)> = []
+            for _ in 0..ndel {
+                let row_id = mv_read_u64(mut cur)?
+                let expected = mv_read_u64(mut cur)?
+                deletes.push((row_id, expected))
+            }
+            changes.push(LocalChanges { table: table, inserts: inserts, updates: updates, deletes: deletes })
+        }
+        active_txs.push(TxContext { id: tx_id, snapshot_ts: snapshot_ts, state: .Active, changes: changes, next_temp: next_temp })
+    }
+    mut_srv.mvcc.txs = active_txs
+    let nconn = mv_read_u32(mut cur)?.to_u64()
+    if nconn > 10000u64 {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: too many connections" }
+    }
+    let restored_conns: Vec<MvccConnection> = []
+    for _ in 0..nconn {
+        let has_tx = mv_read_u8(mut cur)?
+        if has_tx != 0u8 {
+            let tx_id = mv_read_u64(mut cur)?
+            let view = build_view(mut_srv, .Some(tx_id), 0)?
+            restored_conns.push(MvccConnection {
+                tx_id: .Some(tx_id),
+                session: duckblood.executor.Session { db: view.0, snapshot: .None, in_tx: false, prepared: [] },
+                maps: view.1,
+                temp_snapshot: .None,
+            })
+        } else {
+            restored_conns.push(MvccConnection { tx_id: .None, session: duckblood.executor.Session.new(), maps: [], temp_snapshot: .None })
+        }
+    }
+    mut_srv.conns = restored_conns
+    if cur.pos != cur.data.len() {
+        fail duckblood.types.SqlError { message: "corrupt MVCC snapshot: trailing bytes" }
+    }
+    mut_srv
+}
+
+priv fn save_mvcc_checkpoint(server: MvccServer, path: str) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let snapshot = encode_mvcc_snapshot(server)?
+    duckblood.persist.checkpoint_block_snapshot(path, snapshot)?
+}
+
+priv fn save_mvcc_wal(server: MvccServer, path: str) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let snapshot = encode_mvcc_snapshot(server)?
+    duckblood.persist.append_block_wal(path, snapshot)?
+}
+
+priv fn open_durable_mvcc(path: str) -> MvccServer needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let wp = duckblood.persist.wal_path_for(path)
+    if std.sys.Fs.exists(path)? || std.sys.Fs.exists(wp)? {
+        let snapshot = duckblood.persist.recover_block_snapshot(path)?
+        return decode_mvcc_snapshot(snapshot)?
+    }
+    MvccServer.new()
+}
+
+priv fn MvccServer.execute_script_text(mut server: MvccServer, conn_id: u64, sql: str) -> str fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let out = ""
+    for si in 0..stmts.len() {
+        let outcome = MvccServer.execute_statement(mut server, conn_id, stmts[si].clone())?
+        match outcome.result {
+            .Some(r) => out.push(duckblood.types.format_result(r)),
+            .None => {
+                out.push(outcome.message)
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+/// Durable SQL interface for the shared MVCC server: open/recover block checkpoint + page WAL,
+/// execute a script on connection `conn_id`, then checkpoint or append a page-record WAL frame.
+pub fn run_mvcc_script(path: str, conn_id: u64, sql: str, wal_mode: bool) -> str needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let srv = open_durable_mvcc(path)?
+    while srv.conns.len() <= conn_id {
+        let _ = srv.connect()
+    }
+    let rendered = MvccServer.execute_script_text(mut srv, conn_id, sql)?
+    if wal_mode {
+        save_mvcc_wal(srv, path)?
+    } else {
+        save_mvcc_checkpoint(srv, path)?
+    }
+    rendered
+}
+
+// ---------- MVCC tests ----------
+priv fn scan_str(rows: Vec<(u64, Vec<duckblood.types.Value>)>) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0 {
+            out.push(";")
+        }
+        for c in 0..rows[i].1.len() {
+            if c > 0 {
+                out.push("|")
+            }
+            out.push(rows[i].1[c].to_sql())
+        }
+    }
+    out
+}
+
+priv fn make_db() -> duckblood.mvcc.MvccDatabase fails { duckblood.types.SqlError } {
+    let db = duckblood.mvcc.MvccDatabase.new()
+    let cols: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: true, primary_key: true, generated_sql: "", default_sql: "" },
+        duckblood.storage.ColumnDef { name: "v", ty: .Varchar, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("t", cols)?
+    let _ = db.insert_committed("t", [duckblood.types.Value.Int(1), duckblood.types.Value.Text("one")])?
+    let _ = db.insert_committed("t", [duckblood.types.Value.Int(2), duckblood.types.Value.Text("two")])?
+    db
+}
+
+test "MVCC snapshot visibility version chains rollback and out-of-order commits" {
+    let db = make_db()?
+    let tx1 = db.begin()
+    let tx2 = db.begin()
+    assert db.tx_state(tx1)? == .Active
+    assert scan_str(db.scan(tx1, "t")?) == "1|one;2|two"
+    db.update(tx1, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("ONE")])?
+    let temp_id = db.insert(tx1, "t", [duckblood.types.Value.Int(3), duckblood.types.Value.Text("three")])?
+    assert temp_id >= 9223372036854775808u64
+    assert scan_str(db.scan(tx1, "t")?) == "1|ONE;2|two;3|three"
+    // tx2's snapshot does not see tx1's uncommitted writes.
+    assert scan_str(db.scan(tx2, "t")?) == "1|one;2|two"
+    // Uncommitted versions are held in transaction local state, not in committed chains.
+    assert db.versions("t")?.len() == 2
+    let ts1 = db.commit(tx1)?
+    assert ts1 == 1 && db.commit_seq == 1
+    assert db.tx_state(tx1)? == .Committed
+    // An open snapshot keeps seeing the old version even after commit.
+    assert scan_str(db.scan(tx2, "t")?) == "1|one;2|two"
+    let tx3 = db.begin()
+    assert scan_str(db.scan(tx3, "t")?) == "1|ONE;2|two;3|three"
+    let versions = db.versions("t")?
+    assert versions.len() == 4
+    let old_visible = false
+    let new_row1 = false
+    for i in 0..versions.len() {
+        let vr = versions[i].clone()
+        if vr.row_id == 1 && vr.end_ts == 1 && vr.begin_ts == 0 {
+            old_visible = vr.values[1].to_sql() == "one"
+        }
+        if vr.row_id == 1 && vr.begin_ts == 1 && vr.end_ts == 0 {
+            new_row1 = vr.values[1].to_sql() == "ONE"
+        }
+    }
+    assert old_visible && new_row1
+    // Historical snapshot reads use commit timestamps.
+    assert scan_str(db.scan_at("t", 0)?) == "1|one;2|two"
+    assert scan_str(db.scan_at("t", 1)?) == "1|ONE;2|two;3|three"
+    // Rollback discards local inserts/updates/deletes without touching committed versions.
+    let tx4 = db.begin()
+    db.update(tx4, "t", 2, [duckblood.types.Value.Int(2), duckblood.types.Value.Text("TWO")])?
+    db.delete(tx4, "t", 3)?
+    assert scan_str(db.scan(tx4, "t")?) == "1|ONE;2|TWO"
+    db.rollback(tx4)?
+    assert db.tx_state(tx4)? == .Aborted
+    assert db.tx_state(tx1)? == .Committed
+    let tx5 = db.begin()
+    assert scan_str(db.scan(tx5, "t")?) == "1|ONE;2|two;3|three"
+    // Out-of-order commits: txC begins after txB commits but before txA commits.
+    let txa = db.begin()
+    db.update(txa, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("A")])?
+    let txb = db.begin()
+    db.delete(txb, "t", 2)?
+    let tsb = db.commit(txb)?
+    assert tsb == 2
+    let txc = db.begin()
+    assert db.tx_snapshot(txc)? == 2
+    let tsa = db.commit(txa)?
+    assert tsa == 3 && db.commit_seq == 3
+    // txC sees txB's delete but not txA's later commit.
+    assert scan_str(db.scan(txc, "t")?) == "1|ONE;3|three"
+    let txd = db.begin()
+    assert scan_str(db.scan(txd, "t")?) == "1|A;3|three"
+    // GC removes historical versions no active snapshot needs.
+    let removed = db.gc_versions("t", 3)?
+    assert removed == 3
+    assert db.versions("t")?.len() == 2
+    assert scan_str(db.scan(txd, "t")?) == "1|A;3|three"
+}
+
+test "MVCC first-committer-wins conflicts abort atomically across tables" {
+    let db = make_db()?
+    let tx1 = db.begin()
+    let tx2 = db.begin()
+    db.update(tx1, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("one-a")])?
+    db.update(tx2, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("one-b")])?
+    assert db.commit(tx1)? == 1
+    let conflict1 = try {
+        let _ = db.commit(tx2)?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert conflict1
+    assert db.tx_state(tx2)? == .Aborted
+    let check = db.begin()
+    assert scan_str(db.scan(check, "t")?) == "1|one-a;2|two"
+    // Update vs delete: delete commits first, later update conflicts and aborts.
+    let tx3 = db.begin()
+    let tx4 = db.begin()
+    db.update(tx3, "t", 2, [duckblood.types.Value.Int(2), duckblood.types.Value.Text("TWO")])?
+    db.delete(tx4, "t", 2)?
+    assert db.commit(tx4)? == 2
+    let conflict2 = try {
+        let _ = db.commit(tx3)?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert conflict2 && db.tx_state(tx3)? == .Aborted
+    let check2 = db.begin()
+    assert scan_str(db.scan(check2, "t")?) == "1|one-a"
+    // Multi-table atomicity: a conflict in table t must not apply the t2 insert.
+    let cols2: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: true, primary_key: true, generated_sql: "", default_sql: "" },
+        duckblood.storage.ColumnDef { name: "v", ty: .Varchar, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("t2", cols2)?
+    let txa = db.begin()
+    let txb = db.begin()
+    db.update(txa, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("tx-a")])?
+    let _ = db.insert(txa, "t2", [duckblood.types.Value.Int(9), duckblood.types.Value.Text("ghost")])?
+    db.update(txb, "t", 1, [duckblood.types.Value.Int(1), duckblood.types.Value.Text("tx-b")])?
+    assert db.commit(txb)? == 3
+    let conflict3 = try {
+        let _ = db.commit(txa)?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert conflict3 && db.tx_state(txa)? == .Aborted
+    let check3 = db.begin()
+    assert scan_str(db.scan(check3, "t")?) == "1|tx-b"
+    assert db.scan(check3, "t2")?.len() == 0
+    // Errors on stale/unknown transactions and missing rows.
+    let stale_commit = try {
+        let _ = db.commit(txa)?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert stale_commit
+    let missing_row = try {
+        db.update(check3, "t", 99, [duckblood.types.Value.Int(99), duckblood.types.Value.Text("no")])?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert missing_row
+    let aborted_scan = try {
+        let _ = db.scan(txa, "t")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert aborted_scan
+}
+
+test "MVCC local insert update delete overlay and multi-table commit" {
+    let db = make_db()?
+    let tx = db.begin()
+    let temp = db.insert(tx, "t", [duckblood.types.Value.Int(10), duckblood.types.Value.Text("temp")])?
+    assert scan_str(db.scan(tx, "t")?) == "1|one;2|two;10|temp"
+    // Updating and then deleting a row inserted in the same transaction edits local inserts.
+    db.update(tx, "t", temp, [duckblood.types.Value.Int(10), duckblood.types.Value.Text("TEMP")])?
+    assert scan_str(db.scan(tx, "t")?) == "1|one;2|two;10|TEMP"
+    let temp2 = db.insert(tx, "t", [duckblood.types.Value.Int(11), duckblood.types.Value.Text("gone")])?
+    db.delete(tx, "t", temp2)?
+    // Update then delete a committed row removes it from the view.
+    db.update(tx, "t", 2, [duckblood.types.Value.Int(2), duckblood.types.Value.Text("TWO")])?
+    db.delete(tx, "t", 2)?
+    assert scan_str(db.scan(tx, "t")?) == "1|one;10|TEMP"
+    let cols2: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "k", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("other", cols2)?
+    let _ = db.insert(tx, "other", [duckblood.types.Value.Int(42)])?
+    let ts = db.commit(tx)?
+    assert ts == 1
+    let tx2 = db.begin()
+    assert scan_str(db.scan(tx2, "t")?) == "1|one;10|TEMP"
+    assert scan_str(db.scan(tx2, "other")?) == "42"
+    let vs = db.versions("t")?
+    // one old row2 version ended at ts=1, one new inserted row at ts=1, plus row1 baseline.
+    assert vs.len() == 3
+    let has_row10 = false
+    let committed_row_id: u64 = 0
+    for i in 0..vs.len() {
+        if vs[i].begin_ts == 1 && vs[i].end_ts == 0 && vs[i].values[0].to_sql() == "10" {
+            has_row10 = true
+            committed_row_id = vs[i].row_id
+        }
+    }
+    assert has_row10 && committed_row_id > 2
+    // Delete committed row 10 in a later transaction using its committed row id.
+    let tx3 = db.begin()
+    db.delete(tx3, "t", committed_row_id)?
+    assert scan_str(db.scan(tx3, "t")?) == "1|one"
+    assert db.commit(tx3)? == 2
+    let tx4 = db.begin()
+    assert scan_str(db.scan(tx4, "t")?) == "1|one"
+}
+
+priv fn sql_exec(mut server: MvccServer, conn: u64, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    MvccServer.execute_sql(mut server, conn, sql)?
+}
+
+priv fn sql_result_str(rs: Option<duckblood.types.ResultSet>) -> str {
+    match rs {
+        .None => "",
+        .Some(r) => {
+            let out = ""
+            for row in 0..r.chunk.row_count {
+                if row > 0 { out.push(";") }
+                for c in 0..r.schema.fields.len() {
+                    if c > 0 { out.push("|") }
+                    out.push(r.chunk.cell(c, row).to_sql())
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn sql_query(mut server: MvccServer, conn: u64, sql: str) -> str fails { duckblood.types.SqlError } {
+    sql_result_str(sql_exec(mut server, conn, sql)?)
+}
+
+priv fn sql_expect_error(mut server: MvccServer, conn: u64, sql: str) -> bool {
+    let failed = false
+    let res: Option<Option<duckblood.types.ResultSet>> = try {
+        .Some(sql_exec(mut server, conn, sql)?)
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+            .None
+        },
+    }
+    let _ = res
+    failed
+}
+
+test "SQL shared sessions snapshot-visible DML commit and write conflicts" {
+    let srv = MvccServer.new()
+    let c1 = srv.connect()
+    let c2 = srv.connect()
+    let c3 = srv.connect()
+    let _ = sql_exec(mut srv, c1, "CREATE TABLE t (id BIGINT PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two');")?
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|one;2|two"
+    let _ = sql_exec(mut srv, c1, "BEGIN")?
+    let _ = sql_exec(mut srv, c2, "BEGIN")?
+    let _ = sql_exec(mut srv, c1, "UPDATE t SET v = 'ONE' WHERE id = 1; INSERT INTO t VALUES (3, 'three');")?
+    assert sql_query(mut srv, c1, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;2|two;3|three"
+    assert sql_query(mut srv, c2, "SELECT id, v FROM t ORDER BY id")? == "1|one;2|two"
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|one;2|two"
+    let _ = sql_exec(mut srv, c1, "COMMIT")?
+    // c2 keeps its snapshot after c1 commits.
+    assert sql_query(mut srv, c2, "SELECT id, v FROM t ORDER BY id")? == "1|one;2|two"
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;2|two;3|three"
+    // c2 updates the same row from its stale snapshot: commit must conflict and abort.
+    let _ = sql_exec(mut srv, c2, "UPDATE t SET v = 'two-edit' WHERE id = 1")?
+    let conflict = sql_expect_error(mut srv, c2, "COMMIT")
+    assert conflict
+    assert sql_query(mut srv, c2, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;2|two;3|three"
+    // Update vs delete conflict: first committed delete wins, later update conflicts.
+    let c4 = srv.connect()
+    let c5 = srv.connect()
+    let _ = sql_exec(mut srv, c4, "BEGIN; DELETE FROM t WHERE id = 2")?
+    let _ = sql_exec(mut srv, c5, "BEGIN; UPDATE t SET v = 'changed' WHERE id = 2")?
+    let _ = sql_exec(mut srv, c4, "COMMIT")?
+    assert sql_query(mut srv, c5, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;2|changed;3|three"
+    let conflict2 = sql_expect_error(mut srv, c5, "COMMIT")
+    assert conflict2
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;3|three"
+    // Rollback discards local SQL changes across statements.
+    let _ = sql_exec(mut srv, c3, "BEGIN; UPDATE t SET v = 'temp' WHERE id = 1; INSERT INTO t VALUES (4, 'four'); DELETE FROM t WHERE id = 3")?
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|temp;4|four"
+    let _ = sql_exec(mut srv, c3, "ROLLBACK")?
+    assert sql_query(mut srv, c3, "SELECT id, v FROM t ORDER BY id")? == "1|ONE;3|three"
+}
+
+test "SQL shared sessions DDL views autocommit and transaction state errors" {
+    let srv = MvccServer.new()
+    let c1 = srv.connect()
+    let c2 = srv.connect()
+    let _ = sql_exec(mut srv, c1, "CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR, qty BIGINT); INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 20); CREATE VIEW v_items AS SELECT id, name FROM items ORDER BY id;")?
+    assert sql_query(mut srv, c2, "SELECT id, name FROM v_items")? == "1|a;2|b"
+    let _ = sql_exec(mut srv, c1, "INSERT INTO items VALUES (3, 'c', 30); UPDATE items SET qty = 25 WHERE id = 2; DELETE FROM items WHERE id = 1")?
+    assert sql_query(mut srv, c2, "SELECT id, name, qty FROM items ORDER BY id")? == "2|b|25;3|c|30"
+    // Views bound on a transaction snapshot reflect its local DML.
+    let _ = sql_exec(mut srv, c1, "BEGIN; UPDATE items SET name = 'bb' WHERE id = 2; INSERT INTO items VALUES (4, 'd', 40)")?
+    assert sql_query(mut srv, c1, "SELECT id, name FROM v_items")? == "2|bb;3|c;4|d"
+    assert sql_query(mut srv, c2, "SELECT id, name FROM v_items")? == "2|b;3|c"
+    // DDL is rejected while another transaction is active.
+    let ddl_blocked = sql_expect_error(mut srv, c2, "CREATE TABLE other (x BIGINT)")
+    assert ddl_blocked
+    let _ = sql_exec(mut srv, c1, "COMMIT")?
+    assert sql_query(mut srv, c2, "SELECT id, name FROM v_items")? == "2|bb;3|c;4|d"
+    // CREATE TABLE AS and DROP statements work in autocommit mode.
+    let _ = sql_exec(mut srv, c2, "CREATE TABLE copy (id BIGINT PRIMARY KEY, qty BIGINT); INSERT INTO copy SELECT id, qty FROM items ORDER BY id; DROP VIEW v_items; DROP TABLE items;")?
+    assert sql_query(mut srv, c1, "SELECT id, qty FROM copy ORDER BY id")? == "2|25;3|30;4|40"
+    // Transaction state validation.
+    assert sql_expect_error(mut srv, c1, "COMMIT")
+    assert sql_expect_error(mut srv, c1, "ROLLBACK")
+    let _ = sql_exec(mut srv, c1, "BEGIN")?
+    assert sql_expect_error(mut srv, c1, "BEGIN")
+    assert sql_expect_error(mut srv, c1, "CREATE TABLE nope (x BIGINT)")
+    let _ = sql_exec(mut srv, c1, "ROLLBACK")?
+    // Constraint failures inside a transaction keep the transaction usable/atomic.
+    let _ = sql_exec(mut srv, c1, "BEGIN; INSERT INTO copy VALUES (5, 50)")?
+    assert sql_expect_error(mut srv, c1, "INSERT INTO copy VALUES (2, 99)")
+    assert sql_query(mut srv, c1, "SELECT id, qty FROM copy ORDER BY id")? == "2|25;3|30;4|40;5|50"
+    let _ = sql_exec(mut srv, c1, "ROLLBACK")?
+    assert sql_query(mut srv, c2, "SELECT id, qty FROM copy ORDER BY id")? == "2|25;3|30;4|40"
+}
+
+test "SQL MVCC server can initialize from existing database and order commits" {
+    let s = duckblood.executor.Session.new()
+    let stmts = duckblood.parser.parse_sql("CREATE TABLE t (id BIGINT, v VARCHAR); INSERT INTO t VALUES (1, 'a'), (2, 'b');")?
+    for si in 0..stmts.len() {
+        let _ = s.execute(stmts[si].clone())?
+    }
+    let base = MvccServer.new()
+    let srv = MvccServer.from_database(mut base, s.db.clone())?
+    let ca = srv.connect()
+    let cb = srv.connect()
+    let cc = srv.connect()
+    assert sql_query(mut srv, cc, "SELECT id, v FROM t ORDER BY id")? == "1|a;2|b"
+    let _ = sql_exec(mut srv, ca, "BEGIN; UPDATE t SET v = 'A' WHERE id = 1")?
+    let _ = sql_exec(mut srv, cb, "BEGIN; DELETE FROM t WHERE id = 2")?
+    let _ = sql_exec(mut srv, cb, "COMMIT")?
+    let _ = sql_exec(mut srv, cc, "BEGIN")?
+    let _ = sql_exec(mut srv, ca, "COMMIT")?
+    // cc started between cb's and ca's commits: sees cb's delete but not ca's update.
+    assert sql_query(mut srv, cc, "SELECT id, v FROM t ORDER BY id")? == "1|a"
+    let cd = srv.connect()
+    assert sql_query(mut srv, cd, "SELECT id, v FROM t ORDER BY id")? == "1|A"
+    let _ = sql_exec(mut srv, cc, "ROLLBACK")?
+}
+
+priv fn mvcc_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "MVCC row-version state persists through block checkpoint and page WAL" {
+    provide { std.sys.MemFs } {
+        let path = "/mvcc_durable.db"
+        let srv = MvccServer.new()
+        let c1 = srv.connect()
+        let c2 = srv.connect()
+        let _ = sql_exec(mut srv, c1, "CREATE TABLE t (id BIGINT PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'a'), (2, 'b');")?
+        let _ = sql_exec(mut srv, c1, "BEGIN; UPDATE t SET v = 'A' WHERE id = 1; COMMIT;")?
+        let _ = sql_exec(mut srv, c2, "BEGIN; DELETE FROM t WHERE id = 2; COMMIT;")?
+        assert srv.mvcc.commit_seq == 3
+        save_mvcc_checkpoint(srv, path)?
+        let cp = mvcc_read_bytes(path)?
+        assert cp.len() % 4096 == 0
+        assert std.text.from_utf8_slice(cp[0..5])? == "DBLB1"
+        let loaded = open_durable_mvcc(path)?
+        assert loaded.mvcc.commit_seq == 3
+        assert loaded.templates.len() == 1
+        assert loaded.templates[0].unique_sets.len() == 1
+        assert loaded.conns.len() == 0
+        let c3 = loaded.connect()
+        assert sql_query(mut loaded, c3, "SELECT id, v FROM t ORDER BY id")? == "1|A"
+        let versions = loaded.mvcc.versions("t")?
+        assert versions.len() == 3
+        let old_row1 = false
+        let deleted_row2 = false
+        for i in 0..versions.len() {
+            let vr = versions[i].clone()
+            if vr.row_id == 1 && vr.begin_ts == 1 && vr.end_ts == 2 && vr.values[1].to_sql() == "a" {
+                old_row1 = true
+            }
+            if vr.row_id == 2 && vr.begin_ts == 1 && vr.end_ts == 3 {
+                deleted_row2 = true
+            }
+        }
+        assert old_row1 && deleted_row2
+        // Historical snapshots survive reload because begin/end timestamps are persisted.
+        assert scan_str(loaded.mvcc.scan_at("t", 1)?) == "1|a;2|b"
+        assert scan_str(loaded.mvcc.scan_at("t", 2)?) == "1|A;2|b"
+        assert scan_str(loaded.mvcc.scan_at("t", 3)?) == "1|A"
+        // A new transaction continues from the persisted commit sequence and retains history.
+        let _ = sql_exec(mut loaded, c3, "BEGIN; UPDATE t SET v = 'AA' WHERE id = 1; COMMIT;")?
+        assert loaded.mvcc.commit_seq == 4
+        // Now append a page-record WAL commit without rewriting the checkpoint.
+        let _ = sql_exec(mut loaded, c3, "BEGIN; INSERT INTO t VALUES (3, 'c'); COMMIT;")?
+        save_mvcc_wal(loaded, path)?
+        let wp = duckblood.persist.wal_path_for(path)
+        assert std.sys.Fs.exists(wp)?
+        let wal = mvcc_read_bytes(wp)?
+        assert std.text.from_utf8_slice(wal[0..5])? == "DBLW2"
+        assert std.text.from_utf8_slice(wal[17..21])? == "DBP1"
+        let recovered = open_durable_mvcc(path)?
+        assert recovered.mvcc.commit_seq == 5
+        let c4 = recovered.connect()
+        assert sql_query(mut recovered, c4, "SELECT id, v FROM t ORDER BY id")? == "1|AA;3|c"
+        assert scan_str(recovered.mvcc.scan_at("t", 4)?) == "1|AA"
+        // A torn tail appended to the WAL is ignored; corrupting the record falls back to checkpoint.
+        let torn = std.bytes.Bytes.with_capacity(wal.len() + 6)
+        torn.push_bytes(wal.view_of())
+        torn.push_bytes(b"junk!!")
+        std.sys.Fs.write_atomic(wp, torn.view_of())?
+        let recovered2 = open_durable_mvcc(path)?
+        assert recovered2.mvcc.commit_seq == 5
+        let bad_wal = std.bytes.Bytes.with_capacity(wal.len())
+        for i in 0..wal.len() {
+            let b = if i + 1 == wal.len() { wal[i] ^ 255 } else { wal[i] }
+            bad_wal.push_byte(b)
+        }
+        std.sys.Fs.write_atomic(wp, bad_wal.view_of())?
+        let recovered3 = open_durable_mvcc(path)?
+        assert recovered3.mvcc.commit_seq == 3
+        let c5 = recovered3.connect()
+        assert sql_query(mut recovered3, c5, "SELECT id, v FROM t ORDER BY id")? == "1|A"
+    }
+}
+
+test "durable MVCC CLI script interface checkpoints and page WAL recovers" {
+    provide { std.sys.MemFs } {
+        let path = "/cli_mvcc.db"
+        let out1 = run_mvcc_script(path, 0, "CREATE TABLE t (id BIGINT PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two');", false)?
+        assert out1.contains("CREATE TABLE")
+        assert out1.contains("INSERT 2")
+        let cp = mvcc_read_bytes(path)?
+        assert std.text.from_utf8_slice(cp[0..5])? == "DBLB1"
+        let out2 = run_mvcc_script(path, 0, "BEGIN; UPDATE t SET v = 'ONE' WHERE id = 1; INSERT INTO t VALUES (3, 'three'); COMMIT;", true)?
+        assert out2.contains("BEGIN")
+        assert out2.contains("UPDATE 1")
+        assert out2.contains("INSERT 1")
+        let wp = duckblood.persist.wal_path_for(path)
+        assert std.sys.Fs.exists(wp)?
+        let wal = mvcc_read_bytes(wp)?
+        assert std.text.from_utf8_slice(wal[0..5])? == "DBLW2"
+        let out3 = run_mvcc_script(path, 0, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert out3.contains("ONE")
+        assert out3.contains("three")
+        assert !std.sys.Fs.exists(wp)?
+        let out4 = run_mvcc_script(path, 0, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert out4 == out3
+        // An open transaction is persisted with its connection binding and local overlay.
+        let out_begin = run_mvcc_script(path, 0, "BEGIN; INSERT INTO t VALUES (9, 'nine');", false)?
+        assert out_begin.contains("BEGIN") && out_begin.contains("INSERT 1")
+        let out_other = run_mvcc_script(path, 1, "SELECT COUNT(*) FROM t;", false)?
+        assert out_other.contains("3")
+        let out_own = run_mvcc_script(path, 0, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert out_own.contains("nine") && out_own.contains("three")
+        let out_commit = run_mvcc_script(path, 0, "COMMIT;", false)?
+        assert out_commit.contains("COMMIT")
+        let out5 = run_mvcc_script(path, 1, "SELECT COUNT(*) FROM t;", false)?
+        assert out5.contains("4")
+    }
+}
+
+test "durable active MVCC transactions survive checkpoint and WAL restarts" {
+    provide { std.sys.MemFs } {
+        let path = "/active_mvcc.db"
+        let _ = run_mvcc_script(path, 0, "CREATE TABLE t (id BIGINT PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three');", false)?
+        // Persist update/delete/insert overlays in WAL frames while the transaction stays open.
+        let _ = run_mvcc_script(path, 0, "BEGIN; UPDATE t SET v = 'ONE' WHERE id = 1; DELETE FROM t WHERE id = 2; INSERT INTO t VALUES (4, 'four');", true)?
+        let other = run_mvcc_script(path, 1, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert other.contains("one") && other.contains("two") && other.contains("three") && !other.contains("four")
+        let own = run_mvcc_script(path, 0, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert own.contains("ONE") && !own.contains("two") && own.contains("four")
+        let committed = run_mvcc_script(path, 0, "COMMIT;", false)?
+        assert committed.contains("COMMIT")
+        let after = run_mvcc_script(path, 1, "SELECT id, v FROM t ORDER BY id;", false)?
+        assert after.contains("ONE") && !after.contains("two") && after.contains("three") && after.contains("four")
+        // Rollback of a persisted active transaction discards its local changes after restart.
+        let _ = run_mvcc_script(path, 0, "BEGIN; UPDATE t SET v = 'changed' WHERE id = 3;", false)?
+        let _ = run_mvcc_script(path, 0, "ROLLBACK;", false)?
+        let rolled = run_mvcc_script(path, 1, "SELECT v FROM t WHERE id = 3;", false)?
+        assert rolled.contains("three") && !rolled.contains("changed")
+        // A conflict discovered across restarts aborts the stale active transaction.
+        let _ = run_mvcc_script(path, 0, "BEGIN; UPDATE t SET v = 'stale' WHERE id = 3;", false)?
+        let _ = run_mvcc_script(path, 1, "UPDATE t SET v = 'winner' WHERE id = 3;", false)?
+        let conflict = try {
+            let _ = run_mvcc_script(path, 0, "COMMIT;", false)?
+            false
+        } catch {
+            duckblood.types.SqlError { message } => message.contains("conflict"),
+            std.sys.IoError { .. } => false,
+        }
+        assert conflict
+    }
+}
+
+test "MVCC connections retain isolated temp catalogs" {
+    let srv = MvccServer.new()
+    let c1 = srv.connect()
+    let c2 = srv.connect()
+    let _ = sql_exec(mut srv, c1, "CREATE TEMP TABLE ttmp(a INTEGER); INSERT INTO ttmp VALUES (1),(2);")?
+    assert sql_query(mut srv, c1, "SELECT a FROM ttmp ORDER BY a")? == "1;2"
+    assert sql_expect_error(mut srv, c2, "SELECT * FROM ttmp")
+    let _ = sql_exec(mut srv, c1, "CREATE TABLE shared(i INTEGER); INSERT INTO shared VALUES (10);")?
+    let _ = sql_exec(mut srv, c1, "CREATE TEMP TABLE shared(i INTEGER); INSERT INTO shared VALUES (99);")?
+    assert sql_query(mut srv, c1, "SELECT i FROM shared")? == "99"
+    assert sql_query(mut srv, c2, "SELECT i FROM shared")? == "10"
+    let _ = sql_exec(mut srv, c2, "CREATE TEMP TABLE ttmp(a INTEGER); INSERT INTO ttmp VALUES (5);")?
+    assert sql_query(mut srv, c1, "SELECT a FROM ttmp ORDER BY a")? == "1;2"
+    assert sql_query(mut srv, c2, "SELECT a FROM ttmp")? == "5"
+    let _ = sql_exec(mut srv, c1, "BEGIN; INSERT INTO ttmp VALUES (3);")?
+    assert sql_query(mut srv, c1, "SELECT a FROM ttmp ORDER BY a")? == "1;2;3"
+    let _ = sql_exec(mut srv, c1, "ROLLBACK;")?
+    assert sql_query(mut srv, c1, "SELECT a FROM ttmp ORDER BY a")? == "1;2"
+    let _ = sql_exec(mut srv, c1, "BEGIN; INSERT INTO ttmp VALUES (4); UPDATE main.shared SET i = 100;")?
+    let _ = sql_exec(mut srv, c1, "COMMIT;")?
+    assert sql_query(mut srv, c1, "SELECT a FROM ttmp ORDER BY a")? == "1;2;4"
+    assert sql_query(mut srv, c2, "SELECT i FROM shared")? == "100"
+    assert sql_query(mut srv, c1, "SELECT i FROM shared")? == "99"
+    let _ = sql_exec(mut srv, c1, "CREATE TEMP VIEW tv AS SELECT a * 10 AS x FROM ttmp;")?
+    assert sql_query(mut srv, c1, "SELECT x FROM tv ORDER BY x")? == "10;20;40"
+    assert sql_expect_error(mut srv, c2, "SELECT * FROM tv")
+    assert sql_query(mut srv, c2, "SELECT a FROM ttmp")? == "5"
+    let _ = sql_exec(mut srv, c1, "DROP TABLE temp.main.shared;")?
+    assert sql_query(mut srv, c1, "SELECT i FROM shared")? == "100"
+    let _ = sql_exec(mut srv, c1, "CREATE TEMP TABLE tdel(a INTEGER) ON COMMIT DELETE ROWS; INSERT INTO tdel VALUES (1);")?
+    assert sql_query(mut srv, c1, "SELECT COUNT(*) FROM tdel")? == "1"
+    let _ = sql_exec(mut srv, c1, "BEGIN; INSERT INTO tdel VALUES (2); COMMIT;")?
+    assert sql_query(mut srv, c1, "SELECT COUNT(*) FROM tdel")? == "0"
+}
+

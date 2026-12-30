@@ -1,0 +1,1639 @@
+namespace duckblood.persist
+
+// A compact binary database file:
+//   "DBLD9" | table_count:u32
+//   table*: name:str, column_count:u32, column*: (name:str, type:u8, flags:u8),
+//            type tags: 0 BOOL,1 INT,2 DOUBLE,3 VARCHAR,4..12 LIST/LISTLIST variants,
+//                       13 STRUCT,14 MAP,15 ANY (dynamic extracted member type),
+//            unique_set_count:u32, unique_set*: (label:str, col_count:u32, col_idx:u32*),
+//            fk_count:u32, fk*: (col_count:u32, col_idx:u32*, ref_table:str, ref_col_count:u32, ref_col:str*, on_delete:str, on_update:str),
+//            row_count:u64, cell*
+//   view_count:u32, view*: (name:str, col_count:u32, col_name:str*, sql:str)
+//   index_count:u32, index*: (name:str, table:str, unique:u8, col_count:u32, col_idx:u32*,
+//            tree_root:u64, node_count:u32,
+//            node*: (leaf:u8, key_count:u32, key*: (val_count:u32, cell*),
+//                    rowlist_count:u32, rowlist*: (count:u32, row_idx:u64*),
+//                    child_count:u32, child_idx:u64*))
+//   str    = length:u32, UTF-8 bytes
+//   cell   = tag:u8 (0 NULL, 1 BOOL+u8, 2 INT+i64le, 3 DOUBLE+f64le, 4 TEXT+str,
+//              5 LIST+u32 count+cell*,
+//              6 STRUCT+u32 count+(field_name:str+cell)*,
+//              7 MAP+u32 count+(key:cell+value:cell)*)
+//
+// DuckDB uses a block-based single-file store with checkpoints and a WAL; this is the same
+// idea at teaching scale: one atomically written file, explicit schema, all rows preserved.
+
+fn write_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    for i in 0..s.len() {
+        out.push_byte(s.byte(i))
+    }
+}
+
+fn type_tag(t: duckblood.types.DataType) -> u8 {
+    match t {
+        .Boolean => 0,
+        .Integer => 1,
+        .Double => 2,
+        .Varchar => 3,
+        .List => 4,
+        .ListBoolean => 5,
+        .ListInteger => 6,
+        .ListDouble => 7,
+        .ListVarchar => 8,
+        .ListListBoolean => 9,
+        .ListListInteger => 10,
+        .ListListDouble => 11,
+        .ListListVarchar => 12,
+        .Struct => 13,
+        .Map => 14,
+        .Any => 15,
+        .Date => 16,
+        .Timestamp => 17,
+        .Time => 18,
+        .UInt8 => 19,
+        .UInt16 => 20,
+        .UInt32 => 21,
+        .UInt64 => 22,
+        .Interval => 23,
+        .Decimal(_, _) => 24,
+        .HugeInt => 25,
+        .UHugeInt => 26,
+        .TimestampTz => 27,
+    }
+}
+
+fn tag_type(tag: u8) -> duckblood.types.DataType fails { duckblood.types.SqlError } {
+    if tag == 0 {
+        .Boolean
+    } else if tag == 1 {
+        .Integer
+    } else if tag == 2 {
+        .Double
+    } else if tag == 3 {
+        .Varchar
+    } else if tag == 4 {
+        .List
+    } else if tag == 5 {
+        .ListBoolean
+    } else if tag == 6 {
+        .ListInteger
+    } else if tag == 7 {
+        .ListDouble
+    } else if tag == 8 {
+        .ListVarchar
+    } else if tag == 9 {
+        .ListListBoolean
+    } else if tag == 10 {
+        .ListListInteger
+    } else if tag == 11 {
+        .ListListDouble
+    } else if tag == 12 {
+        .ListListVarchar
+    } else if tag == 13 {
+        .Struct
+    } else if tag == 14 {
+        .Map
+    } else if tag == 15 {
+        .Any
+    } else if tag == 16 {
+        .Date
+    } else if tag == 17 {
+        .Timestamp
+    } else if tag == 18 {
+        .Time
+    } else if tag == 19 {
+        .UInt8
+    } else if tag == 20 {
+        .UInt16
+    } else if tag == 21 {
+        .UInt32
+    } else if tag == 22 {
+        .UInt64
+    } else if tag == 23 {
+        .Interval
+    } else if tag == 27 {
+        .TimestampTz
+    } else if tag == 25 {
+        .HugeInt
+    } else if tag == 26 {
+        .UHugeInt
+    } else {
+        fail duckblood.types.SqlError { message: "corrupt database file: unknown type tag $tag" }
+    }
+}
+
+fn write_type(mut out: std.bytes.Bytes, t: duckblood.types.DataType) {
+    out.push_byte(type_tag(t))
+    match t {
+        .Decimal(precision, scale) => {
+            out.push_byte(precision.to_u8())
+            out.push_byte(scale.to_u8())
+        },
+        _ => (),
+    }
+}
+
+fn read_type(mut c: Cursor) -> duckblood.types.DataType fails { duckblood.types.SqlError } {
+    let tag = read_u8(mut c)?
+    if tag == 24 {
+        let p = read_u8(mut c)?.to_i64()
+        let sc = read_u8(mut c)?.to_i64()
+        .Decimal(p, sc)
+    } else {
+        tag_type(tag)?
+    }
+}
+
+fn write_value(mut out: std.bytes.Bytes, v: duckblood.types.Value) {
+    match v {
+        .Null => out.push_byte(0),
+        .Bool(b) => {
+            out.push_byte(1)
+            out.push_byte(if b { 1 } else { 0 })
+        },
+        .Int(i) => {
+            out.push_byte(2)
+            out.push_u64_le(i.to_u64())
+        },
+        .UInt(u) => {
+            out.push_byte(11)
+            out.push_u64_le(u)
+        },
+        .Float(f) => {
+            out.push_byte(3)
+            out.push_u64_le(f.to_bits())
+        },
+        .Text(s) => {
+            out.push_byte(4)
+            write_str(mut out, s)
+        },
+        .Date(d) => {
+            out.push_byte(8)
+            out.push_u64_le(d.to_u64())
+        },
+        .Timestamp(us) => {
+            out.push_byte(9)
+            out.push_u64_le(us.to_u64())
+        },
+        .TimestampTz(us) => {
+            out.push_byte(16)
+            out.push_u64_le(us.to_u64())
+        },
+        .Time(us) => {
+            out.push_byte(10)
+            out.push_u64_le(us.to_u64())
+        },
+        .HugeInt(neg, hi, lo) => {
+            out.push_byte(14)
+            out.push_byte(if neg { 1 } else { 0 })
+            out.push_u64_le(hi)
+            out.push_u64_le(lo)
+        },
+        .UHugeInt(hi, lo) => {
+            out.push_byte(15)
+            out.push_u64_le(hi)
+            out.push_u64_le(lo)
+        },
+        .Decimal(neg, hi, lo, scale) => {
+            out.push_byte(13)
+            out.push_byte(if neg { 1 } else { 0 })
+            out.push_u64_le(hi)
+            out.push_u64_le(lo)
+            out.push_u64_le(scale.to_u64())
+        },
+        .Interval(months, days, micros) => {
+            out.push_byte(12)
+            out.push_u64_le(months.to_u64())
+            out.push_u64_le(days.to_u64())
+            out.push_u64_le(micros.to_u64())
+        },
+        .List(vals) => {
+            out.push_byte(5)
+            out.push_u32_le(vals.len().to_u32())
+            for i in 0..vals.len() {
+                write_value(mut out, vals[i].clone())
+            }
+        },
+        .Struct(fields) => {
+            out.push_byte(6)
+            out.push_u32_le(fields.len().to_u32())
+            for i in 0..fields.len() {
+                write_str(mut out, fields[i].0.clone())
+                write_value(mut out, fields[i].1.clone())
+            }
+        },
+        .Map(entries) => {
+            out.push_byte(7)
+            out.push_u32_le(entries.len().to_u32())
+            for i in 0..entries.len() {
+                write_value(mut out, entries[i].0.clone())
+                write_value(mut out, entries[i].1.clone())
+            }
+        },
+    }
+}
+
+/// Serialize the catalog and every row group into the DBLD9 checkpoint byte format.
+pub fn encode_database(db: duckblood.storage.Database) -> std.bytes.Bytes fails { duckblood.types.SqlError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for c in b"DBLD9" {
+        out.push_byte(c)
+    }
+    let persistent_tables: u64 = 0
+    for t in db.tables {
+        if !duckblood.storage.is_temp_object_name(t.name) && !db.is_external_attached_storage_name(t.name) {
+            persistent_tables += 1
+        }
+    }
+    out.push_u32_le(persistent_tables.to_u32())
+    for t in db.tables {
+        if duckblood.storage.is_temp_object_name(t.name) || db.is_external_attached_storage_name(t.name) {
+            continue
+        }
+        write_str(mut out, t.name)
+        out.push_u32_le(t.columns.len().to_u32())
+        for c in t.columns {
+            write_str(mut out, c.name)
+            write_type(mut out, c.ty)
+            let not_null_bit: u8 = if c.not_null { 1 } else { 0 }
+            let primary_bit: u8 = if c.primary_key { 2 } else { 0 }
+            out.push_byte(not_null_bit | primary_bit)
+            write_str(mut out, c.generated_sql)
+            write_str(mut out, c.default_sql)
+        }
+        out.push_u32_le(t.unique_sets.len().to_u32())
+        for us in t.unique_sets {
+            write_str(mut out, us.label)
+            out.push_u32_le(us.columns.len().to_u32())
+            for idx in us.columns {
+                out.push_u32_le(idx.to_u32())
+            }
+        }
+        out.push_u32_le(t.foreign_keys.len().to_u32())
+        for fk in t.foreign_keys {
+            out.push_u32_le(fk.columns.len().to_u32())
+            for idx in fk.columns {
+                out.push_u32_le(idx.to_u32())
+            }
+            write_str(mut out, fk.ref_table)
+            out.push_u32_le(fk.ref_columns.len().to_u32())
+            for rc in fk.ref_columns {
+                write_str(mut out, rc)
+            }
+            write_str(mut out, fk.on_delete)
+            write_str(mut out, fk.on_update)
+        }
+        out.push_u32_le(t.checks.len().to_u32())
+        for chk in t.checks {
+            write_str(mut out, chk.expression)
+            out.push_u32_le(chk.columns.len().to_u32())
+            for cn in chk.columns {
+                write_str(mut out, cn)
+            }
+        }
+        let all = t.read_all()?
+        out.push_u64_le(all.chunk.row_count)
+        for r in 0..all.chunk.row_count {
+            for col in 0..t.columns.len() {
+                write_value(mut out, all.chunk.cell(col, r))
+            }
+        }
+    }
+    let persistent_views: u64 = 0
+    for v in db.views {
+        if !duckblood.storage.is_temp_object_name(v.name) && !db.is_external_attached_storage_name(v.name) {
+            persistent_views += 1
+        }
+    }
+    out.push_u32_le(persistent_views.to_u32())
+    for v in db.views {
+        if duckblood.storage.is_temp_object_name(v.name) || db.is_external_attached_storage_name(v.name) {
+            continue
+        }
+        write_str(mut out, v.name)
+        out.push_u32_le(v.columns.len().to_u32())
+        for c in v.columns {
+            write_str(mut out, c)
+        }
+        write_str(mut out, v.sql)
+        out.push_byte(if v.materialized { 1 } else { 0 })
+        if v.materialized {
+            out.push_u32_le(v.materialized_names.len().to_u32())
+            for mn in v.materialized_names {
+                write_str(mut out, mn)
+            }
+            out.push_u32_le(v.materialized_types.len().to_u32())
+            for mt in v.materialized_types {
+                write_type(mut out, mt)
+            }
+            out.push_u64_le(v.materialized_rows.len())
+            for row in v.materialized_rows {
+                out.push_u32_le(row.len().to_u32())
+                for val in row {
+                    write_value(mut out, val)
+                }
+            }
+        }
+    }
+    let persistent_indexes: u64 = 0
+    for idx in db.indexes {
+        if !duckblood.storage.is_temp_object_name(idx.name) && !duckblood.storage.is_temp_object_name(idx.table) && !db.is_external_attached_storage_name(idx.name) && !db.is_external_attached_storage_name(idx.table) {
+            persistent_indexes += 1
+        }
+    }
+    out.push_u32_le(persistent_indexes.to_u32())
+    for idx in db.indexes {
+        if duckblood.storage.is_temp_object_name(idx.name) || duckblood.storage.is_temp_object_name(idx.table) || db.is_external_attached_storage_name(idx.name) || db.is_external_attached_storage_name(idx.table) {
+            continue
+        }
+        write_str(mut out, idx.name)
+        write_str(mut out, idx.table)
+        out.push_byte(if idx.unique { 1 } else { 0 })
+        out.push_u32_le(idx.columns.len().to_u32())
+        for ci in idx.columns {
+            out.push_u32_le(ci.to_u32())
+        }
+        out.push_u64_le(idx.tree.root)
+        out.push_u32_le(idx.tree.nodes.len().to_u32())
+        for node in idx.tree.nodes {
+            out.push_byte(if node.leaf { 1 } else { 0 })
+            out.push_u32_le(node.keys.len().to_u32())
+            for key in node.keys {
+                out.push_u32_le(key.len().to_u32())
+                for v in key {
+                    write_value(mut out, v)
+                }
+            }
+            out.push_u32_le(node.rows.len().to_u32())
+            for rl in node.rows {
+                out.push_u32_le(rl.len().to_u32())
+                for ri in rl {
+                    out.push_u64_le(ri)
+                }
+            }
+            out.push_u32_le(node.children.len().to_u32())
+            for ch in node.children {
+                out.push_u64_le(ch)
+            }
+        }
+    }
+    out.push_u32_le(db.schemas.len().to_u32())
+    for sc in db.schemas {
+        write_str(mut out, sc)
+    }
+    out.push_u32_le(db.attached.len().to_u32())
+    for cat in db.attached {
+        write_str(mut out, cat.name)
+        write_str(mut out, cat.path)
+        write_str(mut out, cat.db_type)
+        out.push_byte(if cat.readonly { 1u8 } else { 0u8 })
+        out.push_u32_le(cat.schemas.len().to_u32())
+        for sc in cat.schemas {
+            write_str(mut out, sc)
+        }
+    }
+    let settings_flags: u8 = if db.default_null_order_first { 1u8 } else { 0u8 }
+    out.push_byte(settings_flags)
+    write_str(mut out, db.time_zone)
+    let persistent_macros: u64 = 0
+    for m in db.macros {
+        if !duckblood.storage.is_temp_object_name(m.name) && !db.is_external_attached_storage_name(m.name) {
+            persistent_macros += 1
+        }
+    }
+    out.push_u32_le(persistent_macros.to_u32())
+    for m in db.macros {
+        if duckblood.storage.is_temp_object_name(m.name) || db.is_external_attached_storage_name(m.name) {
+            continue
+        }
+        write_str(mut out, m.name)
+        out.push_u32_le(m.parameters.len().to_u32())
+        for mi in 0..m.parameters.len() {
+            write_str(mut out, m.parameters[mi])
+            if mi < m.defaults.len() {
+                write_str(mut out, m.defaults[mi])
+            } else {
+                write_str(mut out, "")
+            }
+        }
+        out.push_byte(if m.table { 1u8 } else { 0u8 })
+        write_str(mut out, m.sql)
+    }
+    let persistent_sequences: u64 = 0
+    for sq in db.sequences {
+        if !duckblood.storage.is_temp_object_name(sq.name) && !db.is_external_attached_storage_name(sq.name) {
+            persistent_sequences += 1
+        }
+    }
+    out.push_u32_le(persistent_sequences.to_u32())
+    for sq in db.sequences {
+        if duckblood.storage.is_temp_object_name(sq.name) || db.is_external_attached_storage_name(sq.name) {
+            continue
+        }
+        write_str(mut out, sq.name)
+        out.push_u64_le(sq.start_value.to_u64())
+        out.push_u64_le(sq.min_value.to_u64())
+        out.push_u64_le(sq.max_value.to_u64())
+        out.push_u64_le(sq.increment.to_u64())
+        out.push_byte(if sq.cycle { 1u8 } else { 0u8 })
+        out.push_byte(if sq.has_last { 1u8 } else { 0u8 })
+        out.push_u64_le(sq.last_value.to_u64())
+        match sq.pending_next {
+            .Some(v) => {
+                out.push_byte(1u8)
+                out.push_u64_le(v.to_u64())
+            },
+            .None => out.push_byte(0u8),
+        }
+    }
+    let persistent_triggers: u64 = 0
+    for tr in db.triggers {
+        if !duckblood.storage.is_temp_object_name(tr.table) && !db.is_external_attached_storage_name(tr.table) {
+            persistent_triggers += 1
+        }
+    }
+    out.push_u32_le(persistent_triggers.to_u32())
+    for tr in db.triggers {
+        if duckblood.storage.is_temp_object_name(tr.table) || db.is_external_attached_storage_name(tr.table) {
+            continue
+        }
+        write_str(mut out, tr.name)
+        write_str(mut out, tr.table)
+        write_str(mut out, tr.timing)
+        write_str(mut out, tr.event)
+        out.push_u32_le(tr.update_columns.len().to_u32())
+        for c in tr.update_columns {
+            write_str(mut out, c)
+        }
+        write_str(mut out, tr.for_each)
+        write_str(mut out, tr.old_alias)
+        write_str(mut out, tr.new_alias)
+        write_str(mut out, tr.when_sql)
+        write_str(mut out, tr.body_sql)
+    }
+    out
+}
+
+// ---------- Block-level page store ----------
+//
+// Checkpoint file "DBLB1":
+//   block 0 (PAGE_SIZE=4096 bytes): magic "DBLB1" | page_size:u32=4096 | page_count:u32 |
+//         snapshot_len:u64 | fnv1a64(header prefix):u64 | zero padding
+//   block id (1..page_count): page_id:u32 | payload_len:u32 | fnv1a64(page_id,payload):u64 |
+//         payload padded to PAGE_SIZE
+// The page payloads concatenate to a DBLD9 snapshot; legacy raw DBLD9 checkpoint files remain
+// readable. WAL records carry changed block pages instead of whole snapshots.
+
+pub const BLOCK_PAGE_SIZE: u64 = 4096
+pub const BLOCK_PAGE_HEADER: u64 = 16
+pub const BLOCK_PAGE_CAP: u64 = 4080
+
+struct PageImage {
+    snapshot_len: u64
+    pages: Vec<Vec<u8>>
+}
+
+@overflow(wrap)
+fn block_page_checksum(page_id: u32, payload: [u8]) -> u64 {
+    wal_checksum(payload) ^ (page_id.to_u64() * 11400714785074694791u64)
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn snapshot_page_count(snapshot_len: u64) -> u64 {
+    if snapshot_len == 0 { 0 } else { (snapshot_len + BLOCK_PAGE_CAP - 1) / BLOCK_PAGE_CAP }
+}
+
+fn split_snapshot_pages(snapshot: [u8]) -> Vec<Vec<u8>> {
+    let pages: Vec<Vec<u8>> = []
+    let n = snapshot.len()
+    let off: u64 = 0
+    while off < n {
+        let take = std.num.min(BLOCK_PAGE_CAP, n - off)
+        let page: Vec<u8> = Vec.with_capacity_u8(take)
+        page.push_bytes(snapshot[off..off + take])
+        pages.push(page)
+        off += take
+    }
+    pages
+}
+
+fn assemble_snapshot(image: PageImage) -> Vec<u8> fails { duckblood.types.SqlError } {
+    let out = std.bytes.Bytes.with_capacity(image.snapshot_len)
+    let written: u64 = 0
+    for page in image.pages {
+        if written >= image.snapshot_len {
+            break
+        }
+        let take = std.num.min(page.len(), image.snapshot_len - written)
+        if take > 0 {
+            out.push_bytes(page.view_of()[0..take])
+            written += take
+        }
+    }
+    if written != image.snapshot_len {
+        fail duckblood.types.SqlError { message: "corrupt block store: missing snapshot pages" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a DBLD9 snapshot as fixed-size checksummed blocks (header block + data pages).
+pub fn encode_block_checkpoint(snapshot: [u8]) -> Vec<u8> {
+    let pc = snapshot_page_count(snapshot.len())
+    let out = std.bytes.Bytes.with_capacity((pc + 1) * BLOCK_PAGE_SIZE)
+    let hdr = std.bytes.Bytes.with_capacity(64)
+    hdr.push_bytes(b"DBLB1")
+    hdr.push_u32_le(BLOCK_PAGE_SIZE.to_u32())
+    hdr.push_u32_le(pc.to_u32())
+    hdr.push_u64_le(snapshot.len())
+    let hsum = wal_checksum(hdr.view_of())
+    hdr.push_u64_le(hsum)
+    let hlen = hdr.view_of().len()
+    out.push_bytes(hdr.view_of())
+    for _ in hlen..BLOCK_PAGE_SIZE {
+        out.push_byte(0)
+    }
+    for p in 0..pc {
+        let start = p * BLOCK_PAGE_CAP
+        let end = std.num.min(snapshot.len(), start + BLOCK_PAGE_CAP)
+        let plen = end - start
+        let pid = (p + 1).to_u32()
+        let psum = block_page_checksum(pid, snapshot[start..end])
+        out.push_u32_le(pid)
+        out.push_u32_le(plen.to_u32())
+        out.push_u64_le(psum)
+        out.push_bytes(snapshot[start..end])
+        for _ in (BLOCK_PAGE_HEADER + plen)..BLOCK_PAGE_SIZE {
+            out.push_byte(0)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode and validate block headers, page ids, lengths and per-page checksums.
+fn decode_block_checkpoint_pages(data: Vec<u8>) -> (u64, Vec<Vec<u8>>) fails { duckblood.types.SqlError } {
+    if data.len() < BLOCK_PAGE_SIZE || !has_magic(data.view_of(), b"DBLB1") {
+        fail duckblood.types.SqlError { message: "corrupt block store: invalid magic" }
+    }
+    let page_size = std.bytes.load_u32_le(data.view_of(), 5).to_u64()
+    let page_count = std.bytes.load_u32_le(data.view_of(), 9).to_u64()
+    let snapshot_len = std.bytes.load_u64_le(data.view_of(), 13)
+    let hsum = std.bytes.load_u64_le(data.view_of(), 21)
+    if page_size != BLOCK_PAGE_SIZE {
+        fail duckblood.types.SqlError { message: "corrupt block store: unsupported page size" }
+    }
+    if wal_checksum(data.view_of()[0..21]) != hsum {
+        fail duckblood.types.SqlError { message: "corrupt block store: header checksum mismatch" }
+    }
+    let expected_pc = snapshot_page_count(snapshot_len)
+    if page_count != expected_pc || page_count > 1000000 {
+        fail duckblood.types.SqlError { message: "corrupt block store: page count mismatch" }
+    }
+    let expected_len = (page_count + 1) * BLOCK_PAGE_SIZE
+    if data.len() != expected_len {
+        fail duckblood.types.SqlError { message: "corrupt block store: truncated or trailing blocks" }
+    }
+    let pages: Vec<Vec<u8>> = []
+    for p in 0..page_count {
+        let off = (p + 1) * BLOCK_PAGE_SIZE
+        let pid = std.bytes.load_u32_le(data.view_of(), off)
+        let plen = std.bytes.load_u32_le(data.view_of(), off + 4).to_u64()
+        let psum = std.bytes.load_u64_le(data.view_of(), off + 8)
+        if pid != (p + 1).to_u32() || plen > BLOCK_PAGE_CAP {
+            fail duckblood.types.SqlError { message: "corrupt block store: invalid page header" }
+        }
+        let payload: Vec<u8> = Vec.with_capacity_u8(plen)
+        payload.push_bytes(data.view_of()[off + BLOCK_PAGE_HEADER..off + BLOCK_PAGE_HEADER + plen])
+        if block_page_checksum(pid, payload.view_of()) != psum {
+            fail duckblood.types.SqlError { message: "corrupt block store: page checksum mismatch" }
+        }
+        pages.push(payload)
+    }
+    (snapshot_len, pages)
+}
+
+/// Return the raw DBLD9 snapshot bytes from a DBLB1 block checkpoint or a legacy DBLD9 file.
+pub fn read_checkpoint_snapshot(data: Vec<u8>) -> Vec<u8> fails { duckblood.types.SqlError } {
+    if has_magic(data.view_of(), b"DBLB1") {
+        let (snapshot_len, pages) = decode_block_checkpoint_pages(data.clone())?
+        assemble_snapshot(PageImage { snapshot_len: snapshot_len, pages: pages })?
+    } else if has_magic(data.view_of(), b"DBLD9") || has_magic(data.view_of(), b"DBLM1") {
+        data.clone()
+    } else {
+        fail duckblood.types.SqlError { message: "not a duckblood database file (bad magic)" }
+    }
+}
+
+/// Serialize the catalog and every row group into the on-disk format and write it atomically.
+pub fn save_database(db: duckblood.storage.Database, path: str) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let out = encode_database(db)?
+    let blocks = encode_block_checkpoint(out.view_of())
+    std.sys.Fs.write_atomic(path, blocks.view_of())?
+}
+
+pub struct Cursor {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+fn read_u8(mut c: Cursor) -> u8 fails { duckblood.types.SqlError } {
+    if c.pos >= c.data.len() {
+        fail duckblood.types.SqlError { message: "corrupt database file: unexpected end of file" }
+    }
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+fn read_u32(mut c: Cursor) -> u32 fails { duckblood.types.SqlError } {
+    if c.pos > c.data.len() || c.data.len() - c.pos < 4 {
+        fail duckblood.types.SqlError { message: "corrupt database file: truncated u32" }
+    }
+    let v = std.bytes.load_u32_le(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+fn read_u64(mut c: Cursor) -> u64 fails { duckblood.types.SqlError } {
+    if c.pos > c.data.len() || c.data.len() - c.pos < 8 {
+        fail duckblood.types.SqlError { message: "corrupt database file: truncated u64" }
+    }
+    let v = std.bytes.load_u64_le(c.data, c.pos)
+    c.pos += 8
+    v
+}
+
+fn read_value(mut c: Cursor) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let tag = read_u8(mut c)?
+    if tag == 0 {
+        duckblood.types.Value.Null
+    } else if tag == 1 {
+        let b = read_u8(mut c)?
+        .Bool(b != 0)
+    } else if tag == 2 {
+        .Int(read_u64(mut c)?.to_i64())
+    } else if tag == 11 {
+        .UInt(read_u64(mut c)?)
+    } else if tag == 3 {
+        .Float(std.f64.from_bits(read_u64(mut c)?))
+    } else if tag == 4 {
+        .Text(read_str(mut c)?)
+    } else if tag == 8 {
+        .Date(read_u64(mut c)?.to_i64())
+    } else if tag == 9 {
+        .Timestamp(read_u64(mut c)?.to_i64())
+    } else if tag == 16 {
+        .TimestampTz(read_u64(mut c)?.to_i64())
+    } else if tag == 10 {
+        .Time(read_u64(mut c)?.to_i64())
+    } else if tag == 14 {
+        let neg = read_u8(mut c)? != 0
+        let hi = read_u64(mut c)?
+        let lo = read_u64(mut c)?
+        .HugeInt(neg, hi, lo)
+    } else if tag == 15 {
+        let hi = read_u64(mut c)?
+        let lo = read_u64(mut c)?
+        .UHugeInt(hi, lo)
+    } else if tag == 13 {
+        let neg = read_u8(mut c)? != 0
+        let hi = read_u64(mut c)?
+        let lo = read_u64(mut c)?
+        let sc = read_u64(mut c)?.to_i64()
+        .Decimal(neg, hi, lo, sc)
+    } else if tag == 12 {
+        let mo = read_u64(mut c)?.to_i64()
+        let dd = read_u64(mut c)?.to_i64()
+        let us = read_u64(mut c)?.to_i64()
+        .Interval(mo, dd, us)
+    } else if tag == 5 {
+        let n = read_u32(mut c)?.to_u64()
+        if n > 10000000 {
+            fail duckblood.types.SqlError { message: "corrupt database file: list cell too large" }
+        }
+        let vals: Vec<duckblood.types.Value> = []
+        for _ in 0..n {
+            vals.push(read_value(mut c)?)
+        }
+        .List(vals)
+    } else if tag == 6 {
+        let n = read_u32(mut c)?.to_u64()
+        if n > 10000000 {
+            fail duckblood.types.SqlError { message: "corrupt database file: struct cell too large" }
+        }
+        let fields: Vec<(str, duckblood.types.Value)> = []
+        for _ in 0..n {
+            let key = read_str(mut c)?
+            let val = read_value(mut c)?
+            fields.push((key, val))
+        }
+        .Struct(fields)
+    } else if tag == 7 {
+        let n = read_u32(mut c)?.to_u64()
+        if n > 10000000 {
+            fail duckblood.types.SqlError { message: "corrupt database file: map cell too large" }
+        }
+        let entries: Vec<(duckblood.types.Value, duckblood.types.Value)> = []
+        for _ in 0..n {
+            let k = read_value(mut c)?
+            let v = read_value(mut c)?
+            entries.push((k, v))
+        }
+        .Map(entries)
+    } else {
+        fail duckblood.types.SqlError { message: "corrupt database file: unknown cell tag $tag" }
+    }
+}
+
+/// Encode one SQL value as a self-contained DBLD9 cell.
+pub fn encode_value_cell(v: duckblood.types.Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    write_value(mut out, v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one self-contained DBLD9 cell, rejecting trailing bytes.
+pub fn decode_value_cell(data: Vec<u8>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let cur = Cursor { data: data.clone(), pos: 0 }
+    let v = read_value(mut cur)?
+    if cur.pos != cur.data.len() {
+        fail duckblood.types.SqlError { message: "corrupt cell payload: trailing bytes" }
+    }
+    v
+}
+
+fn read_str(mut c: Cursor) -> str fails { duckblood.types.SqlError } {
+    let n = read_u32(mut c)?.to_u64()
+    if c.pos > c.data.len() || c.data.len() - c.pos < n {
+        fail duckblood.types.SqlError { message: "corrupt database file: truncated string" }
+    }
+    let slice = c.data[c.pos..c.pos + n]
+    c.pos += n
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail duckblood.types.SqlError { message: "corrupt database file: invalid UTF-8" },
+    }
+}
+
+/// Decode a DBLD9 checkpoint byte buffer, validating its magic, lengths and UTF-8 as it goes.
+pub fn decode_database(data: Vec<u8>) -> duckblood.storage.Database fails { duckblood.types.SqlError } {
+    let cur = Cursor { data: data.clone(), pos: 0 }
+    let magic = b"DBLD9"
+    for i in 0..5 {
+        let b = read_u8(mut cur)?
+        if b != magic[i] {
+            fail duckblood.types.SqlError { message: "not a duckblood database file (bad magic)" }
+        }
+    }
+    let ntab = read_u32(mut cur)?.to_u64()
+    let db = duckblood.storage.Database.empty()
+    for _ in 0..ntab {
+        let tname = read_str(mut cur)?
+        let ncols = read_u32(mut cur)?.to_u64()
+        let cols: Vec<duckblood.storage.ColumnDef> = []
+        for _ in 0..ncols {
+            let cname = read_str(mut cur)?
+            let ty = read_type(mut cur)?
+            let flags = read_u8(mut cur)?
+            let not_null = (flags & 1) != 0
+            let primary_key = (flags & 2) != 0
+            let gen_sql = read_str(mut cur)?
+            let def_sql = read_str(mut cur)?
+            cols.push(duckblood.storage.ColumnDef { name: cname, ty: ty, not_null: not_null, primary_key: primary_key, generated_sql: gen_sql, default_sql: def_sql })
+        }
+        let table = duckblood.storage.Table.new(tname, cols)
+        let nsets = read_u32(mut cur)?.to_u64()
+        table.unique_sets.clear()
+        for _ in 0..nsets {
+            let label = read_str(mut cur)?
+            let nidx = read_u32(mut cur)?.to_u64()
+            let idxs: Vec<u64> = []
+            for _ in 0..nidx {
+                let idx = read_u32(mut cur)?.to_u64()
+                if idx >= ncols {
+                    fail duckblood.types.SqlError { message: "corrupt database file: unique column index out of range" }
+                }
+                idxs.push(idx)
+            }
+            table.unique_sets.push(duckblood.storage.UniqueSet { label: label, columns: idxs })
+        }
+        let nfks = read_u32(mut cur)?.to_u64()
+        for _ in 0..nfks {
+            let nfcols = read_u32(mut cur)?.to_u64()
+            let fcols: Vec<u64> = []
+            for _ in 0..nfcols {
+                let idx = read_u32(mut cur)?.to_u64()
+                if idx >= ncols {
+                    fail duckblood.types.SqlError { message: "corrupt database file: foreign key column index out of range" }
+                }
+                fcols.push(idx)
+            }
+            let reft = read_str(mut cur)?
+            let nrefs = read_u32(mut cur)?.to_u64()
+            let refs: Vec<str> = []
+            for _ in 0..nrefs {
+                refs.push(read_str(mut cur)?)
+            }
+            let on_del = read_str(mut cur)?
+            let on_upd = read_str(mut cur)?
+            table.foreign_keys.push(duckblood.storage.ForeignKey { columns: fcols, ref_table: reft, ref_columns: refs, on_delete: on_del, on_update: on_upd })
+        }
+        let nchecks = read_u32(mut cur)?.to_u64()
+        for _ in 0..nchecks {
+            let cexpr = read_str(mut cur)?
+            let ncc = read_u32(mut cur)?.to_u64()
+            let ccols: Vec<str> = []
+            for _ in 0..ncc {
+                ccols.push(read_str(mut cur)?)
+            }
+            table.checks.push(duckblood.storage.CheckDef { expression: cexpr, columns: ccols })
+        }
+        let nrows = read_u64(mut cur)?
+        for _ in 0..nrows {
+            let vals: Vec<duckblood.types.Value> = []
+            for _ in 0..ncols {
+                vals.push(read_value(mut cur)?)
+            }
+            table.append_row(vals)?
+        }
+        db.tables.push(table)
+    }
+    let nviews = read_u32(mut cur)?.to_u64()
+    for _ in 0..nviews {
+        let vname = read_str(mut cur)?
+        let nvcols = read_u32(mut cur)?.to_u64()
+        let vcols: Vec<str> = []
+        for _ in 0..nvcols {
+            vcols.push(read_str(mut cur)?)
+        }
+        let vsql = read_str(mut cur)?
+        let vmat = read_u8(mut cur)? != 0
+        let vnames: Vec<str> = []
+        let vtypes: Vec<duckblood.types.DataType> = []
+        let vrows: Vec<Vec<duckblood.types.Value>> = []
+        if vmat {
+            let nnames = read_u32(mut cur)?.to_u64()
+            for _ in 0..nnames {
+                vnames.push(read_str(mut cur)?)
+            }
+            let ntypes = read_u32(mut cur)?.to_u64()
+            for _ in 0..ntypes {
+                vtypes.push(read_type(mut cur)?)
+            }
+            let nrows = read_u64(mut cur)?
+            for _ in 0..nrows {
+                let ncells = read_u32(mut cur)?.to_u64()
+                let row: Vec<duckblood.types.Value> = []
+                for _ in 0..ncells {
+                    row.push(read_value(mut cur)?)
+                }
+                vrows.push(row)
+            }
+        }
+        db.views.push(duckblood.storage.ViewDef { name: vname, columns: vcols, sql: vsql, materialized: vmat, materialized_names: vnames, materialized_types: vtypes, materialized_rows: vrows })
+    }
+    let nindexes = read_u32(mut cur)?.to_u64()
+    for _ in 0..nindexes {
+        let iname = read_str(mut cur)?
+        let itable = read_str(mut cur)?
+        let iunique = read_u8(mut cur)? != 0
+        let nic = read_u32(mut cur)?.to_u64()
+        let icols: Vec<u64> = []
+        for _ in 0..nic {
+            icols.push(read_u32(mut cur)?.to_u64())
+        }
+        let row_limit: u64 = match db.stored_table_index(itable.clone()) {
+            .Some(ti) => {
+                let ntc = db.tables[ti].columns.len()
+                for ci in icols {
+                    if ci >= ntc {
+                        fail duckblood.types.SqlError { message: "corrupt database file: index column index out of range" }
+                    }
+                }
+                db.tables[ti].total_rows
+            },
+            .None => {
+                fail duckblood.types.SqlError { message: "corrupt database file: index references missing table" }
+                0
+            },
+        }
+        let root = read_u64(mut cur)?
+        let nnodes = read_u32(mut cur)?.to_u64()
+        if nnodes == 0 || root >= nnodes || nnodes > 1000000 {
+            fail duckblood.types.SqlError { message: "corrupt database file: invalid index tree header" }
+        }
+        let nodes: Vec<duckblood.storage.IndexNode> = []
+        for _ in 0..nnodes {
+            let leaf = read_u8(mut cur)? != 0
+            let nkeys = read_u32(mut cur)?.to_u64()
+            if nkeys > 1000000 {
+                fail duckblood.types.SqlError { message: "corrupt database file: index key count too large" }
+            }
+            let keys: Vec<Vec<duckblood.types.Value>> = []
+            for _ in 0..nkeys {
+                let nkv = read_u32(mut cur)?.to_u64()
+                if nkv != icols.len() {
+                    fail duckblood.types.SqlError { message: "corrupt database file: index key width mismatch" }
+                }
+                let key: Vec<duckblood.types.Value> = []
+                for _ in 0..nkv {
+                    key.push(read_value(mut cur)?)
+                }
+                keys.push(key)
+            }
+            let nrows = read_u32(mut cur)?.to_u64()
+            if nrows > 1000000 {
+                fail duckblood.types.SqlError { message: "corrupt database file: index rowlist count too large" }
+            }
+            let rows: Vec<Vec<u64>> = []
+            for _ in 0..nrows {
+                let nrl = read_u32(mut cur)?.to_u64()
+                if nrl > row_limit {
+                    fail duckblood.types.SqlError { message: "corrupt database file: index rowlist too large" }
+                }
+                let rl: Vec<u64> = []
+                for _ in 0..nrl {
+                    let rid = read_u64(mut cur)?
+                    if rid >= row_limit {
+                        fail duckblood.types.SqlError { message: "corrupt database file: index row id out of range" }
+                    }
+                    rl.push(rid)
+                }
+                rows.push(rl)
+            }
+            let nchildren = read_u32(mut cur)?.to_u64()
+            if nchildren > nnodes {
+                fail duckblood.types.SqlError { message: "corrupt database file: index child count too large" }
+            }
+            let children: Vec<u64> = []
+            for _ in 0..nchildren {
+                let ch = read_u64(mut cur)?
+                if ch >= nnodes {
+                    fail duckblood.types.SqlError { message: "corrupt database file: index child id out of range" }
+                }
+                children.push(ch)
+            }
+            if leaf {
+                if keys.len() != rows.len() || children.len() != 0 {
+                    fail duckblood.types.SqlError { message: "corrupt database file: invalid leaf index node" }
+                }
+                for ki in 1..keys.len() {
+                    if duckblood.storage.compare_index_keys(keys[ki - 1].clone(), keys[ki].clone()) != .Less {
+                        fail duckblood.types.SqlError { message: "corrupt database file: unsorted leaf index keys" }
+                    }
+                }
+            } else {
+                if rows.len() != 0 || keys.len() != children.len() || keys.len() == 0 {
+                    fail duckblood.types.SqlError { message: "corrupt database file: invalid internal index node" }
+                }
+            }
+            nodes.push(duckblood.storage.IndexNode { leaf: leaf, keys: keys, rows: rows, children: children })
+        }
+        db.indexes.push(duckblood.storage.IndexDef { name: iname, table: itable, columns: icols.clone(), unique: iunique, tree: duckblood.storage.IndexTree { nodes: nodes, root: root } })
+    }
+    let nschemas = read_u32(mut cur)?.to_u64()
+    for _ in 0..nschemas {
+        let sname = read_str(mut cur)?
+        if !db.has_schema(sname.clone()) {
+            db.schemas.push(sname)
+        }
+    }
+    let nattached = read_u32(mut cur)?.to_u64()
+    for _ in 0..nattached {
+        let aname = read_str(mut cur)?
+        let apath = read_str(mut cur)?
+        let atype = read_str(mut cur)?
+        let areadonly = read_u8(mut cur)? != 0u8
+        let asc = read_u32(mut cur)?.to_u64()
+        let aschemas: Vec<str> = []
+        for _ in 0..asc {
+            aschemas.push(read_str(mut cur)?)
+        }
+        db.attached.push(duckblood.storage.AttachedCatalog { name: aname, path: apath, schemas: aschemas, db_type: atype, readonly: areadonly })
+    }
+    if cur.pos < cur.data.len() {
+        let settings_flags = read_u8(mut cur)?
+        db.default_null_order_first = settings_flags != 0u8
+        if cur.pos < cur.data.len() {
+            db.time_zone = read_str(mut cur)?
+        }
+    }
+    if cur.pos < cur.data.len() {
+        let nmacros = read_u32(mut cur)?.to_u64()
+        for _ in 0..nmacros {
+            let mname = read_str(mut cur)?
+            let nparams = read_u32(mut cur)?.to_u64()
+            let params: Vec<str> = []
+            let defaults: Vec<str> = []
+            for _ in 0..nparams {
+                params.push(read_str(mut cur)?)
+                defaults.push(read_str(mut cur)?)
+            }
+            let mtable = read_u8(mut cur)? != 0u8
+            let msql = read_str(mut cur)?
+            if !db.has_stored_macro(mname.clone()) {
+                db.macros.push(duckblood.storage.MacroDef { name: mname, parameters: params, defaults: defaults, sql: msql, table: mtable })
+            }
+        }
+    }
+    if cur.pos < cur.data.len() {
+        let nseqs = read_u32(mut cur)?.to_u64()
+        for _ in 0..nseqs {
+            let sqname = read_str(mut cur)?
+            let startv = read_u64(mut cur)?.to_i64()
+            let minv = read_u64(mut cur)?.to_i64()
+            let maxv = read_u64(mut cur)?.to_i64()
+            let incv = read_u64(mut cur)?.to_i64()
+            let cyc = read_u8(mut cur)? != 0u8
+            let has = read_u8(mut cur)? != 0u8
+            let lastv = read_u64(mut cur)?.to_i64()
+            let has_pending = read_u8(mut cur)? != 0u8
+            let pending: Option<i64> = if has_pending { .Some(read_u64(mut cur)?.to_i64()) } else { .None }
+            if !db.has_stored_sequence(sqname.clone()) {
+                db.sequences.push(duckblood.storage.SequenceDef { name: sqname, start_value: startv, min_value: minv, max_value: maxv, increment: incv, cycle: cyc, last_value: lastv, has_last: has, pending_next: pending })
+            }
+        }
+    }
+    if cur.pos < cur.data.len() {
+        let ntrigs = read_u32(mut cur)?.to_u64()
+        for _ in 0..ntrigs {
+            let tname = read_str(mut cur)?
+            let ttable = read_str(mut cur)?
+            let ttiming = read_str(mut cur)?
+            let tevent = read_str(mut cur)?
+            let nucols = read_u32(mut cur)?.to_u64()
+            let ucols: Vec<str> = []
+            for _ in 0..nucols {
+                ucols.push(read_str(mut cur)?)
+            }
+            let tfor = read_str(mut cur)?
+            let told = read_str(mut cur)?
+            let tnew = read_str(mut cur)?
+            let twhen = read_str(mut cur)?
+            let tbody = read_str(mut cur)?
+            db.triggers.push(duckblood.storage.TriggerDef { name: tname, table: ttable, timing: ttiming, event: tevent, update_columns: ucols, for_each: tfor, old_alias: told, new_alias: tnew, when_sql: twhen, body_sql: tbody })
+        }
+    }
+    if cur.pos != cur.data.len() {
+        fail duckblood.types.SqlError { message: "corrupt database file: trailing bytes" }
+    }
+    db
+}
+
+/// Encode a database as a DBLB1 block-checkpoint byte buffer without touching the filesystem.
+pub fn encode_database_file_bytes(db: duckblood.storage.Database) -> Vec<u8> fails { duckblood.types.SqlError } {
+    let out = encode_database(db)?
+    encode_block_checkpoint(out.view_of())
+}
+
+/// Decode a checkpoint snapshot buffer (DBLB1 or raw DBLD9) and optionally replay a WAL buffer.
+pub fn decode_database_with_wal_bytes(base: Vec<u8>, wal: Vec<u8>) -> duckblood.storage.Database fails { duckblood.types.SqlError } {
+    let base_db: duckblood.storage.Database = if base.len() == 0u64 {
+        let empty = duckblood.storage.Database.empty()
+        let enc = encode_database(empty)?
+        let snap = std.bytes.Bytes.into_vec(move enc)
+        decode_database(snap)?
+    } else {
+        let snap = read_checkpoint_snapshot(base)?
+        decode_database(snap)?
+    }
+    if wal.len() == 0u64 {
+        return base_db
+    }
+    replay_wal(base_db, wal)?
+}
+
+/// Read a database checkpoint file, validating its magic, lengths and UTF-8 as it goes.
+pub fn load_database(path: str) -> duckblood.storage.Database needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+    let data = std.bytes.Bytes.into_vec(move buf)
+    let snapshot = read_checkpoint_snapshot(data)?
+    decode_database(snapshot)?
+}
+
+// ---------- WAL (write-ahead log) + checkpoint recovery ----------
+//
+// Checkpoints use the DBLD9 format above. Committed changes may instead be appended to the
+// sidecar WAL file `<db>.wal`: magic "DBLW1" followed by records of
+//   payload_len:u32 | fnv1a64(payload):u64 | payload (a full DBLD9 snapshot)
+// Recovery loads the checkpoint (or an empty catalog) and replays valid records in order; a torn
+// or checksum-invalid tail record stops replay so a crash mid-append cannot corrupt the database.
+// A checkpoint consolidates the replayed state into DBLD9 and removes the WAL sidecar.
+
+pub fn wal_path_for(path: str) -> str {
+    "${path}.wal"
+}
+
+fn wal_checksum(bytes: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..bytes.len() {
+        let v = h ^ (bytes[i].to_u64() + i)
+        h = ((v << 7) & std.u64.MAX) | (v >> 57)
+    }
+    h
+}
+
+fn has_magic(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() {
+        return false
+    }
+    for i in 0..magic.len() {
+        if data[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Decode one DBLW2 frame payload (DBP1 + snapshot metadata + changed page records).
+fn decode_page_record(payload: [u8]) -> Option<(u64, u64, Vec<(u64, Vec<u8>)>)> {
+    if payload.len() < 20 || !has_magic(payload, b"DBP1") {
+        return .None
+    }
+    let snapshot_len = std.bytes.load_u64_le(payload, 4)
+    let page_count = std.bytes.load_u32_le(payload, 12).to_u64()
+    let num_pages = std.bytes.load_u32_le(payload, 16).to_u64()
+    if snapshot_len > 1073741824 || num_pages > 1000000 || page_count != snapshot_page_count(snapshot_len) {
+        return .None
+    }
+    let entries: Vec<(u64, Vec<u8>)> = []
+    let pos: u64 = 20
+    for _ in 0..num_pages {
+        if pos + 16 > payload.len() {
+            return .None
+        }
+        let pid = std.bytes.load_u32_le(payload, pos).to_u64()
+        let plen = std.bytes.load_u32_le(payload, pos + 4).to_u64()
+        let psum = std.bytes.load_u64_le(payload, pos + 8)
+        pos += 16
+        if pid == 0 || pid > page_count || plen > BLOCK_PAGE_CAP || plen > payload.len() - pos {
+            return .None
+        }
+        let data: Vec<u8> = Vec.with_capacity_u8(plen)
+        data.push_bytes(payload[pos..pos + plen])
+        if block_page_checksum(pid.to_u32(), data.view_of()) != psum {
+            return .None
+        }
+        entries.push((pid, data))
+        pos += plen
+    }
+    if pos != payload.len() {
+        return .None
+    }
+    .Some((snapshot_len, page_count, entries))
+}
+
+/// Apply all complete, checksum-valid DBLW2 page records to a base block image.
+/// Returns the valid byte prefix and stops before any torn/corrupt record.
+fn apply_page_wal(image: PageImage, data: Vec<u8>) -> (u64, PageImage) {
+    if !has_magic(data.view_of(), b"DBLW2") {
+        return (0, PageImage { snapshot_len: image.snapshot_len, pages: image.pages.clone() })
+    }
+    let img = PageImage { snapshot_len: image.snapshot_len, pages: image.pages.clone() }
+    let len = data.len()
+    let pos: u64 = 5
+    while pos + 12 <= len {
+        let plen = std.bytes.load_u32_le(data.view_of(), pos).to_u64()
+        let sum = std.bytes.load_u64_le(data.view_of(), pos + 4)
+        let start = pos + 12
+        if plen > len - start {
+            break
+        }
+        let payload: Vec<u8> = Vec.with_capacity_u8(plen)
+        payload.push_bytes(data.view_of()[start..start + plen])
+        if wal_checksum(payload.view_of()) != sum {
+            break
+        }
+        match decode_page_record(payload.view_of()) {
+            .Some(rec) => {
+                let new_len = rec.0
+                let entries = rec.2
+                while entries.len() > 0 {
+                    let popped: Option<(u64, Vec<u8>)> = try {
+                        .Some(entries.remove(0)?)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match popped {
+                        .Some(e) => {
+                            let pid = e.0
+                            while img.pages.len() < pid {
+                                let empty: Vec<u8> = []
+                                img.pages.push(empty)
+                            }
+                            img.pages[pid - 1] = e.1
+                        },
+                        .None => break,
+                    }
+                }
+                img.snapshot_len = new_len
+                pos = start + plen
+            },
+            .None => break,
+        }
+    }
+    (pos, img)
+}
+
+/// Encode one DBLW2 page-record frame carrying only the changed pages of a snapshot.
+fn encode_page_wal_record(snapshot_len: u64, page_count: u64, pages: Vec<Vec<u8>>, changed: Vec<u64>) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(64 + changed.len() * 32)
+    payload.push_bytes(b"DBP1")
+    payload.push_u64_le(snapshot_len)
+    payload.push_u32_le(page_count.to_u32())
+    payload.push_u32_le(changed.len().to_u32())
+    for idx in changed {
+        let pid = (idx + 1).to_u32()
+        let page_view = pages[idx].view_of()
+        payload.push_u32_le(pid)
+        payload.push_u32_le(page_view.len().to_u32())
+        payload.push_u64_le(block_page_checksum(pid, page_view))
+        payload.push_bytes(page_view)
+    }
+    let pv = payload.view_of()
+    let rec = std.bytes.Bytes.with_capacity(pv.len() + 12)
+    rec.push_u32_le(pv.len().to_u32())
+    rec.push_u64_le(wal_checksum(pv))
+    rec.push_bytes(pv)
+    rec
+}
+
+/// Load the checkpoint page image (or the page image of an empty database if no file exists).
+fn checkpoint_page_image(path: str) -> PageImage needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let snapshot: Vec<u8> = if std.sys.Fs.exists(path)? {
+        let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        read_checkpoint_snapshot(raw)?
+    } else {
+        let empty = duckblood.storage.Database.empty()
+        let enc = encode_database(empty)?
+        std.bytes.Bytes.into_vec(move enc)
+    }
+    let pages = split_snapshot_pages(snapshot.view_of())
+    PageImage { snapshot_len: snapshot.len(), pages: pages }
+}
+
+priv fn append_block_wal_snapshot(path: str, snapshot: Vec<u8>) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let wp = wal_path_for(path)
+    let existing: Vec<u8> = if std.sys.Fs.exists(wp)? {
+        let buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        std.bytes.Bytes.into_vec(move buf)
+    } else {
+        []
+    }
+    let base = checkpoint_page_image(path)?
+    let applied = apply_page_wal(base, existing.clone())
+    let valid = applied.0
+    let latest = applied.1
+    let pages = split_snapshot_pages(snapshot.view_of())
+    let changed: Vec<u64> = []
+    for i in 0..pages.len() {
+        let differs = if i >= latest.pages.len() {
+            true
+        } else {
+            !bytes_eq(pages[i].view_of(), latest.pages[i].view_of())
+        }
+        if differs {
+            changed.push(i)
+        }
+    }
+    let page_count = pages.len()
+    let rec = encode_page_wal_record(snapshot.len(), page_count, pages, changed)
+    let rv = rec.view_of()
+    let out = std.bytes.Bytes.with_capacity(valid + rv.len() + 5)
+    if valid == 0 {
+        out.push_bytes(b"DBLW2")
+    } else {
+        for i in 0..valid {
+            out.push_byte(existing[i])
+        }
+    }
+    out.push_bytes(rv)
+    std.sys.Fs.write_atomic(wp, out.view_of())?
+}
+
+/// Append a committed page-level record to the sidecar WAL, truncating any torn/corrupt tail first.
+pub fn append_wal(db: duckblood.storage.Database, path: str) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let encoded = encode_database(db)?
+    let snapshot = std.bytes.Bytes.into_vec(move encoded)
+    append_block_wal_snapshot(path, snapshot)?
+}
+
+/// Append a generic DBLW2 page-record frame for an arbitrary snapshot payload.
+pub fn append_block_wal(path: str, snapshot: Vec<u8>) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    append_block_wal_snapshot(path, snapshot)?
+}
+
+/// Atomically write a DBLB1 block checkpoint for an arbitrary snapshot payload and remove WAL.
+pub fn checkpoint_block_snapshot(path: str, snapshot: Vec<u8>) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let blocks = encode_block_checkpoint(snapshot.view_of())
+    std.sys.Fs.write_atomic(path, blocks.view_of())?
+    let wp = wal_path_for(path)
+    if std.sys.Fs.exists(wp)? {
+        std.sys.Fs.remove(wp)?
+    }
+}
+
+/// Return the raw snapshot bytes from a block checkpoint (or legacy raw snapshot file).
+pub fn load_block_snapshot(path: str) -> Vec<u8> needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+    let data = std.bytes.Bytes.into_vec(move buf)
+    read_checkpoint_snapshot(data)?
+}
+
+/// Recover a generic snapshot from a block checkpoint plus valid DBLW2 page WAL records.
+pub fn recover_block_snapshot(path: str) -> Vec<u8> needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let base = checkpoint_page_image(path)?
+    let wp = wal_path_for(path)
+    if std.sys.Fs.exists(wp)? {
+        let buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        let data = std.bytes.Bytes.into_vec(move buf)
+        if has_magic(data.view_of(), b"DBLW2") {
+            let applied = apply_page_wal(base, data)
+            return assemble_snapshot(applied.1)?
+        }
+    }
+    assemble_snapshot(base)?
+}
+
+/// Legacy whole-snapshot WAL replay (magic DBLW1 + DBLD9 payloads), kept for compatibility.
+fn replay_legacy_wal(base: duckblood.storage.Database, data: Vec<u8>) -> duckblood.storage.Database fails { duckblood.types.SqlError } {
+    let db = base.clone()
+    if !has_magic(data.view_of(), b"DBLW1") {
+        return db
+    }
+    let len = data.len()
+    let pos: u64 = 5
+    while pos + 12 <= len {
+        let plen = std.bytes.load_u32_le(data.view_of(), pos).to_u64()
+        let sum = std.bytes.load_u64_le(data.view_of(), pos + 4)
+        let start = pos + 12
+        if plen > len - start {
+            break
+        }
+        let payload: Vec<u8> = Vec.with_capacity_u8(plen)
+        payload.push_bytes(data.view_of()[start..start + plen])
+        if wal_checksum(payload.view_of()) != sum || !has_magic(payload.view_of(), b"DBLD9") {
+            break
+        }
+        let decoded: Option<duckblood.storage.Database> = try {
+            .Some(decode_database(payload.clone())?)
+        } catch {
+            duckblood.types.SqlError { .. } => .None,
+        }
+        match decoded {
+            .Some(d) => {
+                db = d
+            },
+            .None => {
+                break
+            },
+        }
+        pos = start + plen
+    }
+    db
+}
+
+/// Replay all valid WAL records after `base`, ignoring a torn or corrupt tail.
+/// Supports block-page DBLW2 records and legacy DBLW1 snapshot records.
+pub fn replay_wal(base: duckblood.storage.Database, data: Vec<u8>) -> duckblood.storage.Database fails { duckblood.types.SqlError } {
+    if has_magic(data.view_of(), b"DBLW2") {
+        let encoded = encode_database(base)?
+        let snapshot = std.bytes.Bytes.into_vec(move encoded)
+        let pages = split_snapshot_pages(snapshot.view_of())
+        let img = PageImage { snapshot_len: snapshot.len(), pages: pages }
+        let applied = apply_page_wal(img, data)
+        let assembled = assemble_snapshot(applied.1)?
+        return decode_database(assembled)?
+    }
+    if has_magic(data.view_of(), b"DBLW1") {
+        return replay_legacy_wal(base, data)?
+    }
+    base.clone()
+}
+
+/// Open the block checkpoint (if present), replay the page WAL sidecar (if present), and return
+/// the latest committed catalog.
+pub fn recover_database(path: str) -> duckblood.storage.Database needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let wp = wal_path_for(path)
+    if !std.sys.Fs.exists(wp)? {
+        if std.sys.Fs.exists(path)? {
+            return load_database(path)?
+        }
+        let empty = duckblood.storage.Database.empty()
+        let enc = encode_database(empty)?
+        let snapshot = std.bytes.Bytes.into_vec(move enc)
+        return decode_database(snapshot)?
+    }
+    let base = checkpoint_page_image(path)?
+    let buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+    let data = std.bytes.Bytes.into_vec(move buf)
+    if has_magic(data.view_of(), b"DBLW1") {
+        let base_snapshot = assemble_snapshot(base)?
+        let base_db = decode_database(base_snapshot)?
+        return replay_wal(base_db, data)?
+    }
+    if has_magic(data.view_of(), b"DBLW2") {
+        let applied = apply_page_wal(base, data)
+        let snapshot = assemble_snapshot(applied.1)?
+        return decode_database(snapshot)?
+    }
+    let snapshot = assemble_snapshot(base)?
+    decode_database(snapshot)?
+}
+
+/// Consolidate the current database into an atomic DBLD9 checkpoint and remove the WAL sidecar.
+pub fn checkpoint_database(db: duckblood.storage.Database, path: str) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    save_database(db, path)?
+    let wp = wal_path_for(path)
+    if std.sys.Fs.exists(wp)? {
+        std.sys.Fs.remove(wp)?
+    }
+}
+
+test "binary round trip preserves schema rows and order" {
+    provide { std.sys.MemFs } {
+        let db = duckblood.storage.Database.empty()
+        let cols: Vec<duckblood.storage.ColumnDef> = [
+            duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: true, primary_key: true, generated_sql: "", default_sql: "" },
+            duckblood.storage.ColumnDef { name: "name", ty: .Varchar, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+            duckblood.storage.ColumnDef { name: "score", ty: .Double, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+            duckblood.storage.ColumnDef { name: "ok", ty: .Boolean, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+        ]
+        db.create_table("people", cols, false, [], [])?
+        let t = db.table("people")?
+        t.append_row([duckblood.types.Value.Int(1), duckblood.types.Value.Text("ann"), duckblood.types.Value.Float(9.5), duckblood.types.Value.Bool(true)])?
+        t.append_row([duckblood.types.Value.Int(2), duckblood.types.Value.Null, duckblood.types.Value.Null, duckblood.types.Value.Bool(false)])?
+        t.unique_sets.push(duckblood.storage.UniqueSet { label: "UNIQUE (name, ok)", columns: [1, 3] })
+        db.put_table(t)
+        db.create_view("adults", ["who"], "SELECT name FROM people WHERE id >= 1", false)?
+        db.create_view("all_people", [], "SELECT * FROM people ORDER BY id", false)?
+        save_database(db, "/people.dbld")?
+        let loaded = load_database("/people.dbld")?
+        assert loaded.tables.len() == 1
+        let lt = loaded.table("PEOPLE")?
+        assert lt.total_rows == 2
+        let r = lt.read_all()?
+        assert duckblood.types.value_identical(r.cell(0, 0), .Int(1))
+        assert duckblood.types.value_identical(r.cell(1, 0), .Text("ann"))
+        assert duckblood.types.value_identical(r.cell(2, 0), .Float(9.5))
+        assert duckblood.types.value_identical(r.cell(3, 0), .Bool(true))
+        assert duckblood.types.value_identical(r.cell(1, 1), .Null)
+        assert duckblood.types.value_identical(r.cell(2, 1), .Null)
+        assert lt.columns[0].primary_key && lt.columns[0].not_null
+        assert !lt.columns[1].not_null
+        assert lt.unique_sets.len() == 2
+        assert lt.unique_sets[1].label == "UNIQUE (name, ok)"
+        let dup = try {
+            lt.append_row([duckblood.types.Value.Int(3), duckblood.types.Value.Text("ann"), duckblood.types.Value.Null, duckblood.types.Value.Bool(true)])?
+            false
+        } catch {
+            duckblood.types.SqlError { .. } => true,
+        }
+        assert dup
+        assert loaded.views.len() == 2
+        assert loaded.view("ADULTS")?.columns[0] == "who"
+        assert loaded.view("all_people")?.sql.contains("FROM people")
+    }
+}
+
+test "WAL replay torn tail checksum and checkpoint consolidation" {
+    provide { std.sys.MemFs } {
+        let path = "/wal_test.dbld"
+        let db = duckblood.storage.Database.empty()
+        let cols: Vec<duckblood.storage.ColumnDef> = [
+            duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: true, primary_key: true, generated_sql: "", default_sql: "" },
+            duckblood.storage.ColumnDef { name: "v", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+        ]
+        db.create_table("t", cols, false, [], [])?
+        let t = db.table("t")?
+        t.append_row([duckblood.types.Value.Int(1), duckblood.types.Value.Int(10)])?
+        db.put_table(t)
+        db.create_view("tv", [], "SELECT id FROM t ORDER BY id", false)?
+        checkpoint_database(db, path)?
+        assert !std.sys.Fs.exists(wal_path_for(path))?
+        assert recover_database(path)?.table("t")?.total_rows == 1
+
+        // Append a second snapshot to the WAL instead of checkpointing.
+        let t1 = db.table("t")?
+        t1.append_row([duckblood.types.Value.Int(2), duckblood.types.Value.Int(20)])?
+        db.put_table(t1)
+        append_wal(db, path)?
+        let recovered = recover_database(path)?
+        assert recovered.table("t")?.total_rows == 2
+        assert recovered.view("tv")?.sql.contains("FROM t")
+
+        // A torn tail record (declared length longer than bytes present) is ignored.
+        let wp = wal_path_for(path)
+        let good2_buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        let good2 = std.bytes.Bytes.into_vec(move good2_buf)
+        let torn = std.bytes.Bytes.with_capacity(good2.len() + 8)
+        for i in 0..good2.len() {
+            torn.push_byte(good2[i])
+        }
+        torn.push_byte(80)
+        torn.push_byte(0)
+        torn.push_byte(0)
+        torn.push_byte(0)
+        torn.push_byte(1)
+        torn.push_byte(2)
+        torn.push_byte(3)
+        std.sys.Fs.write_atomic(wp, torn.view_of())?
+        assert recover_database(path)?.table("t")?.total_rows == 2
+
+        // Appending after a torn tail repairs the WAL and replays all valid records.
+        let t2 = db.table("t")?
+        t2.append_row([duckblood.types.Value.Int(3), duckblood.types.Value.Int(30)])?
+        db.put_table(t2)
+        append_wal(db, path)?
+        let recovered3 = recover_database(path)?
+        assert recovered3.table("t")?.total_rows == 3
+        let good3_buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        let good3 = std.bytes.Bytes.into_vec(move good3_buf)
+
+        // A checksum-altered last record stops replay at the previous valid record (2 rows).
+        let corrupt = std.bytes.Bytes.with_capacity(good3.len())
+        for i in 0..good3.len() {
+            let b = if i + 1 == good3.len() { good3[i] ^ 255 } else { good3[i] }
+            corrupt.push_byte(b)
+        }
+        std.sys.Fs.write_atomic(wp, corrupt.view_of())?
+        let recovered2 = recover_database(path)?
+        assert recovered2.table("t")?.total_rows == 2
+
+        // Restoring the valid WAL and checkpointing consolidates to DBLD9 and removes the sidecar.
+        std.sys.Fs.write_atomic(wp, good3.view_of())?
+        append_wal(db, path)?
+        let recovered4 = recover_database(path)?
+        assert recovered4.table("t")?.total_rows == 3
+        checkpoint_database(recovered4.clone(), path)?
+        assert !std.sys.Fs.exists(wal_path_for(path))?
+        assert recover_database(path)?.table("t")?.total_rows == 3
+
+        // A WAL with only a valid magic and invalid records leaves the base catalog unchanged.
+        let junk: Vec<u8> = [68, 66, 76, 87, 49, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        let unchanged = replay_wal(recovered4, junk)?
+        assert unchanged.table("t")?.total_rows == 3
+    }
+}
+
+test "page WAL record checksum rejects tampered frame and valid frame applies" {
+    let db = duckblood.storage.Database.empty()
+    let cols: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("t", cols, false, [], [])?
+    let t = db.table("t")?
+    t.append_row([duckblood.types.Value.Int(7)])?
+    db.put_table(t)
+    let encoded = encode_database(db)?
+    let snapshot = std.bytes.Bytes.into_vec(move encoded)
+    let pages = split_snapshot_pages(snapshot.view_of())
+    assert pages.len() == 1
+    let base = PageImage { snapshot_len: snapshot.len(), pages: pages.clone() }
+    // Hand-build a DBLW2 frame with a deliberately wrong per-page checksum.
+    let payload = std.bytes.Bytes.with_capacity(64)
+    payload.push_bytes(b"DBP1")
+    payload.push_u64_le(snapshot.len())
+    payload.push_u32_le(1)
+    payload.push_u32_le(1)
+    payload.push_u32_le(1)
+    payload.push_u32_le(pages[0].len().to_u32())
+    payload.push_u64_le(123456789u64)
+    payload.push_bytes(pages[0].view_of())
+    let pv = payload.view_of()
+    let rec = std.bytes.Bytes.with_capacity(pv.len() + 12)
+    rec.push_u32_le(pv.len().to_u32())
+    rec.push_u64_le(wal_checksum(pv))
+    rec.push_bytes(pv)
+    let bad_wal = std.bytes.Bytes.with_capacity(rec.view_of().len() + 5)
+    bad_wal.push_bytes(b"DBLW2")
+    bad_wal.push_bytes(rec.view_of())
+    let bad_bytes = std.bytes.Bytes.into_vec(move bad_wal)
+    let rejected = apply_page_wal(base.clone(), bad_bytes)
+    assert rejected.0 == 5
+    assert rejected.1.snapshot_len == snapshot.len()
+    // A valid frame built by encode_page_wal_record applies and reports full length.
+    let changed: Vec<u64> = [0]
+    let good_rec = encode_page_wal_record(snapshot.len(), 1, pages, changed)
+    let good_wal = std.bytes.Bytes.with_capacity(good_rec.view_of().len() + 5)
+    good_wal.push_bytes(b"DBLW2")
+    good_wal.push_bytes(good_rec.view_of())
+    let good_bytes = std.bytes.Bytes.into_vec(move good_wal)
+    let applied = apply_page_wal(base, good_bytes.clone())
+    assert applied.0 == good_bytes.len()
+    assert applied.1.snapshot_len == snapshot.len()
+    assert bytes_eq(applied.1.pages[0].view_of(), snapshot.view_of()[0..snapshot.len()])
+    let decoded = decode_database(assemble_snapshot(applied.1)?)?
+    assert decoded.table("t")?.total_rows == 1
+}

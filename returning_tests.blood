@@ -1,0 +1,147 @@
+namespace duckblood.returning_tests
+
+priv fn run(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let out = s.execute(st)?
+        match out.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("\t") }
+        out.push(r.chunk.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "INSERT UPDATE DELETE RETURNING rows expressions and stars" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE rt (a INTEGER, b INTEGER, c INTEGER);")?
+    let ins = match run(mut s, "INSERT INTO rt VALUES (1, 2, 3), (4, 5, 6) RETURNING a, b + 10 AS x")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert ins.rows() == 2
+    assert row_str(ins, 0) == "1\t12"
+    assert row_str(ins, 1) == "4\t15"
+    let ins2 = match run(mut s, "INSERT INTO rt VALUES (7, 8, 9) RETURNING *")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert ins2.rows() == 1 && row_str(ins2, 0) == "7\t8\t9"
+    let upd = match run(mut s, "UPDATE rt SET b = b * 2 WHERE a >= 4 RETURNING a, b, c")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert upd.rows() == 2
+    assert row_str(upd, 0) == "4\t10\t6"
+    assert row_str(upd, 1) == "7\t16\t9"
+    let del = match run(mut s, "DELETE FROM rt WHERE a = 1 RETURNING c, a")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert del.rows() == 1 && row_str(del, 0) == "3\t1"
+    let left = match run(mut s, "SELECT * FROM rt ORDER BY ALL")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert left.rows() == 2
+    assert row_str(left, 0) == "4\t10\t6"
+    assert row_str(left, 1) == "7\t16\t9"
+}
+
+test "DELETE RETURNING inside transaction and INSERT SELECT RETURNING" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE rt2 (id INTEGER PRIMARY KEY, name VARCHAR); INSERT INTO rt2 VALUES (1, 'alice'), (2, 'bob'); BEGIN;")?
+    let del = match run(mut s, "DELETE FROM rt2 RETURNING *")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert del.rows() == 2
+    assert row_str(del, 0) == "1\talice"
+    assert row_str(del, 1) == "2\tbob"
+    let _ = run(mut s, "ROLLBACK;")?
+    let orig = match run(mut s, "SELECT id, name FROM rt2 ORDER BY id")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert orig.rows() == 2 && row_str(orig, 1) == "2\tbob"
+    let insq = match run(mut s, "INSERT INTO rt2 SELECT id + 10, name || '!' FROM rt2 RETURNING id, name")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert insq.rows() == 2
+    assert row_str(insq, 0) == "11\talice!"
+    assert row_str(insq, 1) == "12\tbob!"
+}
+
+test "RETURNING star modifiers rowid schema qualifiers and binder guards" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE rmod(a INTEGER, b INTEGER); INSERT INTO rmod VALUES (70, 71), (80, 81);")?
+    let ex = match run(mut s, "INSERT INTO rmod VALUES (90, 91) RETURNING * EXCLUDE (b)")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert ex.schema.fields.len() == 1 && row_str(ex, 0) == "90"
+    let rp = match run(mut s, "INSERT INTO rmod VALUES (100, 101) RETURNING * REPLACE (a * 10 AS a)")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert rp.schema.fields.len() == 2 && row_str(rp, 0) == "1000\t101"
+    let _ = run(mut s, "CREATE TABLE rrow(id INTEGER); INSERT INTO rrow VALUES (10), (20);")?
+    let rid = match run(mut s, "WITH d AS (DELETE FROM rrow WHERE id = 10 RETURNING rowid) SELECT typeof(rowid) FROM d")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert rid.rows() == 1 && row_str(rid, 0) == "BIGINT"
+    let rid2 = match run(mut s, "WITH d AS (DELETE FROM rrow RETURNING rowid, rowid + 1 AS nxt) SELECT typeof(rowid), typeof(nxt) FROM d")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert row_str(rid2, 0) == "BIGINT\tBIGINT"
+    let _ = run(mut s, "CREATE SCHEMA rsch; CREATE TABLE rsch.rt(a INTEGER); INSERT INTO rsch.rt VALUES (7);")?
+    let sq = match run(mut s, "DELETE FROM rsch.rt RETURNING rsch.rt.a")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert row_str(sq, 0) == "7"
+    let failed1 = false
+    try {
+        let _ = run(mut s, "INSERT INTO rmod VALUES (1, 2) RETURNING a IN (SELECT a FROM rmod)")?
+    } catch {
+        duckblood.types.SqlError { .. } => failed1 = true,
+    }
+    assert failed1
+    let failed2 = false
+    try {
+        let _ = run(mut s, "DELETE FROM rrow RETURNING not_schema.rrow.rowid")?
+    } catch {
+        duckblood.types.SqlError { .. } => failed2 = true,
+    }
+    assert failed2
+}
+
+test "RETURNING row trigger guard" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE rtr(id INTEGER); CREATE TABLE rtr_log(id INTEGER); CREATE TRIGGER rtr_tr AFTER INSERT ON rtr FOR EACH ROW INSERT INTO rtr_log VALUES (NEW.id);")?
+    let failed = false
+    try {
+        let _ = run(mut s, "INSERT INTO rtr VALUES (1) RETURNING id")?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    assert failed
+    let _ = run(mut s, "INSERT INTO rtr VALUES (1)")?
+    assert row_str(match run(mut s, "SELECT id FROM rtr_log")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }, 0) == "1"
+}

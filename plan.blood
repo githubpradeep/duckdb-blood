@@ -1,0 +1,1389 @@
+namespace duckblood.plan
+
+/// Reserved table name used while executing the working table of a recursive CTE.
+pub const RECURSIVE_WORK_TABLE: str = "__duckblood_recursive_work";
+
+/// A bound expression resolves every identifier and operator type against an input schema.
+/// Like the AST, nodes live in a flat arena indexed by `u64`.
+pub enum BoundExprKind {
+    Const(duckblood.types.Value)
+    Column { index: u64 }
+    ListLit { items: Vec<u64> }
+    StructLit { fields: Vec<(str, u64)> }
+    MapLit { keys: Vec<u64>, values: Vec<u64> }
+    UnnestCall { arg: u64 }
+    Unary { op: duckblood.ast.UnaryOp, arg: u64 }
+    Binary { op: duckblood.ast.BinaryOp, left: u64, right: u64 }
+    IsNull { arg: u64, negated: bool }
+    Between { arg: u64, lo: u64, hi: u64, negated: bool }
+    InList { arg: u64, list: Vec<u64>, negated: bool }
+    Like { arg: u64, pattern: u64, negated: bool }
+    Cast { arg: u64, ty: duckblood.types.DataType }
+    Call { name: str, args: Vec<u64> }
+    Case { operand: Option<u64>, whens: Vec<(u64, u64)>, els: Option<u64> }
+    ScalarSubquery { subplan: u64 }
+    InSubquery { arg: u64, subplan: u64, negated: bool }
+    Exists { subplan: u64, negated: bool }
+    OuterColumn { depth: u64, index: u64 }
+}
+
+pub struct BoundExpr {
+    pub kind: BoundExprKind
+    pub ty: duckblood.types.DataType
+    pub nullable: bool
+    pub type_label: str
+}
+
+pub struct BoundExprArena {
+    pub nodes: Vec<BoundExpr>
+    pub subplans: Vec<QueryPlan>
+}
+
+pub fn BoundExprArena.new() -> BoundExprArena {
+    BoundExprArena { nodes: [], subplans: [] }
+}
+
+pub fn BoundExprArena.add(mut a: BoundExprArena, kind: BoundExprKind, ty: duckblood.types.DataType, nullable: bool) -> u64 {
+    let id = a.nodes.len()
+    a.nodes.push(BoundExpr { kind: kind.clone(), ty: ty, nullable: nullable, type_label: "" })
+    id
+}
+
+pub fn BoundExprArena.constant(mut a: BoundExprArena, v: duckblood.types.Value) -> u64 {
+    let ty = v.ty()
+    let nullable = v.is_null()
+    a.add(BoundExprKind.Const(v.clone()), ty, nullable)
+}
+
+pub fn BoundExprArena.column(mut a: BoundExprArena, index: u64, ty: duckblood.types.DataType) -> u64 {
+    a.add(BoundExprKind.Column { index: index }, ty, true)
+}
+
+fn decimal_cap(p: i64, s: i64) -> duckblood.types.DataType {
+    let pp = p
+    let ss = s
+    if pp > 38i64 {
+        ss = ss - (pp - 38i64)
+        pp = 38i64
+    }
+    if ss < 0i64 {
+        ss = 0i64
+    }
+    if ss > pp {
+        ss = pp
+    }
+    .Decimal(pp, ss)
+}
+
+fn int_decimal_precision(t: duckblood.types.DataType) -> i64 {
+    match t {
+        .Integer => 19i64,
+        .UInt8 => 3i64,
+        .UInt16 => 5i64,
+        .UInt32 => 10i64,
+        .UInt64 => 20i64,
+        _ => 0i64,
+    }
+}
+
+fn decimal_arith_result(op: duckblood.ast.BinaryOp, lt: duckblood.types.DataType, rt: duckblood.types.DataType) -> Option<duckblood.types.DataType> {
+    if !duckblood.types.is_decimal_type(lt) && !duckblood.types.is_decimal_type(rt) {
+        return .None
+    }
+    if lt == .Double || rt == .Double {
+        return .Some(.Double)
+    }
+    let lp = duckblood.types.decimal_precision(lt)
+    let ls = duckblood.types.decimal_scale(lt)
+    let rp = duckblood.types.decimal_precision(rt)
+    let rs = duckblood.types.decimal_scale(rt)
+    if duckblood.types.is_decimal_type(lt) && duckblood.types.is_decimal_type(rt) {
+        if op == .Add || op == .Sub {
+            let s = std.num.max(ls, rs)
+            let p = std.num.max(lp - ls, rp - rs) + s + 1i64
+            return .Some(decimal_cap(p, s))
+        }
+        if op == .Mul {
+            let s = ls + rs
+            let raw_p = lp + rp
+            let maxw = std.num.max(lp, rp)
+            let p = if raw_p > 18i64 && maxw <= 18i64 && s < 18i64 { 18i64 } else { raw_p }
+            return .Some(decimal_cap(p, s))
+        }
+    } else if duckblood.types.is_decimal_type(lt) {
+        let ip = int_decimal_precision(rt)
+        if ip == 0i64 {
+            return .None
+        }
+        if op == .Add || op == .Sub {
+            let p = std.num.max(lp - ls, ip) + ls + 1i64
+            return .Some(decimal_cap(p, ls))
+        }
+        if op == .Mul {
+            return .Some(decimal_cap(lp + ip, ls))
+        }
+    } else {
+        let ip = int_decimal_precision(lt)
+        if ip == 0i64 {
+            return .None
+        }
+        if op == .Add || op == .Sub {
+            let p = std.num.max(rp - rs, ip) + rs + 1i64
+            return .Some(decimal_cap(p, rs))
+        }
+        if op == .Mul {
+            return .Some(decimal_cap(rp + ip, rs))
+        }
+    }
+    .None
+}
+
+/// Result type of binary operators. Comparisons and boolean connectives yield BOOLEAN;
+/// arithmetic promotes to DOUBLE when either side is DOUBLE; `||` always yields VARCHAR.
+pub fn binary_result_type(op: duckblood.ast.BinaryOp, lt: duckblood.types.DataType, rt: duckblood.types.DataType) -> Option<duckblood.types.DataType> {
+    match op {
+        .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .And | .Or => .Some(.Boolean),
+        .Concat => .Some(.Varchar),
+        .Div => if lt == .Any || rt == .Any { .Some(.Any) } else if duckblood.types.is_numeric_type(lt) && duckblood.types.is_numeric_type(rt) { .Some(.Double) } else { .None },
+        .Add | .Sub => {
+            if (lt == .Date || lt == .Timestamp) && rt == .Interval {
+                .Some(.Timestamp)
+            } else if op == .Add && lt == .Interval && (rt == .Date || rt == .Timestamp) {
+                .Some(.Timestamp)
+            } else if lt == .Interval && rt == .Interval {
+                .Some(.Interval)
+            } else if lt == .Any || rt == .Any {
+                .Some(.Any)
+            } else if lt == .HugeInt || rt == .HugeInt {
+                if lt == .Double || rt == .Double { .Some(.Double) } else if lt == .UHugeInt || rt == .UHugeInt { .Some(.UHugeInt) } else { .Some(.HugeInt) }
+            } else if lt == .UHugeInt || rt == .UHugeInt {
+                if lt == .Double || rt == .Double { .Some(.Double) } else { .Some(.UHugeInt) }
+            } else if duckblood.types.is_decimal_type(lt) || duckblood.types.is_decimal_type(rt) {
+                decimal_arith_result(op, lt, rt)
+            } else if duckblood.types.is_numeric_type(lt) && duckblood.types.is_numeric_type(rt) {
+                if lt == .Double || rt == .Double {
+                    .Some(.Double)
+                } else if duckblood.types.is_uint_type(lt) || duckblood.types.is_uint_type(rt) {
+                    let lu = duckblood.types.is_uint_type(lt)
+                    let ru = duckblood.types.is_uint_type(rt)
+                    if lu && ru {
+                        if lt == .UInt64 || rt == .UInt64 { .Some(.UInt64) }
+                        else if lt == .UInt32 || rt == .UInt32 { .Some(.UInt32) }
+                        else if lt == .UInt16 || rt == .UInt16 { .Some(.UInt16) }
+                        else { .Some(.UInt8) }
+                    } else if (lu && lt == .UInt64) || (ru && rt == .UInt64) {
+                        .Some(.UInt64)
+                    } else {
+                        .Some(.Integer)
+                    }
+                } else {
+                    .Some(.Integer)
+                }
+            } else {
+                .None
+            }
+        },
+        .Mul | .IntDiv | .Mod => {
+            if lt == .Any || rt == .Any {
+                .Some(.Any)
+            } else if lt == .HugeInt || rt == .HugeInt {
+                if lt == .Double || rt == .Double { .Some(.Double) } else if lt == .UHugeInt || rt == .UHugeInt { .Some(.UHugeInt) } else { .Some(.HugeInt) }
+            } else if lt == .UHugeInt || rt == .UHugeInt {
+                if lt == .Double || rt == .Double { .Some(.Double) } else { .Some(.UHugeInt) }
+            } else if op == .Mul && (duckblood.types.is_decimal_type(lt) || duckblood.types.is_decimal_type(rt)) {
+                decimal_arith_result(op, lt, rt)
+            } else if duckblood.types.is_decimal_type(lt) || duckblood.types.is_decimal_type(rt) {
+                .Some(.Integer)
+            } else if duckblood.types.is_numeric_type(lt) && duckblood.types.is_numeric_type(rt) {
+                if lt == .Double || rt == .Double {
+                    .Some(.Double)
+                } else if duckblood.types.is_uint_type(lt) || duckblood.types.is_uint_type(rt) {
+                    let lu = duckblood.types.is_uint_type(lt)
+                    let ru = duckblood.types.is_uint_type(rt)
+                    if lu && ru {
+                        if lt == .UInt64 || rt == .UInt64 { .Some(.UInt64) }
+                        else if lt == .UInt32 || rt == .UInt32 { .Some(.UInt32) }
+                        else if lt == .UInt16 || rt == .UInt16 { .Some(.UInt16) }
+                        else { .Some(.UInt8) }
+                    } else if (lu && lt == .UInt64) || (ru && rt == .UInt64) {
+                        .Some(.UInt64)
+                    } else {
+                        .Some(.Integer)
+                    }
+                } else {
+                    .Some(.Integer)
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Scalar function signatures. Aggregate names are rejected here because the binder rewrites
+/// them into an Aggregate operator before scalar binding sees them.
+pub fn scalar_result_type(name: str, args: Vec<duckblood.types.DataType>) -> Option<duckblood.types.DataType> {
+    let n = duckblood.types.ascii_lower(name)
+    if n.starts_with("pg_catalog.") {
+        return scalar_result_type(n[11u64..n.len()].clone(), args)
+    }
+    if n == "random" {
+        if args.len() == 0u64 { .Some(.Double) } else { .None }
+    } else if n == "abs" {
+        if args.len() == 1 && duckblood.types.is_numeric_type(args[0]) { .Some(args[0]) } else if args.len() == 1 && args[0] == .Any { .Some(.Any) } else { .None }
+    } else if n == "sqrt" || n == "cos" || n == "sin" || n == "tan" {
+        if args.len() == 1 { if args[0] == .Any && n != "sqrt" { .Some(.Any) } else { .Some(.Double) } } else { .None }
+    } else if n == "round" {
+        if args.len() == 1 || args.len() == 2 {
+            if args[0] == .HugeInt || args[0] == .UHugeInt || duckblood.types.is_decimal_type(args[0]) { .Some(args[0]) }
+            else if args[0] == .Any { .Some(.Any) }
+            else { .Some(.Double) }
+        } else { .None }
+    } else if n == "floor" || n == "ceil" {
+        if args.len() == 1 {
+            if args[0] == .HugeInt || args[0] == .UHugeInt || duckblood.types.is_decimal_type(args[0]) { .Some(args[0]) }
+            else if args[0] == .Any { .Some(.Any) }
+            else { .Some(.Double) }
+        } else { .None }
+    } else if n == "sign" {
+        if args.len() == 1 { .Some(.Integer) } else { .None }
+    } else if n == "least" || n == "greatest" {
+        if args.len() >= 1 { .Some(args[0]) } else { .None }
+    } else if n == "lower" || n == "upper" || n == "trim" || n == "ltrim" || n == "rtrim" || n == "substr" || n == "substring" || n == "replace" {
+        .Some(.Varchar)
+    } else if n == "concat" {
+        let found: Option<duckblood.types.DataType> = .None
+        for a in args {
+            if found is .None && duckblood.types.is_list_type(a) {
+                found = .Some(a)
+            }
+        }
+        if found is .Some(lt) { .Some(lt) } else { .Some(.Varchar) }
+    } else if n == "lpad" || n == "rpad" {
+        if args.len() == 2 || args.len() == 3 { .Some(.Varchar) } else { .None }
+    } else if n == "list_value" || n == "list_pack" {
+        .Some(.List)
+    } else if n == "range" {
+        if args.len() >= 1 && args.len() <= 3 { .Some(.ListInteger) } else { .None }
+    } else if n == "list_aggregate" || n == "list_aggr" {
+        if args.len() == 2 || args.len() == 3 {
+            if duckblood.types.is_list_type(args[0]) {
+                duckblood.types.list_element(args[0])
+            } else if args[0] == .Any || args[0] == .List || args[0] == .Varchar {
+                .Some(.Any)
+            } else {
+                .None
+            }
+        } else { .None }
+    } else if n == "flatten" {
+        if args.len() == 1 {
+            match args[0] {
+                .ListListBoolean => .Some(.ListBoolean),
+                .ListListInteger => .Some(.ListInteger),
+                .ListListDouble => .Some(.ListDouble),
+                .ListListVarchar => .Some(.ListVarchar),
+                .List => .Some(.List),
+                .Any | .Varchar => .Some(.Any),
+                _ => .None,
+            }
+        } else { .None }
+    } else if n == "to_years" {
+        if args.len() == 1 { .Some(.Interval) } else { .None }
+    } else if n == "length" || n == "char_length" || n == "octet_length" {
+        if args.len() == 1 { .Some(.Integer) } else { .None }
+    } else if n == "len" || n == "list_length" || n == "array_length" || n == "cardinality" {
+        if args.len() == 1 && (duckblood.types.is_list_type(args[0]) || args[0] == .Varchar || args[0] == .List || args[0] == .Map || args[0] == .Any) { .Some(.Integer) } else { .None }
+    } else if n == "list_extract" || n == "array_extract" || n == "list_element" {
+        if args.len() == 2 && duckblood.types.is_list_type(args[0]) {
+            duckblood.types.list_element(args[0])
+        } else if args.len() == 2 && (args[0] == .Struct || args[0] == .Map || args[0] == .Any || args[0] == .Varchar) {
+            .Some(.Any)
+        } else {
+            .None
+        }
+    } else if n == "struct_extract" {
+        if args.len() == 2 { .Some(.Any) } else { .None }
+    } else if n == "map_keys" || n == "map_values" || n == "map_entries" {
+        if args.len() == 1 && (args[0] == .Map || args[0] == .Any) { .Some(.List) } else { .None }
+    } else if n == "map_extract" {
+        if args.len() == 2 && (args[0] == .Map || args[0] == .Any) { .Some(.List) } else { .None }
+    } else if n == "map" || n == "map_pack" {
+        if args.len() == 2 { .Some(.Map) } else { .None }
+    } else if n == "json_valid" {
+        if args.len() == 1 { .Some(.Boolean) } else { .None }
+    } else if n == "json_extract" || n == "json_extract_path" || n == "json_extract_string" || n == "json_extract_path_text" || n == "json_type" || n == "json_array_length" || n == "json_exists" || n == "json_keys" {
+        if args.len() >= 1 { .Some(.Any) } else { .None }
+    } else if n == "json_object" || n == "json_array" || n == "json_quote" || n == "to_json" || n == "json_normalize" || n == "json" || n == "json_structure" {
+        .Some(.Varchar)
+    } else if n == "list_slice" || n == "array_slice" {
+        if (args.len() == 3 || args.len() == 4) && duckblood.types.is_list_type(args[0]) { .Some(args[0]) } else if (args.len() == 3 || args.len() == 4) && args[0] == .Any { .Some(.Any) } else if (args.len() == 3 || args.len() == 4) && args[0] == .Varchar { .Some(.Varchar) } else { .None }
+    } else if n == "format_type" || n == "format_pg_type" {
+        if args.len() == 2 { .Some(.Varchar) } else { .None }
+    } else if n == "typeof" {
+        if args.len() == 1 { .Some(.Varchar) } else { .None }
+    } else if n == "concat_ws" {
+        if args.len() >= 1 { .Some(.Varchar) } else { .None }
+    } else if n == "string_split" || n == "str_split" || n == "regexp_split_to_array" {
+        if args.len() == 2 { .Some(.ListVarchar) } else { .None }
+    } else if n == "epoch" || n == "extract" || n == "date_part" {
+        if args.len() == 1 || args.len() == 2 { .Some(.Any) } else { .None }
+    } else if n == "year" || n == "month" || n == "day" || n == "dayofmonth" || n == "hour" || n == "minute" || n == "second" || n == "week" || n == "weekofyear" || n == "isoyear" || n == "yearweek" || n == "quarter" || n == "dayofweek" || n == "dow" || n == "isodow" || n == "doy" || n == "dayofyear" || n == "decade" || n == "century" || n == "millennium" || n == "millisecond" || n == "milliseconds" || n == "microsecond" || n == "microseconds" {
+        if args.len() == 1 { .Some(.Integer) } else { .None }
+    } else if n == "date_trunc" {
+        if args.len() == 2 { .Some(.Timestamp) } else { .None }
+    } else if n == "make_time" {
+        if args.len() == 3 { .Some(.Time) } else { .None }
+    } else if n == "make_timestamp" {
+        if args.len() == 1 || args.len() == 6 { .Some(.Timestamp) } else { .None }
+    } else if n == "date_diff" || n == "datediff" {
+        if args.len() == 3 { .Some(.Integer) } else { .None }
+    } else if n == "nextval" || n == "currval" {
+        if args.len() == 1 && (args[0] == .Varchar || args[0] == .Any) { .Some(.Integer) } else { .None }
+    } else if n == "setval" {
+        if (args.len() == 2 || args.len() == 3) && (args[0] == .Varchar || args[0] == .Any) && (args[1] == .Integer || args[1] == .Any) && (args.len() == 2 || args[2] == .Boolean || args[2] == .Integer || args[2] == .Any) { .Some(.Integer) } else { .None }
+    } else if n == "current_setting" || n == "current_schema" || n == "current_database" {
+        if n == "current_schema" || n == "current_database" { if args.len() == 0 { .Some(.Varchar) } else { .None } } else if args.len() == 1 { .Some(.Varchar) } else { .None }
+    } else if n == "at_time_zone" || n == "timezone" {
+        if args.len() != 2 {
+            .None
+        } else {
+            let zty = if n == "at_time_zone" { args[1] } else { args[0] }
+            let vty = if n == "at_time_zone" { args[0] } else { args[1] }
+            if zty != .Varchar && zty != .Any {
+                .None
+            } else if vty == .TimestampTz {
+                .Some(.Timestamp)
+            } else if vty == .Timestamp || vty == .Date {
+                .Some(.TimestampTz)
+            } else if vty == .Any {
+                .Some(.Any)
+            } else {
+                .None
+            }
+        }
+    } else if n == "interval_literal" {
+        if args.len() == 1 || args.len() == 2 { .Some(.Interval) } else { .None }
+    } else if n == "decimal_division" {
+        decimal_division_type(args, .None)
+    } else if n == "list_concat" || n == "array_concat" {
+        let found: Option<duckblood.types.DataType> = .None
+        for a in args {
+            if found is .None && duckblood.types.is_list_type(a) {
+                found = .Some(a)
+            }
+        }
+        if found is .Some(lt) { .Some(lt) } else if args.len() >= 1 { .Some(.List) } else { .None }
+    } else if n == "list_reverse" || n == "array_reverse" {
+        if args.len() == 1 && duckblood.types.is_list_type(args[0]) { .Some(args[0]) } else if args.len() == 1 && args[0] == .Any { .Some(.Any) } else { .None }
+    } else if n == "coalesce" || n == "ifnull" {
+        if args.len() >= 1 { .Some(args[0]) } else { .None }
+    } else if n == "nullif" {
+        if args.len() == 2 { .Some(args[0]) } else { .None }
+    } else if n == "power" || n == "mod" {
+        if args.len() == 2 { .Some(.Double) } else { .None }
+    } else {
+        .None
+    }
+}
+
+pub fn decimal_arg_props(t: duckblood.types.DataType) -> Option<(i64, i64)> {
+    if t == .Decimal(0, 0) { return .None }
+    if duckblood.types.is_decimal_type(t) { return .Some((duckblood.types.decimal_precision(t), duckblood.types.decimal_scale(t))) }
+    if t == .Integer { return .Some((19i64, 0i64)) }
+    if t == .UInt8 { return .Some((3i64, 0i64)) }
+    if t == .UInt16 { return .Some((5i64, 0i64)) }
+    if t == .UInt32 { return .Some((10i64, 0i64)) }
+    if t == .UInt64 { return .Some((20i64, 0i64)) }
+    if t == .HugeInt || t == .UHugeInt { return .Some((38i64, 0i64)) }
+    .None
+}
+
+pub fn decimal_division_type(args: Vec<duckblood.types.DataType>, explicit_scale: Option<i64>) -> Option<duckblood.types.DataType> {
+    if args.len() != 2 && args.len() != 3 { return .None }
+    let a = decimal_arg_props(args[0])
+    let b = decimal_arg_props(args[1])
+    if a is .None || b is .None { return .None }
+    let p1 = match a { .Some(v) => v.0, .None => 0i64 }
+    let s1 = match a { .Some(v) => v.1, .None => 0i64 }
+    let p2 = match b { .Some(v) => v.0, .None => 0i64 }
+    let s2 = match b { .Some(v) => v.1, .None => 0i64 }
+    let scale = match explicit_scale {
+        .Some(sc) => sc,
+        .None => std.num.max(6i64, s1 + p2 + 1i64),
+    }
+    if scale < 0i64 || scale > 38i64 { return .Some(.Decimal(38, 38)) }
+    let width = p1 - s1 + s2 + scale
+    if width < 1i64 { return .Some(.Decimal(1, 0)) }
+    if width > 38i64 { return .Some(.Decimal(38, scale)) }
+    .Some(.Decimal(width, scale))
+}
+
+@derive(Copy, Eq)
+pub enum AggFunc {
+    CountStar
+    Count
+    Sum
+    Avg
+    Min
+    Max
+    First
+    Last
+    DecimalAverage
+    BoolAnd
+    BoolOr
+    List
+    StringAgg
+    AnyValue
+    Mode
+    Median
+    QuantileCont
+    QuantileDisc
+    Product
+    BitAnd
+    BitOr
+    BitXor
+    StddevPop
+    StddevSamp
+    VariancePop
+    VarianceSamp
+}
+
+pub fn agg_func_from_name(name: str) -> Option<AggFunc> {
+    let n = duckblood.types.ascii_lower(name)
+    if n == "count" { .Some(.Count) } else if n == "sum" { .Some(.Sum) } else if n == "avg" { .Some(.Avg) } else if n == "min" { .Some(.Min) } else if n == "max" { .Some(.Max) } else if n == "first" { .Some(.First) } else if n == "last" { .Some(.Last) } else if n == "decimal_average" { .Some(.DecimalAverage) } else if n == "bool_and" { .Some(.BoolAnd) } else if n == "bool_or" { .Some(.BoolOr) } else if n == "list" || n == "array_agg" || n == "listagg" { .Some(.List) } else if n == "string_agg" || n == "group_concat" { .Some(.StringAgg) } else if n == "any_value" || n == "arbitrary" { .Some(.AnyValue) } else if n == "mode" { .Some(.Mode) } else if n == "median" { .Some(.Median) } else if n == "quantile_cont" { .Some(.QuantileCont) } else if n == "quantile_disc" { .Some(.QuantileDisc) } else if n == "product" { .Some(.Product) } else if n == "bit_and" { .Some(.BitAnd) } else if n == "bit_or" { .Some(.BitOr) } else if n == "bit_xor" { .Some(.BitXor) } else if n == "stddev_pop" { .Some(.StddevPop) } else if n == "stddev" || n == "stddev_samp" { .Some(.StddevSamp) } else if n == "var_pop" { .Some(.VariancePop) } else if n == "variance" || n == "var_samp" { .Some(.VarianceSamp) } else { .None }
+}
+
+pub fn agg_func_name(f: AggFunc) -> str {
+    match f {
+        .CountStar => "count_star",
+        .Count => "count",
+        .Sum => "sum",
+        .Avg => "avg",
+        .Min => "min",
+        .Max => "max",
+        .First => "first",
+        .Last => "last",
+        .DecimalAverage => "decimal_average",
+        .BoolAnd => "bool_and",
+        .BoolOr => "bool_or",
+        .List => "list",
+        .StringAgg => "string_agg",
+        .AnyValue => "any_value",
+        .Mode => "mode",
+        .Median => "median",
+        .QuantileCont => "quantile_cont",
+        .QuantileDisc => "quantile_disc",
+        .Product => "product",
+        .BitAnd => "bit_and",
+        .BitOr => "bit_or",
+        .BitXor => "bit_xor",
+        .StddevPop => "stddev_pop",
+        .StddevSamp => "stddev_samp",
+        .VariancePop => "var_pop",
+        .VarianceSamp => "var_samp",
+    }
+}
+
+@derive(Copy)
+pub struct AggSpec {
+    pub func: AggFunc
+    pub arg: Option<u64>
+    pub arg2: Option<u64>
+    pub out_ty: duckblood.types.DataType
+    pub distinct: bool
+    pub filter: Option<u64>
+}
+
+
+pub enum PlanKind {
+    Scan { table: str, alias: str }
+    IndexScan { table: str, alias: str, index: str, bounds: Vec<IndexBoundSpec> }
+    ValuesOne
+    RangeFunction { name: str, args: Vec<u64>, inclusive: bool }
+    DynamicTableFunction { name: str, path_expr: u64, header: bool }
+    UnnestFunction { arg: u64 }
+    Values { rows: Vec<Vec<u64>> }
+    Filter { input: u64, predicate: u64 }
+    Project { input: u64, exprs: Vec<u64> }
+    Aggregate { input: u64, group_by: Vec<u64>, aggs: Vec<AggSpec>, grouping_sets: Vec<Vec<u64>> }
+    Join { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64> }
+    HashJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64> }
+    MergeJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64> }
+    LateralJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64> }
+    Sort { input: u64, keys: Vec<SortKey> }
+    Limit { input: u64, limit: Option<u64>, offset: u64 }
+    Distinct { input: u64 }
+    SetOp { op: duckblood.ast.SetOp, all: bool, left: u64, right: u64 }
+    Window { input: u64, functions: Vec<WindowSpec> }
+    RecursiveCte { anchor: u64, step: u64, union_all: bool, work_table: str, search: Option<SearchSpec>, cycle: Option<CycleSpec> }
+    InlineTable { data: duckblood.types.InlineTable }
+    Unpivot { input: u64, keep: Vec<u64>, in_cols: Vec<Vec<u64>>, labels: Vec<str>, exclude_nulls: bool }
+}
+
+@derive(Copy, Eq)
+pub enum WindowFuncKind {
+    RowNumber
+    Rank
+    DenseRank
+    CountStar
+    Count
+    Sum
+    Avg
+    Min
+    Max
+    First
+    Last
+    FirstValue
+    LastValue
+    NthValue
+    Lead
+    Lag
+    CumeDist
+    PercentRank
+    List
+    StringAgg
+    AnyValue
+    Mode
+    Median
+    QuantileCont
+    QuantileDisc
+    Product
+    BitAnd
+    BitOr
+    BitXor
+    StddevPop
+    StddevSamp
+    VariancePop
+    VarianceSamp
+}
+
+pub struct WindowSpec {
+    pub func: WindowFuncKind
+    pub arg: Option<u64>
+    pub arg2: Option<u64>
+    pub arg3: Option<u64>
+    pub partition_by: Vec<u64>
+    pub order_by: Vec<SortKey>
+    pub frame: Option<duckblood.ast.WindowFrame>
+    pub frame_start_expr: Option<u64>
+    pub frame_end_expr: Option<u64>
+    pub arg_order: Vec<SortKey>
+    pub ignore_nulls: bool
+    pub distinct: bool
+    pub filter: Option<u64>
+    pub out_ty: duckblood.types.DataType
+}
+
+pub fn window_func_name(f: WindowFuncKind) -> str {
+    match f {
+        .RowNumber => "row_number",
+        .Rank => "rank",
+        .DenseRank => "dense_rank",
+        .CountStar => "count",
+        .Count => "count",
+        .Sum => "sum",
+        .Avg => "avg",
+        .Min => "min",
+        .Max => "max",
+        .First => "first",
+        .Last => "last",
+        .FirstValue => "first_value",
+        .LastValue => "last_value",
+        .NthValue => "nth_value",
+        .Lead => "lead",
+        .Lag => "lag",
+        .CumeDist => "cume_dist",
+        .PercentRank => "percent_rank",
+        .List => "list",
+        .StringAgg => "string_agg",
+        .AnyValue => "any_value",
+        .Mode => "mode",
+        .Median => "median",
+        .QuantileCont => "quantile_cont",
+        .QuantileDisc => "quantile_disc",
+        .Product => "product",
+        .BitAnd => "bit_and",
+        .BitOr => "bit_or",
+        .BitXor => "bit_xor",
+        .StddevPop => "stddev_pop",
+        .StddevSamp => "stddev_samp",
+        .VariancePop => "var_pop",
+        .VarianceSamp => "var_samp",
+    }
+}
+
+/// A bound index constraint: `key[key_index] <op> value_expr`.
+/// SEARCH clause metadata for a recursive CTE (columns are base-result column ordinals).
+pub struct SearchSpec {
+    pub breadth_first: bool
+    pub by_columns: Vec<u64>
+    pub order_column: str
+}
+
+/// CYCLE clause metadata for a recursive CTE (columns are base-result column ordinals).
+pub struct CycleSpec {
+    pub by_columns: Vec<u64>
+    pub set_column: str
+    pub to_value: bool
+    pub default_value: bool
+    pub path_column: str
+}
+
+@derive(Copy)
+pub struct IndexBoundSpec {
+    pub key_index: u64
+    pub op: duckblood.types.IndexCmp
+    pub value_expr: u64
+}
+
+@derive(Copy)
+pub struct SortKey {
+    pub expr: u64
+    pub desc: bool
+    pub nulls_first: Option<bool>
+}
+
+pub struct PlanNode {
+    pub kind: PlanKind
+    pub schema: duckblood.types.Schema
+}
+
+/// Estimated output cardinality/cost/selectivity for one plan node.
+pub struct PlanEstimate {
+    pub rows: f64,
+    pub cost: f64,
+    pub selectivity: f64,
+}
+
+/// A bound SELECT statement: operator arena plus the expression arena all operators reference.
+pub struct QueryPlan {
+    pub nodes: Vec<PlanNode>,
+    pub root: u64,
+    pub exprs: BoundExprArena,
+    pub estimates: Vec<PlanEstimate>,
+}
+
+
+pub fn QueryPlan.add(mut q: QueryPlan, kind: PlanKind, schema: duckblood.types.Schema) -> u64 {
+    let id = q.nodes.len()
+    q.nodes.push(PlanNode { kind: kind.clone(), schema: schema.clone() })
+    id
+}
+
+pub fn QueryPlan.set_root(mut q: QueryPlan, root: u64) {
+    q.root = root
+}
+
+// ---------- Explain rendering ----------
+
+fn pad(depth: u64) -> str {
+    let s = ""
+    for _ in 0..depth {
+        s.push("  ")
+    }
+    s
+}
+
+fn quote(s: str) -> str {
+    if s.is_empty() { "?" } else { s.clone() }
+}
+
+pub fn expr_to_string(q: QueryPlan, id: u64) -> str {
+    match q.exprs.nodes[id].kind {
+        .Const(v) => {
+            let s = v.clone().to_sql()
+            if v.is_null() { s } else { s }
+        },
+        .Column { index } => "#${index}",
+        .ListLit { items } => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0 { s.push(", ") }
+                s.push(expr_to_string(q, items[i]))
+            }
+            s.push("]")
+            s
+        },
+        .StructLit { fields } => {
+            let s = "{"
+            for i in 0..fields.len() {
+                if i > 0 { s.push(", ") }
+                s.push(fields[i].0.clone())
+                s.push(": ")
+                s.push(expr_to_string(q, fields[i].1))
+            }
+            s.push("}")
+            s
+        },
+        .MapLit { keys, values } => {
+            let s = "MAP {"
+            for i in 0..keys.len() {
+                if i > 0 { s.push(", ") }
+                s.push(expr_to_string(q, keys[i]))
+                s.push(": ")
+                s.push(expr_to_string(q, values[i]))
+            }
+            s.push("}")
+            s
+        },
+        .UnnestCall { arg } => "UNNEST(${expr_to_string(q, arg)})",
+        .Unary { op, arg } => {
+            let a = expr_to_string(q, arg)
+            match op {
+                .Neg => "(-$a)",
+                .Not => "(NOT $a)",
+            }
+        },
+        .Binary { op, left, right } => {
+            let l = expr_to_string(q, left)
+            let r = expr_to_string(q, right)
+            let sym = match op {
+                .Add => "+",
+                .Sub => "-",
+                .Mul => "*",
+                .Div => "/",
+                .IntDiv => "//",
+                .Mod => "%",
+                .Concat => "||",
+                .Eq => "=",
+                .NotEq => "<>",
+                .Lt => "<",
+                .LtEq => "<=",
+                .Gt => ">",
+                .GtEq => ">=",
+                .And => "AND",
+                .Or => "OR",
+            }
+            "($l $sym $r)"
+        },
+        .IsNull { arg, negated } => {
+            let a = expr_to_string(q, arg)
+            if negated { "($a IS NOT NULL)" } else { "($a IS NULL)" }
+        },
+        .Between { arg, lo, hi, negated } => {
+            let a = expr_to_string(q, arg)
+            let l = expr_to_string(q, lo)
+            let h = expr_to_string(q, hi)
+            if negated { "($a NOT BETWEEN $l AND $h)" } else { "($a BETWEEN $l AND $h)" }
+        },
+        .InList { arg, list, negated } => {
+            let a = expr_to_string(q, arg)
+            let items = ""
+            for i in 0..list.len() {
+                if i > 0 { items.push(", ") }
+                items.push(expr_to_string(q, list[i]))
+            }
+            if negated { "($a NOT IN ($items))" } else { "($a IN ($items))" }
+        },
+        .Like { arg, pattern, negated } => {
+            let a = expr_to_string(q, arg)
+            let p = expr_to_string(q, pattern)
+            if negated { "($a NOT LIKE $p)" } else { "($a LIKE $p)" }
+        },
+        .Cast { arg, ty } => {
+            let a = expr_to_string(q, arg)
+            "CAST($a AS ${ty.sql_name()})"
+        },
+        .Call { name, args } => {
+            let s = name.clone()
+            s.push("(")
+            for i in 0..args.len() {
+                if i > 0 { s.push(", ") }
+                s.push(expr_to_string(q, args[i]))
+            }
+            s.push(")")
+            s
+        },
+        .Case { .. } => "CASE ... END",
+        .ScalarSubquery { subplan } => "(SUBQUERY #${subplan})",
+        .InSubquery { arg, subplan, negated } => {
+            let a = expr_to_string(q, arg)
+            if negated { "($a NOT IN SUBQUERY #${subplan})" } else { "($a IN SUBQUERY #${subplan})" }
+        },
+        .Exists { subplan, negated } => {
+            if negated { "(NOT EXISTS SUBQUERY #${subplan})" } else { "(EXISTS SUBQUERY #${subplan})" }
+        },
+        .OuterColumn { depth, index } => "OUTER#${depth}.#${index}",
+    }
+}
+
+/// Recursive renderer for EXPLAIN. Indentation encodes the operator tree; predicates are shown
+/// as bound expressions (with column ordinals, matching the schemas the executor sees).
+pub fn node_to_string(q: QueryPlan, id: u64, depth: u64) -> str {
+    let prefix = pad(depth)
+    let out = ""
+    out.push(prefix)
+    match q.nodes[id].kind {
+        .Scan { table, alias } => {
+            out.push("SCAN $table AS $alias")
+        },
+        .IndexScan { table, alias, index, bounds } => {
+            out.push("INDEX SCAN $table AS $alias USING $index ON [")
+            for i in 0..bounds.len() {
+                if i > 0 { out.push(", ") }
+                let bd = bounds[i]
+                match bd.op {
+                    .Eq => (),
+                    .Lt => out.push("< "),
+                    .Le => out.push("<= "),
+                    .Gt => out.push("> "),
+                    .Ge => out.push(">= "),
+                }
+                out.push(expr_to_string(q, bd.value_expr))
+            }
+            out.push("]")
+        },
+        .ValuesOne => {
+            out.push("VALUES (one empty row)")
+        },
+        .RangeFunction { name, args, inclusive } => {
+            if inclusive {
+                out.push("GENERATE SERIES [")
+            } else {
+                out.push("RANGE [")
+            }
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(expr_to_string(q, args[i]))
+            }
+            out.push("]")
+        },
+        .DynamicTableFunction { name, path_expr, header: _ } => {
+            out.push("DYNAMIC $name [")
+            out.push(expr_to_string(q, path_expr))
+            out.push("]")
+        },
+        .UnnestFunction { arg } => {
+            out.push("UNNEST [")
+            out.push(expr_to_string(q, arg))
+            out.push("]")
+        },
+        .Values { rows } => {
+            out.push("VALUES [${rows.len()} rows]")
+            if rows.len() > 0 {
+                out.push(" (")
+                let first = rows[0]
+                for c in 0..first.len() {
+                    if c > 0 { out.push(", ") }
+                    out.push(expr_to_string(q, first[c]))
+                }
+                out.push(")")
+            }
+        },
+        .Filter { input, predicate } => {
+            out.push("FILTER ${expr_to_string(q, predicate)}")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .Project { input, exprs } => {
+            out.push("PROJECT [")
+            for i in 0..exprs.len() {
+                if i > 0 { out.push(", ") }
+                out.push(expr_to_string(q, exprs[i]))
+            }
+            out.push("]")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .Aggregate { input, group_by, aggs, .. } => {
+            out.push("AGGREGATE [")
+            for i in 0..group_by.len() {
+                if i > 0 { out.push(", ") }
+                out.push("group=${expr_to_string(q, group_by[i])}")
+            }
+            for i in 0..aggs.len() {
+                if group_by.len() > 0 || i > 0 { out.push(", ") }
+                out.push(agg_func_name(aggs[i].func))
+                out.push("(")
+                if aggs[i].distinct { out.push("DISTINCT ") }
+                if aggs[i].arg is .Some(e) {
+                    out.push(expr_to_string(q, e))
+                } else {
+                    out.push("*")
+                }
+                out.push(")")
+            }
+            out.push("]")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .Join { left, right, kind, on } => {
+            let k = match kind {
+                .Inner => "INNER",
+                .Left => "LEFT",
+                .Right => "RIGHT",
+                .Full => "FULL",
+                .Cross => "CROSS",
+            }
+            out.push("$k JOIN")
+            if on is .Some(e) {
+                out.push(" ON ${expr_to_string(q, e)}")
+            }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .HashJoin { left, right, kind, on, left_keys: _, right_keys: _ } => {
+            let k = match kind {
+                .Inner => "INNER",
+                .Left => "LEFT",
+                .Right => "RIGHT",
+                .Full => "FULL",
+                .Cross => "CROSS",
+            }
+            out.push("HASH $k JOIN")
+            if on is .Some(e) {
+                out.push(" ON ${expr_to_string(q, e)}")
+            }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .MergeJoin { left, right, kind, on, left_keys: _, right_keys: _ } => {
+            let k = match kind {
+                .Inner => "INNER",
+                .Left => "LEFT",
+                .Right => "RIGHT",
+                .Full => "FULL",
+                .Cross => "CROSS",
+            }
+            out.push("MERGE $k JOIN")
+            if on is .Some(e) {
+                out.push(" ON ${expr_to_string(q, e)}")
+            }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .LateralJoin { left, right, kind, on } => {
+            let k = match kind {
+                .Inner => "INNER",
+                .Left => "LEFT",
+                .Right => "RIGHT",
+                .Full => "FULL",
+                .Cross => "CROSS",
+            }
+            out.push("LATERAL $k JOIN")
+            if on is .Some(e) {
+                out.push(" ON ${expr_to_string(q, e)}")
+            }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .Sort { input, keys } => {
+            out.push("ORDER BY [")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(expr_to_string(q, keys[i].expr))
+                if keys[i].desc { out.push(" DESC") } else { out.push(" ASC") }
+                if keys[i].nulls_first is .Some(nf) {
+                    if nf { out.push(" NULLS FIRST") } else { out.push(" NULLS LAST") }
+                }
+            }
+            out.push("]")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .Limit { input, limit, offset } => {
+            match limit {
+                .Some(n) => out.push("LIMIT $n OFFSET $offset"),
+                .None => out.push("OFFSET $offset"),
+            }
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .Distinct { input } => {
+            out.push("DISTINCT")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .SetOp { op, all, left, right } => {
+            let name = match op {
+                .Union => "UNION",
+                .Intersect => "INTERSECT",
+                .Except => "EXCEPT",
+            }
+            out.push(name)
+            if all { out.push(" ALL") } else { out.push(" DISTINCT") }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .Window { input, functions } => {
+            out.push("WINDOW [")
+            for i in 0..functions.len() {
+                if i > 0 { out.push(", ") }
+                let w = functions[i].clone()
+                out.push(window_func_name(w.func))
+                out.push("(")
+                if w.arg is .Some(e) {
+                    out.push(expr_to_string(q, e))
+                } else if w.func == .CountStar {
+                    out.push("*")
+                }
+                out.push(")")
+                if w.partition_by.len() > 0 {
+                    out.push(" PARTITION BY [")
+                    for k in 0..w.partition_by.len() {
+                        if k > 0 { out.push(", ") }
+                        out.push(expr_to_string(q, w.partition_by[k]))
+                    }
+                    out.push("]")
+                }
+                if w.order_by.len() > 0 {
+                    out.push(" ORDER BY [")
+                    for k in 0..w.order_by.len() {
+                        if k > 0 { out.push(", ") }
+                        out.push(expr_to_string(q, w.order_by[k].expr))
+                        if w.order_by[k].desc { out.push(" DESC") }
+                    }
+                    out.push("]")
+                }
+            }
+            out.push("]")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+            return out
+        },
+        .RecursiveCte { anchor, step, union_all, work_table: _, search, cycle } => {
+            out.push("RECURSIVE CTE (")
+            if union_all { out.push("UNION ALL") } else { out.push("UNION") }
+            out.push(")")
+            if search is .Some(sp) {
+                if sp.breadth_first { out.push(" SEARCH BREADTH FIRST BY [") } else { out.push(" SEARCH DEPTH FIRST BY [") }
+                for i in 0..sp.by_columns.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("#${sp.by_columns[i]}")
+                }
+                out.push("] SET ${sp.order_column}")
+            }
+            if cycle is .Some(cy) {
+                out.push(" CYCLE BY [")
+                for i in 0..cy.by_columns.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("#${cy.by_columns[i]}")
+                }
+                out.push("] SET ${cy.set_column} USING ${cy.path_column}")
+            }
+            out.push("\n")
+            out.push(prefix)
+            out.push("  ANCHOR\n")
+            let ap = q.exprs.subplans[anchor].clone()
+            out.push(node_to_string(ap, ap.root, depth + 2))
+            out.push("\n")
+            out.push(prefix)
+            out.push("  STEP\n")
+            let sp = q.exprs.subplans[step].clone()
+            out.push(node_to_string(sp, sp.root, depth + 2))
+            return out
+        },
+        .InlineTable { data } => {
+            out.push("INLINE TABLE [${data.rows.len()} rows]")
+        },
+        .Unpivot { input, .. } => {
+            out.push("UNPIVOT")
+            out.push("\n")
+            out.push(node_to_string(q, input, depth + 1))
+        },
+    }
+    out
+}
+
+pub fn explain(q: QueryPlan) -> str {
+    let out = node_to_string(q, q.root, 0)
+    if q.root < q.estimates.len() {
+        let e = q.estimates[q.root].clone()
+        out.push("\n-- estimate: rows=${duckblood.types.format_float(e.rows)}, cost=${duckblood.types.format_float(e.cost)}, selectivity=${duckblood.types.format_float(e.selectivity)}")
+    }
+    out
+}
+
+// ---------- Plan importing (CTEs, derived tables, set-operation branches) ----------
+
+/// Copy one bound expression from `src` into `dest`, rewriting all child ids to their new
+/// locations. Returns the destination id.
+pub fn import_expr(src: BoundExprArena, id: u64, subplan_offset: u64, mut dest: BoundExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let node = src.nodes[id].clone()
+    let kind = match node.kind {
+        .Const(v) => BoundExprKind.Const(v),
+        .Column { index } => BoundExprKind.Column { index: index },
+        .ListLit { items } => {
+            let bound: Vec<u64> = []
+            for e in items {
+                bound.push(import_expr(src, e, subplan_offset, mut dest)?)
+            }
+            BoundExprKind.ListLit { items: bound }
+        },
+        .StructLit { fields } => {
+            let bound: Vec<(str, u64)> = []
+            for pair in fields {
+                let id = import_expr(src, pair.1, subplan_offset, mut dest)?
+                bound.push((pair.0.clone(), id))
+            }
+            BoundExprKind.StructLit { fields: bound }
+        },
+        .MapLit { keys, values } => {
+            let bk: Vec<u64> = []
+            let bv: Vec<u64> = []
+            for e in keys {
+                bk.push(import_expr(src, e, subplan_offset, mut dest)?)
+            }
+            for e in values {
+                bv.push(import_expr(src, e, subplan_offset, mut dest)?)
+            }
+            BoundExprKind.MapLit { keys: bk, values: bv }
+        },
+        .UnnestCall { arg } => BoundExprKind.UnnestCall { arg: import_expr(src, arg, subplan_offset, mut dest)? },
+        .Unary { op, arg } => BoundExprKind.Unary { op: op, arg: import_expr(src, arg, subplan_offset, mut dest)? },
+        .Binary { op, left, right } => BoundExprKind.Binary { op: op, left: import_expr(src, left, subplan_offset, mut dest)?, right: import_expr(src, right, subplan_offset, mut dest)? },
+        .IsNull { arg, negated } => BoundExprKind.IsNull { arg: import_expr(src, arg, subplan_offset, mut dest)?, negated: negated },
+        .Between { arg, lo, hi, negated } => BoundExprKind.Between { arg: import_expr(src, arg, subplan_offset, mut dest)?, lo: import_expr(src, lo, subplan_offset, mut dest)?, hi: import_expr(src, hi, subplan_offset, mut dest)?, negated: negated },
+        .InList { arg, list, negated } => {
+            let items: Vec<u64> = []
+            for e in list {
+                items.push(import_expr(src, e, subplan_offset, mut dest)?)
+            }
+            BoundExprKind.InList { arg: import_expr(src, arg, subplan_offset, mut dest)?, list: items, negated: negated }
+        },
+        .Like { arg, pattern, negated } => BoundExprKind.Like { arg: import_expr(src, arg, subplan_offset, mut dest)?, pattern: import_expr(src, pattern, subplan_offset, mut dest)?, negated: negated },
+        .Cast { arg, ty } => BoundExprKind.Cast { arg: import_expr(src, arg, subplan_offset, mut dest)?, ty: ty },
+        .Call { name, args } => {
+            let bound: Vec<u64> = []
+            for e in args {
+                bound.push(import_expr(src, e, subplan_offset, mut dest)?)
+            }
+            BoundExprKind.Call { name: name.clone(), args: bound }
+        },
+        .Case { operand, whens, els } => {
+            let bo: Option<u64> = match operand {
+                .Some(e) => .Some(import_expr(src, e, subplan_offset, mut dest)?),
+                .None => .None,
+            }
+            let bw: Vec<(u64, u64)> = []
+            for pair in whens {
+                let c = import_expr(src, pair.0, subplan_offset, mut dest)?
+                let v = import_expr(src, pair.1, subplan_offset, mut dest)?
+                bw.push((c, v))
+            }
+            let be: Option<u64> = match els {
+                .Some(e) => .Some(import_expr(src, e, subplan_offset, mut dest)?),
+                .None => .None,
+            }
+            BoundExprKind.Case { operand: bo, whens: bw, els: be }
+        },
+        .ScalarSubquery { subplan } => BoundExprKind.ScalarSubquery { subplan: subplan + subplan_offset },
+        .InSubquery { arg, subplan, negated } => BoundExprKind.InSubquery { arg: import_expr(src, arg, subplan_offset, mut dest)?, subplan: subplan + subplan_offset, negated: negated },
+        .Exists { subplan, negated } => BoundExprKind.Exists { subplan: subplan + subplan_offset, negated: negated },
+        .OuterColumn { depth, index } => BoundExprKind.OuterColumn { depth: depth, index: index },
+    }
+    dest.add(kind, node.ty, node.nullable)
+}
+
+/// Append every node and expression of `src` to `nodes`/`exprs` and return the imported root.
+/// Children are always added before their parents by the binder, so a linear pass suffices.
+pub fn import_plan(mut nodes: Vec<PlanNode>, mut exprs: BoundExprArena, src: QueryPlan) -> u64 fails { duckblood.types.SqlError } {
+    let node_offset = nodes.len()
+    let sub_base = exprs.subplans.len()
+    for sp in src.exprs.subplans {
+        exprs.subplans.push(sp.clone())
+    }
+    for i in 0..src.nodes.len() {
+        let kind = match src.nodes[i].kind.clone() {
+            .Scan { table, alias } => PlanKind.Scan { table: table.clone(), alias: alias.clone() },
+            .IndexScan { table, alias, index, bounds } => {
+                let nb: Vec<IndexBoundSpec> = []
+                for b in bounds {
+                    nb.push(IndexBoundSpec { key_index: b.key_index, op: b.op, value_expr: import_expr(src.exprs, b.value_expr, sub_base, mut exprs)? })
+                }
+                PlanKind.IndexScan { table: table.clone(), alias: alias.clone(), index: index.clone(), bounds: nb }
+            },
+            .ValuesOne => PlanKind.ValuesOne,
+            .RangeFunction { name, args, inclusive } => {
+                let na: Vec<u64> = []
+                for a in args {
+                    na.push(import_expr(src.exprs, a, sub_base, mut exprs)?)
+                }
+                PlanKind.RangeFunction { name: name.clone(), args: na, inclusive: inclusive }
+            },
+            .DynamicTableFunction { name, path_expr, header } => {
+                let np = import_expr(src.exprs, path_expr, sub_base, mut exprs)?
+                PlanKind.DynamicTableFunction { name: name.clone(), path_expr: np, header: header }
+            },
+            .UnnestFunction { arg } => {
+                let na = import_expr(src.exprs, arg, sub_base, mut exprs)?
+                PlanKind.UnnestFunction { arg: na }
+            },
+            .Values { rows } => {
+                let nrows: Vec<Vec<u64>> = []
+                for row in rows {
+                    let nr: Vec<u64> = []
+                    for e in row {
+                        nr.push(import_expr(src.exprs, e, sub_base, mut exprs)?)
+                    }
+                    nrows.push(nr)
+                }
+                PlanKind.Values { rows: nrows }
+            },
+            .Filter { input, predicate } => PlanKind.Filter { input: node_offset + input, predicate: import_expr(src.exprs, predicate, sub_base, mut exprs)? },
+            .Project { input, exprs: list } => {
+                let bound: Vec<u64> = []
+                for e in list {
+                    bound.push(import_expr(src.exprs, e, sub_base, mut exprs)?)
+                }
+                PlanKind.Project { input: node_offset + input, exprs: bound }
+            },
+            .Aggregate { input, group_by, aggs, grouping_sets } => {
+                let groups: Vec<u64> = []
+                for g in group_by {
+                    groups.push(import_expr(src.exprs, g, sub_base, mut exprs)?)
+                }
+                let specs: Vec<AggSpec> = []
+                for a in aggs {
+                    let arg: Option<u64> = match a.arg {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let filter: Option<u64> = match a.filter {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let arg2: Option<u64> = match a.arg2 {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    specs.push(AggSpec { func: a.func, arg: arg, arg2: arg2, out_ty: a.out_ty, distinct: a.distinct, filter: filter })
+                }
+                PlanKind.Aggregate { input: node_offset + input, group_by: groups, aggs: specs, grouping_sets: grouping_sets.clone() }
+            },
+            .Join { left, right, kind: jk, on } => {
+                let cond: Option<u64> = match on {
+                    .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                    .None => .None,
+                }
+                PlanKind.Join { left: node_offset + left, right: node_offset + right, kind: jk, on: cond }
+            },
+            .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+                let cond: Option<u64> = match on {
+                    .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                    .None => .None,
+                }
+                let lk: Vec<u64> = []
+                for k in left_keys {
+                    lk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                let rk: Vec<u64> = []
+                for k in right_keys {
+                    rk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                PlanKind.HashJoin { left: node_offset + left, right: node_offset + right, kind: jk, on: cond, left_keys: lk, right_keys: rk }
+            },
+            .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+                let cond: Option<u64> = match on {
+                    .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                    .None => .None,
+                }
+                let lk: Vec<u64> = []
+                for k in left_keys {
+                    lk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                let rk: Vec<u64> = []
+                for k in right_keys {
+                    rk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                PlanKind.MergeJoin { left: node_offset + left, right: node_offset + right, kind: jk, on: cond, left_keys: lk, right_keys: rk }
+            },
+            .LateralJoin { left, right, kind: jk, on } => {
+                let cond: Option<u64> = match on {
+                    .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                    .None => .None,
+                }
+                PlanKind.LateralJoin { left: node_offset + left, right: node_offset + right, kind: jk, on: cond }
+            },
+            .Sort { input, keys } => {
+                let nk: Vec<SortKey> = []
+                for k in keys {
+                    nk.push(SortKey { expr: import_expr(src.exprs, k.expr, sub_base, mut exprs)?, desc: k.desc, nulls_first: k.nulls_first })
+                }
+                PlanKind.Sort { input: node_offset + input, keys: nk }
+            },
+            .Limit { input, limit, offset } => PlanKind.Limit { input: node_offset + input, limit: limit, offset: offset },
+            .Distinct { input } => PlanKind.Distinct { input: node_offset + input },
+            .SetOp { op, all, left, right } => PlanKind.SetOp { op: op, all: all, left: node_offset + left, right: node_offset + right },
+            .Window { input, functions } => {
+                let fs: Vec<WindowSpec> = []
+                for w in functions {
+                    let arg: Option<u64> = match w.arg {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let arg2: Option<u64> = match w.arg2 {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let arg3: Option<u64> = match w.arg3 {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let wfilter: Option<u64> = match w.filter {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let parts: Vec<u64> = []
+                    for p in w.partition_by {
+                        parts.push(import_expr(src.exprs, p, sub_base, mut exprs)?)
+                    }
+                    let keys: Vec<SortKey> = []
+                    for k in w.order_by {
+                        keys.push(SortKey { expr: import_expr(src.exprs, k.expr, sub_base, mut exprs)?, desc: k.desc, nulls_first: k.nulls_first })
+                    }
+                    let frame_start_expr: Option<u64> = match w.frame_start_expr {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let frame_end_expr: Option<u64> = match w.frame_end_expr {
+                        .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                        .None => .None,
+                    }
+                    let akeys: Vec<SortKey> = []
+                    for k in w.arg_order {
+                        akeys.push(SortKey { expr: import_expr(src.exprs, k.expr, sub_base, mut exprs)?, desc: k.desc, nulls_first: k.nulls_first })
+                    }
+                    fs.push(WindowSpec { func: w.func, arg: arg, arg2: arg2, arg3: arg3, partition_by: parts, order_by: keys, frame: w.frame, frame_start_expr: frame_start_expr, frame_end_expr: frame_end_expr, arg_order: akeys, ignore_nulls: w.ignore_nulls, distinct: w.distinct, filter: wfilter, out_ty: w.out_ty })
+                }
+                PlanKind.Window { input: node_offset + input, functions: fs }
+            },
+            .RecursiveCte { anchor, step, union_all, work_table, search, cycle } => PlanKind.RecursiveCte { anchor: anchor + sub_base, step: step + sub_base, union_all: union_all, work_table: work_table.clone(), search: search.clone(), cycle: cycle.clone() },
+            .InlineTable { data } => PlanKind.InlineTable { data: data.clone() },
+            .Unpivot { input, keep, in_cols, labels, exclude_nulls } => PlanKind.Unpivot { input: node_offset + input, keep: keep.clone(), in_cols: in_cols.clone(), labels: labels.clone(), exclude_nulls: exclude_nulls },
+        }
+        nodes.push(PlanNode { kind: kind, schema: src.nodes[i].schema.clone_schema() })
+    }
+    node_offset + src.root
+}
+
+test "binary types and scalar signatures" {
+    assert binary_result_type(.Add, .Integer, .Integer) == .Some(.Integer)
+    assert binary_result_type(.Add, .Integer, .Double) == .Some(.Double)
+    assert binary_result_type(.Div, .Integer, .Integer) == .Some(.Double)
+    assert binary_result_type(.Eq, .Varchar, .Varchar) == .Some(.Boolean)
+    assert binary_result_type(.Add, .Varchar, .Varchar) == .None
+    assert scalar_result_type("length", [.Varchar]) == .Some(.Integer)
+    assert scalar_result_type("nope", [.Integer]) == .None
+}

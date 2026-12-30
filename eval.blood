@@ -1,0 +1,1908 @@
+namespace duckblood.eval
+
+fn cast_with_timezone(v: duckblood.types.Value, ty: duckblood.types.DataType, tz: str) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    if ty == .TimestampTz {
+        match v {
+            .Timestamp(us) => return .TimestampTz(duckblood.types.timezone_local_to_utc(us, tz)?),
+            .Date(days) => return .TimestampTz(duckblood.types.timezone_local_to_utc(days * 86400000000i64, tz)?),
+            _ => (),
+        }
+    } else if ty == .Timestamp && (v is .TimestampTz(_)) {
+        match v {
+            .TimestampTz(us) => return .Timestamp(duckblood.types.timezone_utc_to_local(us, tz)?),
+            _ => (),
+        }
+    } else if ty == .Varchar && (v is .TimestampTz(_)) {
+        match v {
+            .TimestampTz(us) => return .Text(duckblood.types.format_timestamptz_in_zone(us, tz)?),
+            _ => (),
+        }
+    }
+    duckblood.types.cast_value(v, ty)?
+}
+
+/// Evaluate an expression that may contain correlated subqueries. `outer` is a stack of outer
+/// rows (index 0 is the immediately enclosing query block); correlated subqueries execute their
+/// stored subplan per outer row with the current row prepended to that stack.
+pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckblood.types.DataChunk, row: u64, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let node = arena.nodes[id].clone()
+    match node.kind {
+        .Const(v) => v.clone(),
+        .ListLit { items } => {
+            let vals: Vec<duckblood.types.Value> = []
+            for x in items {
+                vals.push(eval_with_env(arena, x, chunk, row, mut db, outer)?)
+            }
+            duckblood.types.Value.List(vals)
+        },
+        .StructLit { fields } => {
+            let out: Vec<(str, duckblood.types.Value)> = []
+            for pair in fields {
+                let v = eval_with_env(arena, pair.1, chunk, row, mut db, outer)?
+                out.push((pair.0.clone(), v))
+            }
+            duckblood.types.Value.Struct(out)
+        },
+        .MapLit { keys, values } => {
+            let out: Vec<(duckblood.types.Value, duckblood.types.Value)> = []
+            for i in 0..keys.len() {
+                let k = eval_with_env(arena, keys[i], chunk, row, mut db, outer)?
+                if k.is_null() {
+                    fail duckblood.types.SqlError { message: "MAP key cannot be NULL" }
+                }
+                for j in 0..out.len() {
+                    if duckblood.types.compare_values(out[j].0, k) == .Equal {
+                        fail duckblood.types.SqlError { message: "Map keys must be unique" }
+                    }
+                }
+                let v = eval_with_env(arena, values[i], chunk, row, mut db, outer)?
+                out.push((k, v))
+            }
+            duckblood.types.Value.Map(out)
+        },
+        .UnnestCall { .. } => fail duckblood.types.SqlError { message: "UNNEST can only be expanded as a top-level SELECT item or FROM table function" },
+        .Column { index } => chunk.cell(index, row),
+        .OuterColumn { depth, index } => {
+            if depth >= outer.len() {
+                fail duckblood.types.SqlError { message: "internal: outer reference has no enclosing row" }
+            }
+            if index >= outer[depth].len() {
+                fail duckblood.types.SqlError { message: "internal: outer column index out of range" }
+            }
+            outer[depth][index].clone()
+        },
+        .Unary { op, arg } => {
+            let v = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            unary_value(op, v)?
+        },
+        .Binary { op, left, right } => {
+            let a = eval_with_env(arena, left, chunk, row, mut db, outer)?
+            let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
+            binary_value_typed(op, a, b, arena.nodes[id].ty)?
+        },
+        .IsNull { arg, negated } => {
+            let v = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            let is_null = v.is_null()
+            .Bool(if negated { !is_null } else { is_null })
+        },
+        .Between { arg, lo, hi, negated } => {
+            let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            let l = eval_with_env(arena, lo, chunk, row, mut db, outer)?
+            let h = eval_with_env(arena, hi, chunk, row, mut db, outer)?
+            if x.is_null() || l.is_null() || h.is_null() {
+                duckblood.types.Value.Null
+            } else {
+                let inside = duckblood.types.compare_values(x, l) != .Less && duckblood.types.compare_values(x, h) != .Greater
+                .Bool(if negated { !inside } else { inside })
+            }
+        },
+        .InList { arg, list, negated } => {
+            let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            if x.is_null() {
+                duckblood.types.Value.Null
+            } else {
+                let found = false
+                let saw_null = false
+                for item in list {
+                    let y = eval_with_env(arena, item, chunk, row, mut db, outer)?
+                    if y.is_null() {
+                        saw_null = true
+                    } else if duckblood.types.compare_values(x, y) == .Equal {
+                        found = true
+                    }
+                }
+                if found {
+                    .Bool(!negated)
+                } else if saw_null {
+                    duckblood.types.Value.Null
+                } else {
+                    .Bool(negated)
+                }
+            }
+        },
+        .Like { arg, pattern, negated } => {
+            let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            let p = eval_with_env(arena, pattern, chunk, row, mut db, outer)?
+            if x.is_null() || p.is_null() {
+                duckblood.types.Value.Null
+            } else {
+                let text = x.to_sql()
+                let pat = p.to_sql()
+                let matched = like(text, pat)
+                .Bool(if negated { !matched } else { matched })
+            }
+        },
+        .Cast { arg, ty } => {
+            let v = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            cast_with_timezone(v, ty, db.time_zone.clone())?
+        },
+        .Call { name, args } => eval_scalar(name, args, arena, chunk, row, mut db, outer, arena.nodes[id].ty)?,
+        .Case { operand, whens, els } => {
+            let result: duckblood.types.Value = duckblood.types.Value.Null
+            let matched = false
+            for pair in whens {
+                if !matched {
+                    let hit = match operand {
+                        .Some(e) => {
+                            let bv = eval_with_env(arena, e, chunk, row, mut db, outer)?
+                            let cond = eval_with_env(arena, pair.0, chunk, row, mut db, outer)?
+                            if bv.is_null() || cond.is_null() {
+                                false
+                            } else {
+                                duckblood.types.compare_values(bv, cond) == .Equal
+                            }
+                        },
+                        .None => {
+                            let cond = eval_with_env(arena, pair.0, chunk, row, mut db, outer)?
+                            cond.truth()? ?? false
+                        },
+                    }
+                    if hit {
+                        result = eval_with_env(arena, pair.1, chunk, row, mut db, outer)?
+                        matched = true
+                    }
+                }
+            }
+            if !matched {
+                if els is .Some(e) {
+                    result = eval_with_env(arena, e, chunk, row, mut db, outer)?
+                }
+            }
+            let target_ty = arena.nodes[id].ty
+            if result.is_null() || target_ty == .Any || result.ty() == target_ty {
+                result
+            } else {
+                duckblood.types.cast_value(result, target_ty)?
+            }
+        },
+        .ScalarSubquery { subplan } => {
+            let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
+            if res.schema.fields.len() != 1 {
+                fail duckblood.types.SqlError { message: "scalar subquery must return exactly one column" }
+            }
+            if res.chunk.row_count == 0 {
+                duckblood.types.Value.Null
+            } else if res.chunk.row_count > 1 {
+                fail duckblood.types.SqlError { message: "scalar subquery returned more than one row" }
+            } else {
+                res.chunk.cell(0, 0)
+            }
+        },
+        .Exists { subplan, negated } => {
+            let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
+            let has = res.chunk.row_count > 0
+            .Bool(if negated { !has } else { has })
+        },
+        .InSubquery { arg, subplan, negated } => {
+            let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
+            if res.schema.fields.len() != 1 {
+                fail duckblood.types.SqlError { message: "IN subquery must return exactly one column" }
+            }
+            if x.is_null() {
+                duckblood.types.Value.Null
+            } else {
+                let found = false
+                let saw_null = false
+                for r in 0..res.chunk.row_count {
+                    let y = res.chunk.cell(0, r)
+                    if y.is_null() {
+                        saw_null = true
+                    } else if duckblood.types.compare_values(x, y) == .Equal {
+                        found = true
+                    }
+                }
+                if found {
+                    .Bool(!negated)
+                } else if saw_null {
+                    duckblood.types.Value.Null
+                } else {
+                    .Bool(negated)
+                }
+            }
+        },
+    }
+}
+
+fn run_subplan(mut db: duckblood.storage.Database, arena: duckblood.plan.BoundExprArena, subplan: u64, chunk: duckblood.types.DataChunk, row: u64, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    let next_outer: Vec<Vec<duckblood.types.Value>> = []
+    let current: Vec<duckblood.types.Value> = []
+    for c in 0..chunk.columns.len() {
+        current.push(chunk.columns[c].get(row))
+    }
+    next_outer.push(current)
+    for o in outer {
+        next_outer.push(o.clone())
+    }
+    let plan = arena.subplans[subplan].clone()
+    duckblood.executor.execute_plan_with_outer(mut db, plan, next_outer)?
+}
+
+/// Evaluate without outer context (optimizer constant folding and tests).
+pub fn eval(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckblood.types.DataChunk, row: u64) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let empty_db = duckblood.storage.Database.empty()
+    eval_with_env(arena, id, chunk, row, mut empty_db, [])?
+}
+
+/// Evaluate an expression that references no columns; used by constant folding and tests.
+pub fn eval_const(arena: duckblood.plan.BoundExprArena, id: u64) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let empty_cols: Vec<duckblood.types.Column> = []
+    let chunk = duckblood.types.DataChunk { columns: empty_cols, row_count: 0 }
+    eval(arena, id, chunk, 0)?
+}
+
+pub fn unary_value(op: duckblood.ast.UnaryOp, v: duckblood.types.Value) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    if v.is_null() {
+        return duckblood.types.Value.Null
+    }
+    match op {
+        .Neg => match v {
+            .Int(i) => if i == -9223372036854775807i64 - 1i64 {
+                .HugeInt(false, 0u64, 9223372036854775808u64)
+            } else {
+                .Int(-i)
+            },
+            .Float(f) => .Float(-f),
+            .Decimal(neg, hi, lo, scale) => .Decimal(if hi == 0u64 && lo == 0u64 { false } else { !neg }, hi, lo, scale),
+            .HugeInt(neg, hi, lo) => {
+                let r = duckblood.types.hugeint_neg(neg, hi, lo)?
+                .HugeInt(r.0, r.1, r.2)
+            },
+            _ => fail duckblood.types.SqlError { message: "cannot negate a non-numeric value" },
+        },
+        .Not => match v.truth()? {
+            .Some(b) => .Bool(!b),
+            .None => duckblood.types.Value.Null,
+        },
+    }
+}
+
+pub fn binary_value_typed(op: duckblood.ast.BinaryOp, a: duckblood.types.Value, b: duckblood.types.Value, target: duckblood.types.DataType) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    match op {
+        .And => {
+            let x = a.truth()?
+            let y = b.truth()?
+            match (x, y) {
+                (.Some(false), _) | (_, .Some(false)) => .Bool(false),
+                (.Some(true), .Some(true)) => .Bool(true),
+                _ => duckblood.types.Value.Null,
+            }
+        },
+        .Or => {
+            let x = a.truth()?
+            let y = b.truth()?
+            match (x, y) {
+                (.Some(true), _) | (_, .Some(true)) => .Bool(true),
+                (.Some(false), .Some(false)) => .Bool(false),
+                _ => duckblood.types.Value.Null,
+            }
+        },
+        .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq => {
+            if a.is_null() || b.is_null() {
+                return duckblood.types.Value.Null
+            }
+            let ord = duckblood.types.compare_values(a, b)
+            let answer = match op {
+                .Eq => ord == .Equal,
+                .NotEq => ord != .Equal,
+                .Lt => ord == .Less,
+                .LtEq => ord != .Greater,
+                .Gt => ord == .Greater,
+                .GtEq => ord != .Less,
+                _ => false,
+            }
+            .Bool(answer)
+        },
+        .Concat => {
+            if a.is_null() || b.is_null() {
+                return duckblood.types.Value.Null
+            }
+            let left = a.to_sql()
+            let right = b.to_sql()
+            left.push(right)
+            .Text(left)
+        },
+        .Add | .Sub | .Mul | .IntDiv | .Mod | .Div => {
+            if a.is_null() || b.is_null() {
+                return duckblood.types.Value.Null
+            }
+            arithmetic_typed(op, a, b, target)?
+        },
+    }
+}
+
+fn operand_as_u64(v: duckblood.types.Value) -> u64 fails { duckblood.types.SqlError } {
+    match v {
+        .UInt(u) => u,
+        .Int(i) => if i < 0i64 { fail duckblood.types.SqlError { message: "cannot use negative value in unsigned arithmetic" } } else { i.to_u64() },
+        .Float(f) => {
+            if !std.f64.is_finite(f) || f < 0.0 || f >= 18446744073709551616.0 {
+                fail duckblood.types.SqlError { message: "unsigned arithmetic value out of range" }
+            }
+            f.to_i64().to_u64()
+        },
+        _ => fail duckblood.types.SqlError { message: "unsigned arithmetic requires numeric operands" },
+    }
+}
+
+fn decimal_operand(v: duckblood.types.Value) -> (bool, u64, u64, i64) fails { duckblood.types.SqlError } {
+    match v {
+        .Decimal(neg, hi, lo, scale) => {
+            let zero = hi == 0u64 && lo == 0u64
+            (if zero { false } else { neg }, hi, lo, scale)
+        },
+        .Int(i) => {
+            let neg = i < 0i64
+            let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+            (neg, 0u64, mag, 0i64)
+        },
+        .UInt(u) => (false, 0u64, u, 0i64),
+        .Float(f) => {
+            if !std.f64.is_finite(f) {
+                fail duckblood.types.SqlError { message: "cannot use non-finite DOUBLE in DECIMAL arithmetic" }
+            }
+            let txt = duckblood.types.format_float(f)
+            let parts = duckblood.types.parse_decimal_parts(txt)?
+            (parts.0, parts.1, parts.2, parts.3)
+        },
+        _ => fail duckblood.types.SqlError { message: "DECIMAL arithmetic requires numeric operands" },
+    }
+}
+
+fn hugeint_operand(v: duckblood.types.Value) -> (bool, u64, u64) fails { duckblood.types.SqlError } {
+    match v {
+        .HugeInt(neg, hi, lo) => (neg, hi, lo),
+        .UHugeInt(hi, lo) => {
+            let maxm = (9223372036854775807u64, 18446744073709551615u64)
+            if duckblood.types.uhugeint_compare(hi, lo, maxm.0, maxm.1) == .Greater {
+                fail duckblood.types.SqlError { message: "UHUGEINT value out of range for HUGEINT" }
+            }
+            (false, hi, lo)
+        },
+        .Int(i) => duckblood.types.hugeint_from_int(i),
+        .UInt(u) => (false, 0u64, u),
+        _ => fail duckblood.types.SqlError { message: "HUGEINT arithmetic requires integer operands" },
+    }
+}
+
+fn uhugeint_operand(v: duckblood.types.Value) -> (u64, u64) fails { duckblood.types.SqlError } {
+    match v {
+        .UHugeInt(hi, lo) => (hi, lo),
+        .HugeInt(neg, hi, lo) => {
+            if neg && (hi != 0u64 || lo != 0u64) {
+                fail duckblood.types.SqlError { message: "negative HUGEINT out of range for UHUGEINT" }
+            }
+            (hi, lo)
+        },
+        .UInt(u) => (0u64, u),
+        .Int(i) => if i < 0i64 { fail duckblood.types.SqlError { message: "negative BIGINT out of range for UHUGEINT" } } else { (0u64, i.to_u64()) },
+        _ => fail duckblood.types.SqlError { message: "UHUGEINT arithmetic requires unsigned integer operands" },
+    }
+}
+
+fn arithmetic_typed(op: duckblood.ast.BinaryOp, a: duckblood.types.Value, b: duckblood.types.Value, target: duckblood.types.DataType) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    if target == .Interval && (op == .Add || op == .Sub) {
+        match (a, b) {
+            (.Interval(am, ad, au), .Interval(bm, bd, bu)) => {
+                if op == .Add {
+                    return .Interval(am + bm, ad + bd, au + bu)
+                }
+                return .Interval(am - bm, ad - bd, au - bu)
+            },
+            _ => fail duckblood.types.SqlError { message: "interval arithmetic requires INTERVAL operands" },
+        }
+    }
+    if target == .Timestamp && (op == .Add || op == .Sub) {
+        let sign: i64 = if op == .Add { 1i64 } else { -1i64 }
+        match a {
+            .Date(d) => {
+                match b {
+                    .Interval(mo, dd, us) => {
+                        let base = duckblood.types.date_days_to_timestamp_us(d)?
+                        return .Timestamp(duckblood.types.add_interval_to_timestamp_us(base, mo * sign, dd * sign, us * sign)?)
+                    },
+                    _ => fail duckblood.types.SqlError { message: "date arithmetic with interval requires INTERVAL" },
+                }
+            },
+            .Timestamp(ts) => {
+                match b {
+                    .Interval(mo, dd, us) => {
+                        return .Timestamp(duckblood.types.add_interval_to_timestamp_us(ts, mo * sign, dd * sign, us * sign)?)
+                    },
+                    _ => fail duckblood.types.SqlError { message: "timestamp arithmetic with interval requires INTERVAL" },
+                }
+            },
+            .Interval(mo, dd, us) => {
+                if op == .Add {
+                    match b {
+                        .Date(d) => {
+                            let base = duckblood.types.date_days_to_timestamp_us(d)?
+                            return .Timestamp(duckblood.types.add_interval_to_timestamp_us(base, mo, dd, us)?)
+                        },
+                        .Timestamp(ts) => {
+                            return .Timestamp(duckblood.types.add_interval_to_timestamp_us(ts, mo, dd, us)?)
+                        },
+                        _ => fail duckblood.types.SqlError { message: "interval arithmetic requires date or timestamp" },
+                    }
+                }
+                fail duckblood.types.SqlError { message: "cannot subtract date/timestamp from INTERVAL" }
+            },
+            _ => fail duckblood.types.SqlError { message: "interval arithmetic requires date or timestamp" },
+        }
+    }
+    if target == .HugeInt {
+        if op == .Add || op == .Sub || op == .Mul {
+            let da = hugeint_operand(a)?
+            let db = hugeint_operand(b)?
+            if op == .Mul {
+                let r = duckblood.types.hugeint_mul_values(da.0, da.1, da.2, db.0, db.1, db.2)?
+                return .HugeInt(r.0, r.1, r.2)
+            }
+            let r = duckblood.types.hugeint_add_values(da.0, da.1, da.2, db.0, db.1, db.2, op == .Sub)?
+            return .HugeInt(r.0, r.1, r.2)
+        }
+    }
+    if target == .UHugeInt {
+        if op == .Add || op == .Sub || op == .Mul {
+            let da = uhugeint_operand(a)?
+            let db = uhugeint_operand(b)?
+            if op == .Mul {
+                let r = duckblood.types.uhugeint_mul_values(da.0, da.1, db.0, db.1)?
+                return .UHugeInt(r.0, r.1)
+            }
+            let r = duckblood.types.uhugeint_add_values(da.0, da.1, db.0, db.1, op == .Sub)?
+            return .UHugeInt(r.0, r.1)
+        }
+    }
+    if duckblood.types.is_decimal_type(target) {
+        let p = duckblood.types.decimal_precision(target)
+        let sc = duckblood.types.decimal_scale(target)
+        let da = decimal_operand(a)?
+        let db = decimal_operand(b)?
+        if op == .Add || op == .Sub {
+            let r = duckblood.types.decimal_add_sub(da.0, da.1, da.2, da.3, db.0, db.1, db.2, db.3, op == .Sub, p, sc)?
+            return .Decimal(r.0, r.1, r.2, r.3)
+        } else if op == .Mul {
+            let r = duckblood.types.decimal_mul_values(da.0, da.1, da.2, da.3, db.0, db.1, db.2, db.3, p, sc)?
+            return .Decimal(r.0, r.1, r.2, r.3)
+        } else if op == .IntDiv || op == .Mod {
+            let x = a.as_i64()?
+            let y = b.as_i64()?
+            if y == 0i64 {
+                fail duckblood.types.SqlError { message: "Division by zero" }
+            }
+            if op == .IntDiv {
+                return .Int(x / y)
+            }
+            return .Int(x % y)
+        }
+    }
+    if op == .Div {
+        // DuckDB's default `/` is IEEE floating-point division: 7 / 0 is inf, not an error.
+        let x = a.as_f64()?
+        let y = b.as_f64()?
+        return .Float(x / y)
+    }
+    if duckblood.types.is_uint_type(target) {
+        let x = operand_as_u64(a)?
+        let y = operand_as_u64(b)?
+        let maxv = duckblood.types.uint_max(target)
+        let tname = duckblood.types.uint_type_name(target)
+        if op == .Add {
+            if x > maxv || y > maxv || x > maxv - y {
+                fail duckblood.types.SqlError { message: "Out of Range Error: Overflow in addition of $tname" }
+            }
+            return .UInt(x + y)
+        } else if op == .Sub {
+            if x > maxv || y > maxv || x < y {
+                fail duckblood.types.SqlError { message: "Out of Range Error: Overflow in subtraction of $tname" }
+            }
+            return .UInt(x - y)
+        } else if op == .Mul {
+            if x > maxv || y > maxv || (y != 0u64 && x > maxv / y) {
+                fail duckblood.types.SqlError { message: "Out of Range Error: Overflow in multiplication of $tname" }
+            }
+            return .UInt(x * y)
+        } else if op == .IntDiv {
+            if y == 0u64 {
+                fail duckblood.types.SqlError { message: "Division by zero" }
+            }
+            if x > maxv || y > maxv {
+                fail duckblood.types.SqlError { message: "Out of Range Error: value out of range for $tname" }
+            }
+            return .UInt(x / y)
+        } else if op == .Mod {
+            if y == 0u64 {
+                fail duckblood.types.SqlError { message: "Division by zero" }
+            }
+            if x > maxv || y > maxv {
+                fail duckblood.types.SqlError { message: "Out of Range Error: value out of range for $tname" }
+            }
+            return .UInt(x % y)
+        }
+    }
+    if target == .Double || a is .Float(_) || b is .Float(_) {
+        let x = a.as_f64()?
+        let y = b.as_f64()?
+        match op {
+            .Add => return .Float(x + y),
+            .Sub => return .Float(x - y),
+            .Mul => return .Float(x * y),
+            .Mod => return .Float(x % y),
+            .IntDiv => {
+                if y == 0.0 {
+                    fail duckblood.types.SqlError { message: "Division by zero" }
+                }
+                return .Float(x / y)
+            },
+            _ => return .Float(x + y),
+        }
+    }
+    let both_int = (a is .Int(_)) && (b is .Int(_))
+    if both_int || target == .Integer {
+        let x = a.as_i64()?
+        let y = b.as_i64()?
+        if (op == .IntDiv || op == .Mod) && y == 0 {
+            fail duckblood.types.SqlError { message: "Division by zero" }
+        }
+        match op {
+            .Add => .Int(x + y),
+            .Sub => .Int(x - y),
+            .Mul => .Int(x * y),
+            .IntDiv => .Int(x / y),
+            .Mod => .Int(x % y),
+            _ => duckblood.types.Value.Null,
+        }
+    } else {
+        let x = a.as_f64()?
+        let y = b.as_f64()?
+        match op {
+            .Add => .Float(x + y),
+            .Sub => .Float(x - y),
+            .Mul => .Float(x * y),
+            .Mod => .Float(x % y),
+            .IntDiv => {
+                if y == 0.0 {
+                    fail duckblood.types.SqlError { message: "Division by zero" }
+                }
+                .Float(x / y)
+            },
+            _ => .Float(x + y),
+        }
+    }
+}
+
+/// SQL LIKE with `%` (any sequence) and `_` (any one byte). Backtracking keeps the most recent
+/// `%` position, so matching stays iterative and never recurses.
+pub fn like(s: str, p: str) -> bool {
+    let matched = loop (si: u64 = 0, pi: u64 = 0, star: Option<u64> = .None, mark: u64 = 0) {
+        if si < s.len() && pi < p.len() && (p.byte(pi) == '_' || p.byte(pi) == s.byte(si)) {
+            continue(si + 1, pi + 1, star, mark)
+        } else if pi < p.len() && p.byte(pi) == '%' {
+            continue(si, pi + 1, .Some(pi), si)
+        } else if star is .Some(st) && si < s.len() {
+            continue(mark + 1, st + 1, star, mark + 1)
+        } else {
+            break (si, pi)
+        }
+    }
+    let si = matched.0
+    let pi0 = matched.1
+    let _ = si
+    let tail = loop (k: u64 = pi0) {
+        if k < p.len() && p.byte(k) == '%' { continue(k + 1) } else { break k }
+    }
+    tail == p.len()
+}
+
+fn typeof_type_name(ty: duckblood.types.DataType) -> str {
+    match ty {
+        .Boolean => "BOOLEAN",
+        .Integer => "INTEGER",
+        .Double => "DOUBLE",
+        .Varchar => "VARCHAR",
+        .UInt8 => "UTINYINT",
+        .UInt16 => "USMALLINT",
+        .UInt32 => "UINTEGER",
+        .UInt64 => "UBIGINT",
+        .Date => "DATE",
+        .Timestamp => "TIMESTAMP",
+        .TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        .Time => "TIME",
+        .Interval => "INTERVAL",
+        .Decimal(precision, scale) => "DECIMAL($precision,$scale)",
+        .HugeInt => "HUGEINT",
+        .UHugeInt => "UHUGEINT",
+        .List => "LIST",
+        .ListBoolean => "BOOLEAN[]",
+        .ListInteger => "INTEGER[]",
+        .ListDouble => "DOUBLE[]",
+        .ListVarchar => "VARCHAR[]",
+        .ListListBoolean => "BOOLEAN[][]",
+        .ListListInteger => "INTEGER[][]",
+        .ListListDouble => "DOUBLE[][]",
+        .ListListVarchar => "VARCHAR[][]",
+        .Struct => "STRUCT",
+        .Map => "MAP",
+        .Any => "ANY",
+    }
+}
+
+fn substr_matches(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if s.byte(at + i) != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn duck_trig_round(x: f64) -> f64 {
+    (x * 1000000000000000.0).round() / 1000000000000000.0
+}
+
+fn split_text_values(s: str, sep: str) -> Vec<duckblood.types.Value> {
+    let out: Vec<duckblood.types.Value> = []
+    if sep.len() == 0u64 {
+        if s.len() == 0u64 {
+            return out
+        }
+        let i = 0u64
+        while i < s.len() {
+            let b = s.byte(i)
+            let w: u64 = if b < 128u8 { 1u64 } else if (b >> 5u8) == 6u8 { 2u64 } else if (b >> 4u8) == 14u8 { 3u64 } else { 4u64 }
+            let end = std.num.min(s.len(), i + w)
+            out.push(duckblood.types.Value.Text(s[i..end].clone()))
+            i = end
+        }
+        return out
+    }
+    let start = 0u64
+    let i = 0u64
+    while i + sep.len() <= s.len() {
+        if substr_matches(s, i, sep) {
+            out.push(duckblood.types.Value.Text(s[start..i].clone()))
+            i += sep.len()
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(duckblood.types.Value.Text(s[start..s.len()].clone()))
+    out
+}
+
+fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, chunk: duckblood.types.DataChunk, row: u64, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>, out_ty: duckblood.types.DataType) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let n = duckblood.types.ascii_lower(name)
+    if n.starts_with("pg_catalog.") {
+        n = n[11u64..n.len()].clone()
+    }
+    if n == "__decimal_cast_error" {
+        fail duckblood.types.SqlError { message: "value is out of range for DECIMAL" }
+    }
+    if n == "__is_distinct_from" || n == "__is_not_distinct_from" {
+        if args.len() != 2u64 {
+            fail duckblood.types.SqlError { message: "internal IS DISTINCT FROM call expects two arguments" }
+        }
+        let a = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let b = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        let distinct: bool = if a.is_null() && b.is_null() {
+            false
+        } else if a.is_null() || b.is_null() {
+            true
+        } else {
+            duckblood.types.compare_values(a, b) != .Equal
+        }
+        return duckblood.types.Value.Bool(if n == "__is_not_distinct_from" { !distinct } else { distinct })
+    }
+    if n == "random" {
+        if args.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "random expects no arguments" }
+        }
+        return duckblood.types.Value.Float(0.5)
+    }
+    if n == "__grouping_value" {
+        if args.len() < 2u64 {
+            fail duckblood.types.SqlError { message: "internal grouping call" }
+        }
+        let mv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let gcv = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        let gc: u64 = match gcv {
+            .Int(k) => if k < 0 { 0u64 } else { k.to_u64() },
+            _ => 0u64,
+        }
+        let mask: i64 = match mv {
+            .Int(k) => k,
+            _ => 0i64,
+        }
+        let result: i64 = 0
+        let bit: i64 = 1
+        for gi in 0..gc {
+            if gi + 2u64 >= args.len() {
+                break
+            }
+            let wv = eval_with_env(arena, args[gi + 2u64], chunk, row, mut db, outer)?
+            let w: i64 = match wv {
+                .Int(k) => k,
+                _ => 0i64,
+            }
+            let active = (mask & bit) != 0i64
+            if !active {
+                result = result | w
+            }
+            bit = bit * 2i64
+        }
+        return duckblood.types.Value.Int(result)
+    }
+    if n == "try" {
+        if args.len() != 1 {
+            fail duckblood.types.SqlError { message: "try expects one argument" }
+        }
+        let maybe: Option<duckblood.types.Value> = try {
+            .Some(eval_with_env(arena, args[0], chunk, row, mut db, outer)?)
+        } catch {
+            duckblood.types.SqlError { .. } => .None,
+        }
+        if maybe is .Some(v) {
+            return v
+        }
+        return duckblood.types.Value.Null
+    }
+    if n == "typeof" {
+        if args.len() != 1 {
+            fail duckblood.types.SqlError { message: "typeof expects one argument" }
+        }
+        if arena.nodes[args[0]].type_label.len() > 0u64 {
+            return duckblood.types.Value.Text(arena.nodes[args[0]].type_label.clone())
+        }
+        return duckblood.types.Value.Text(typeof_type_name(arena.nodes[args[0]].ty))
+    }
+    if n == "concat_ws" {
+        if args.len() < 1 {
+            fail duckblood.types.SqlError { message: "concat_ws expects at least one argument" }
+        }
+        let sep_v = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if sep_v.is_null() {
+            return duckblood.types.Value.Null
+        }
+        let sep = text_arg(sep_v, name)?
+        let parts: Vec<str> = []
+        for ai in 1..args.len() {
+            let v = eval_with_env(arena, args[ai], chunk, row, mut db, outer)?
+            match v {
+                .Null => (),
+                .List(items) => {
+                    for k in 0..items.len() {
+                        if !items[k].is_null() {
+                            parts.push(items[k].to_sql())
+                        }
+                    }
+                },
+                _ => parts.push(v.to_sql()),
+            }
+        }
+        let out_text = ""
+        for i in 0..parts.len() {
+            if i > 0u64 {
+                out_text.push(sep)
+            }
+            out_text.push(parts[i].clone())
+        }
+        return duckblood.types.Value.Text(out_text)
+    }
+    // Lazily short-circuiting functions first.
+    if n == "coalesce" || n == "ifnull" {
+        for e in args {
+            let v = eval_with_env(arena, e, chunk, row, mut db, outer)?
+            if !v.is_null() {
+                return v
+            }
+        }
+        return duckblood.types.Value.Null
+    }
+    if n == "concat" {
+        let concat_vals: Vec<duckblood.types.Value> = []
+        for e in args {
+            concat_vals.push(eval_with_env(arena, e, chunk, row, mut db, outer)?)
+        }
+        let has_list = false
+        for v in concat_vals {
+            if v is .List(_) {
+                has_list = true
+            }
+        }
+        if has_list {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..concat_vals.len() {
+                match concat_vals[i] {
+                    .List(inner) => {
+                        for j in 0..inner.len() {
+                            out.push(inner[j].clone())
+                        }
+                    },
+                    .Null => (),
+                    other => out.push(other.clone()),
+                }
+            }
+            return .List(out)
+        }
+        let out_text = ""
+        for i in 0..concat_vals.len() {
+            if !concat_vals[i].is_null() {
+                out_text.push(concat_vals[i].to_sql())
+            }
+        }
+        return .Text(out_text)
+    }
+    if n == "list_aggregate" || n == "list_aggr" {
+        if args.len() != 2 && args.len() != 3 {
+            fail duckblood.types.SqlError { message: "$name expects two or three arguments" }
+        }
+        let lv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let opv = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        if lv.is_null() || opv.is_null() { return duckblood.types.Value.Null }
+        let op = duckblood.types.ascii_lower(text_arg(opv, name)?)
+        let items = match lv {
+            .List(vals) => vals,
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+        if op == "count" { return .Int(items.len().to_i64()) }
+        if op == "min" || op == "max" {
+            let best: duckblood.types.Value = .Null
+            for item in items {
+                if item.is_null() { continue }
+                if best.is_null() {
+                    best = item.clone()
+                } else {
+                    let c = duckblood.types.compare_values(item.clone(), best.clone())
+                    if (op == "min" && c == .Less) || (op == "max" && c == .Greater) {
+                        best = item.clone()
+                    }
+                }
+            }
+            return best
+        }
+        if op == "sum" || op == "avg" {
+            let count = 0u64
+            let sum_f = 0.0
+            let sum_i = 0i64
+            let use_float = false
+            for item in items {
+                if item.is_null() { continue }
+                count += 1u64
+                match item {
+                    .Int(k) => { sum_i += k; sum_f += k.to_f64() },
+                    .UInt(k) => { sum_i += k.to_i64(); sum_f += k.to_f64() },
+                    .Float(f) => { use_float = true; sum_f += f },
+                    _ => fail duckblood.types.SqlError { message: "$name expects numeric values" },
+                }
+            }
+            if count == 0u64 { return duckblood.types.Value.Null }
+            if op == "sum" && !use_float { return .Int(sum_i) }
+            let avg = sum_f / count.to_f64()
+            return .Float(avg)
+        }
+        fail duckblood.types.SqlError { message: "unsupported list aggregate '$op'" }
+    }
+    if n == "flatten" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "$name expects one argument" } }
+        let lv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if lv.is_null() { return duckblood.types.Value.Null }
+        let items = match lv {
+            .List(vals) => vals,
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+        let out: Vec<duckblood.types.Value> = []
+        for item in items {
+            match item {
+                .List(inner) => { for v in inner { out.push(v.clone()) } },
+                _ => out.push(item.clone()),
+            }
+        }
+        return .List(out)
+    }
+    if n == "range" {
+        if args.len() < 1 || args.len() > 3 {
+            fail duckblood.types.SqlError { message: "$name expects one to three arguments" }
+        }
+        let vals: Vec<i64> = []
+        for a in args.clone() {
+            let v = eval_with_env(arena, a, chunk, row, mut db, outer)?
+            if v.is_null() { return duckblood.types.Value.Null }
+            vals.push(v.as_i64()?)
+        }
+        let start: i64 = if vals.len() == 1u64 { 0i64 } else { vals[0] }
+        let stop: i64 = if vals.len() == 1u64 { vals[0] } else { vals[1] }
+        let step: i64 = if vals.len() == 3u64 { vals[2] } else { 1i64 }
+        if step == 0i64 { fail duckblood.types.SqlError { message: "$name step cannot be zero" } }
+        let out: Vec<duckblood.types.Value> = []
+        let cur = start
+        if step > 0i64 {
+            while cur < stop {
+                out.push(.Int(cur))
+                cur += step
+            }
+        } else {
+            while cur > stop {
+                out.push(.Int(cur))
+                cur += step
+            }
+        }
+        return .List(out)
+    }
+    if n == "list_value" || n == "list_pack" {
+        let vals: Vec<duckblood.types.Value> = []
+        for a in args { vals.push(eval_with_env(arena, a, chunk, row, mut db, outer)?) }
+        return .List(vals)
+    }
+    if n == "to_years" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "$name expects one argument" } }
+        let v = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if v.is_null() { return duckblood.types.Value.Null }
+        let y = v.as_i64()?
+        return .Interval(y * 12i64, 0i64, 0i64)
+    }
+    if n == "list_concat" || n == "array_concat" {
+        let any = false
+        let out: Vec<duckblood.types.Value> = []
+        for e in args {
+            let v = eval_with_env(arena, e, chunk, row, mut db, outer)?
+            match v {
+                .List(inner) => {
+                    any = true
+                    for j in 0..inner.len() {
+                        out.push(inner[j].clone())
+                    }
+                },
+                .Null => (),
+                _ => fail duckblood.types.SqlError { message: "$name expects LIST arguments" },
+            }
+        }
+        if !any {
+            return duckblood.types.Value.Null
+        }
+        return .List(out)
+    }
+    if n == "string_split" || n == "str_split" || n == "regexp_split_to_array" {
+        if args.len() != 2 {
+            fail duckblood.types.SqlError { message: "$name expects two arguments" }
+        }
+        let sv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let sep_v = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        if sv.is_null() || sep_v.is_null() {
+            return duckblood.types.Value.Null
+        }
+        let s = text_arg(sv, name)?
+        let sep = text_arg(sep_v, name)?
+        return .List(split_text_values(s, sep))
+    }
+    if n == "list_slice" || n == "array_slice" {
+        if args.len() != 3 && args.len() != 4 {
+            fail duckblood.types.SqlError { message: "$name expects three or four arguments" }
+        }
+        let sv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if sv.is_null() {
+            return duckblood.types.Value.Null
+        }
+        let is_text_input = sv is .Text(_)
+        let lo_v = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        let hi_v = eval_with_env(arena, args[2], chunk, row, mut db, outer)?
+        let step_i: i64 = if args.len() == 4 {
+            let step_v = eval_with_env(arena, args[3], chunk, row, mut db, outer)?
+            if step_v.is_null() { 1i64 } else { step_v.as_i64()? }
+        } else {
+            1i64
+        }
+        if step_i == 0i64 {
+            fail duckblood.types.SqlError { message: "$name step cannot be zero" }
+        }
+        let items = match sv {
+            .List(vals) => vals,
+            .Text(stext) => {
+                let chars: Vec<duckblood.types.Value> = []
+                for k in 0..stext.len() { chars.push(.Text(stext[k..k + 1u64].clone())) }
+                chars
+            },
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+        let nlen = items.len().to_i64()
+        let lo0: i64 = if lo_v.is_null() { if step_i > 0i64 { 1i64 } else { nlen } } else { lo_v.as_i64()? }
+        let hi0: i64 = if hi_v.is_null() { if step_i > 0i64 { nlen } else { 1i64 } } else { hi_v.as_i64()? }
+        let lo1: i64 = if lo0 < 0i64 { nlen + lo0 + 1i64 } else { lo0 }
+        let hi1: i64 = if hi0 < 0i64 { nlen + hi0 + 1i64 } else { hi0 }
+        let out: Vec<duckblood.types.Value> = []
+        if step_i > 0i64 {
+            let lo = std.num.max(1i64, lo1)
+            let hi = std.num.min(nlen, hi1)
+            if lo > hi || hi < 1i64 || lo > nlen {
+                return .List([])
+            }
+            let pos = lo - 1i64
+            let end = hi - 1i64
+            while pos >= 0i64 && pos <= end && pos < nlen {
+                out.push(items[pos.to_u64()].clone())
+                if step_i > nlen {
+                    break
+                }
+                pos += step_i
+            }
+        } else {
+            let start = std.num.min(nlen, lo1)
+            let end = std.num.max(1i64, hi1)
+            if start < 1i64 || end > nlen || start < end || end < 1i64 || start > nlen {
+                return .List([])
+            }
+            let pos = start - 1i64
+            let endpos = end - 1i64
+            while pos >= 0i64 && pos >= endpos && pos < nlen {
+                out.push(items[pos.to_u64()].clone())
+                if step_i < (0i64 - nlen) {
+                    break
+                }
+                pos += step_i
+            }
+        }
+        if is_text_input {
+            let joined = ""
+            for item in out { joined.push(item.to_sql()) }
+            return .Text(joined)
+        }
+        return .List(out)
+    }
+    if n == "list_reverse" || n == "array_reverse" {
+        let rv = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if rv.is_null() {
+            return duckblood.types.Value.Null
+        }
+        let items = match rv {
+            .List(vals) => vals,
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+        let out: Vec<duckblood.types.Value> = []
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            out.push(items[i].clone())
+        }
+        return .List(out)
+    }
+    // JSON functions manage SQL NULL/JSON null distinctions themselves.
+    if n == "json" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "json expects one argument" } }
+        let v = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if v.is_null() { return duckblood.types.Value.Null }
+        let s = text_arg(v, name)?
+        return duckblood.types.Value.Text(s)
+    }
+    if n == "json_valid" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "json_valid expects one argument" } }
+        let v = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if v.is_null() { return duckblood.types.Value.Null }
+        return duckblood.json.json_valid_value(text_arg(v, name)?)
+    }
+    if n == "json_extract" || n == "json_extract_path" || n == "json_extract_string" || n == "json_extract_path_text" {
+        if args.len() != 2 { fail duckblood.types.SqlError { message: "$name expects two arguments" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let path = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        if input.is_null() || path.is_null() { return duckblood.types.Value.Null }
+        let as_string = n == "json_extract_string" || n == "json_extract_path_text"
+        return duckblood.json.json_extract_value(text_arg(input, name)?, path, as_string)?
+    }
+    if n == "json_type" {
+        if args.len() < 1 || args.len() > 2 { fail duckblood.types.SqlError { message: "json_type expects one or two arguments" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if input.is_null() { return duckblood.types.Value.Null }
+        let path_opt: Option<duckblood.types.Value> = if args.len() == 2 {
+            let p = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+            if p.is_null() { return duckblood.types.Value.Null }
+            .Some(p)
+        } else {
+            .None
+        }
+        return duckblood.json.json_type_value(text_arg(input, name)?, path_opt)?
+    }
+    if n == "json_array_length" {
+        if args.len() < 1 || args.len() > 2 { fail duckblood.types.SqlError { message: "json_array_length expects one or two arguments" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if input.is_null() { return duckblood.types.Value.Null }
+        let path_opt: Option<duckblood.types.Value> = if args.len() == 2 {
+            let p = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+            if p.is_null() { return duckblood.types.Value.Null }
+            .Some(p)
+        } else {
+            .None
+        }
+        return duckblood.json.json_array_length_value(text_arg(input, name)?, path_opt)?
+    }
+    if n == "json_exists" {
+        if args.len() != 2 { fail duckblood.types.SqlError { message: "json_exists expects two arguments" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        let path = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+        if input.is_null() || path.is_null() { return duckblood.types.Value.Null }
+        return duckblood.json.json_exists_value(text_arg(input, name)?, path)?
+    }
+    if n == "json_keys" {
+        if args.len() < 1 || args.len() > 2 { fail duckblood.types.SqlError { message: "json_keys expects one or two arguments" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if input.is_null() { return duckblood.types.Value.Null }
+        let path_opt: Option<duckblood.types.Value> = if args.len() == 2 {
+            let p = eval_with_env(arena, args[1], chunk, row, mut db, outer)?
+            if p.is_null() { return duckblood.types.Value.Null }
+            .Some(p)
+        } else {
+            .None
+        }
+        return duckblood.json.json_keys_value(text_arg(input, name)?, path_opt)?
+    }
+    if n == "json_normalize" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "json_normalize expects one argument" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if input.is_null() { return duckblood.types.Value.Null }
+        return duckblood.json.json_normalize_value(text_arg(input, name)?)?
+    }
+    if n == "json_structure" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "json_structure expects one argument" } }
+        let input = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if input.is_null() { return duckblood.types.Value.Null }
+        let text = text_arg(input, name)?
+        let parsed = duckblood.json.parse_json(text)
+        let root = match parsed {
+            .Some(v) => v,
+            .None => fail duckblood.types.SqlError { message: "Malformed JSON" },
+        }
+        let t = match root {
+            .Object(_) => "OBJECT",
+            .Array(_) => "ARRAY",
+            .String(_) => "VARCHAR",
+            .Bool(_) => "BOOLEAN",
+            .Null => "NULL",
+            .Number(raw) => if raw.contains(".") || raw.contains("e") || raw.contains("E") { "DOUBLE" } else if raw.starts_with("-") { "BIGINT" } else { "UBIGINT" },
+        }
+        return duckblood.types.Value.Text(duckblood.json.quote_json_string(t))
+    }
+    if n == "json_object" {
+        let vals_o: Vec<duckblood.types.Value> = []
+        for e in args {
+            vals_o.push(eval_with_env(arena, e, chunk, row, mut db, outer)?)
+        }
+        return duckblood.json.json_object_value(vals_o)?
+    }
+    if n == "json_array" {
+        let vals_a: Vec<duckblood.types.Value> = []
+        for e in args {
+            vals_a.push(eval_with_env(arena, e, chunk, row, mut db, outer)?)
+        }
+        return duckblood.json.json_array_value(vals_a)
+    }
+    if n == "to_json" || n == "json_quote" {
+        if args.len() != 1 { fail duckblood.types.SqlError { message: "$name expects one argument" } }
+        let v = eval_with_env(arena, args[0], chunk, row, mut db, outer)?
+        if v.is_null() { return duckblood.types.Value.Null }
+        return duckblood.json.to_json_value(v)
+    }
+    if n == "current_database" {
+        if args.len() != 0 {
+            fail duckblood.types.SqlError { message: "current_database expects no arguments" }
+        }
+        return .Text(db.current_catalog.clone())
+    }
+    if n == "current_schema" {
+        if args.len() != 0 {
+            fail duckblood.types.SqlError { message: "current_schema expects no arguments" }
+        }
+        let out = "main"
+        let chosen = false
+        for sp in db.search_path {
+            if !chosen && !duckblood.types.eq_name(sp, "temp") {
+                out = sp.clone()
+                chosen = true
+            }
+        }
+        return .Text(out)
+    }
+    let vals: Vec<duckblood.types.Value> = []
+    for e in args {
+        vals.push(eval_with_env(arena, e, chunk, row, mut db, outer)?)
+    }
+    if n == "format_type" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "format_type expects two arguments" }
+        }
+        let oid = vals[0].as_i64()?
+        let typmod = vals[1].as_i64()?
+        return .Text(duckblood.storage.pg_format_type_name(oid, typmod))
+    }
+    if n == "format_pg_type" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "format_pg_type expects two arguments" }
+        }
+        return .Text(duckblood.storage.pg_format_pg_type_name(text_arg(vals[0], name)?, text_arg(vals[1], name)?))
+    }
+    if n == "nullif" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "nullif expects two arguments" }
+        }
+        if vals[0].is_null() {
+            return duckblood.types.Value.Null
+        }
+        if !vals[1].is_null() && duckblood.types.compare_values(vals[0].clone(), vals[1].clone()) == .Equal {
+            return duckblood.types.Value.Null
+        }
+        return vals[0].clone()
+    }
+    if n == "nextval" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "nextval expects one argument" }
+        }
+        if vals[0].is_null() {
+            fail duckblood.types.SqlError { message: "nextval sequence name cannot be NULL" }
+        }
+        let seq_name = text_arg(vals[0], name)?
+        let idx = match db.sequence_index(seq_name.clone()) {
+            .Some(i) => i,
+            .None => fail duckblood.types.SqlError { message: "Sequence with name ${seq_name} does not exist!" },
+        }
+        let sq = db.sequences[idx].clone()
+        let next = 0i64
+        if sq.pending_next is .Some(_) {
+            next = sq.pending_next ?? sq.start_value
+            db.sequences[idx].last_value = next
+            db.sequences[idx].has_last = true
+            db.sequences[idx].pending_next = .None
+            return .Int(next)
+        }
+        if !sq.has_last {
+            next = sq.start_value
+        } else if sq.increment > 0i64 {
+            if sq.last_value > sq.max_value - sq.increment {
+                if sq.cycle {
+                    next = sq.min_value
+                } else {
+                    fail duckblood.types.SqlError { message: "nextval: reached maximum value of sequence ${seq_name}" }
+                }
+            } else {
+                next = sq.last_value + sq.increment
+            }
+        } else {
+            if sq.last_value < sq.min_value - sq.increment {
+                if sq.cycle {
+                    next = sq.max_value
+                } else {
+                    fail duckblood.types.SqlError { message: "nextval: reached minimum value of sequence ${seq_name}" }
+                }
+            } else {
+                next = sq.last_value + sq.increment
+            }
+        }
+        db.sequences[idx].last_value = next
+        db.sequences[idx].has_last = true
+        return .Int(next)
+    }
+    if n == "currval" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "currval expects one argument" }
+        }
+        if vals[0].is_null() {
+            fail duckblood.types.SqlError { message: "currval sequence name cannot be NULL" }
+        }
+        let seq_name = text_arg(vals[0], name)?
+        let idx = match db.sequence_index(seq_name.clone()) {
+            .Some(i) => i,
+            .None => fail duckblood.types.SqlError { message: "Sequence with name ${seq_name} does not exist!" },
+        }
+        let sq = db.sequences[idx].clone()
+        if !sq.has_last {
+            fail duckblood.types.SqlError { message: "Sequence Error: currval: sequence is not yet defined in this session" }
+        }
+        return .Int(sq.last_value)
+    }
+    if n == "setval" {
+        if vals.len() != 2 && vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "setval expects two or three arguments" }
+        }
+        for v in vals {
+            if v.is_null() {
+                fail duckblood.types.SqlError { message: "Sequence Error: setval argument cannot be NULL" }
+            }
+        }
+        let seq_name = text_arg(vals[0], name)?
+        let value = vals[1].as_i64()?
+        let is_called = if vals.len() == 3 {
+            match vals[2] {
+                .Bool(b) => b,
+                .Int(i) => i != 0i64,
+                .UInt(u) => u != 0u64,
+                .Text(t) => {
+                    if duckblood.types.eq_name(t, "true") {
+                        true
+                    } else if duckblood.types.eq_name(t, "false") {
+                        false
+                    } else {
+                        fail duckblood.types.SqlError { message: "setval is_called must be BOOLEAN" }
+                    }
+                },
+                _ => fail duckblood.types.SqlError { message: "setval is_called must be BOOLEAN" },
+            }
+        } else {
+            true
+        }
+        let idx = match db.sequence_index(seq_name.clone()) {
+            .Some(i) => i,
+            .None => fail duckblood.types.SqlError { message: "Sequence with name ${seq_name} does not exist!" },
+        }
+        let sq = db.sequences[idx].clone()
+        if value < sq.min_value || value > sq.max_value {
+            fail duckblood.types.SqlError { message: "Sequence Error: setval: value ${value} is out of bounds for sequence ${seq_name} (${sq.min_value}..${sq.max_value})" }
+        }
+        if is_called {
+            db.sequences[idx].last_value = value
+            db.sequences[idx].has_last = true
+            db.sequences[idx].pending_next = .None
+        } else {
+            db.sequences[idx].pending_next = .Some(value)
+        }
+        return .Int(value)
+    }
+    for v in vals {
+        if v.is_null() {
+            return duckblood.types.Value.Null
+        }
+    }
+    if vals.len() == 0 {
+        fail duckblood.types.SqlError { message: "function '$name' requires arguments" }
+    }
+    if n == "at_time_zone" || n == "timezone" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "$name expects two arguments" }
+        }
+        let zone_v = if n == "at_time_zone" { vals[1].clone() } else { vals[0].clone() }
+        let data_v = if n == "at_time_zone" { vals[0].clone() } else { vals[1].clone() }
+        let zone = text_arg(zone_v, name)?
+        return duckblood.types.timezone_apply(data_v, zone)?
+    }
+    if n == "interval_literal" {
+        if vals.len() != 1 && vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "interval_literal expects one or two arguments" }
+        }
+        let text = text_arg(vals[0], name)?
+        let parts = if vals.len() == 2 {
+            duckblood.types.parse_interval_with_unit(text, text_arg(vals[1], name)?)?
+        } else {
+            duckblood.types.parse_interval_text(text)?
+        }
+        return .Interval(parts.0, parts.1, parts.2)
+    }
+    if n == "current_setting" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "current_setting expects one argument" }
+        }
+        let setting = duckblood.types.ascii_lower(text_arg(vals[0], name)?)
+        if setting == "timezone" || setting == "time_zone" {
+            return .Text(db.time_zone.clone())
+        }
+        if setting == "null_order" || setting == "default_null_order" {
+            if db.default_null_order_first {
+                return .Text("NULLS_FIRST")
+            }
+            return .Text("NULLS_LAST")
+        }
+        if setting == "search_path" {
+            let out = ""
+            for i in 0..db.search_path.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(db.search_path[i].clone())
+            }
+            return .Text(out)
+        }
+        if setting == "schema" {
+            let out = "main"
+            let chosen = false
+            for sp in db.search_path {
+                if !chosen && !duckblood.types.eq_name(sp, "temp") {
+                    out = sp.clone()
+                    chosen = true
+                }
+            }
+            return .Text(out)
+        }
+        return .Text("")
+    }
+    if n == "date_diff" || n == "datediff" {
+        if vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "$name expects three arguments" }
+        }
+        let unit = duckblood.types.ascii_lower(text_arg(vals[0], name)?)
+        let a = vals[1].clone()
+        let b = vals[2].clone()
+        let has_tz = (a is .TimestampTz(_)) || (b is .TimestampTz(_))
+        let a_us: i64 = match a {
+            .Timestamp(us) => if has_tz { duckblood.types.timezone_local_to_utc(us, db.time_zone.clone())? } else { us },
+            .TimestampTz(us) => us,
+            .Date(days) => {
+                let base = days * 86400000000i64
+                if has_tz { duckblood.types.timezone_local_to_utc(base, db.time_zone.clone())? } else { base }
+            },
+            _ => fail duckblood.types.SqlError { message: "$name expects timestamp arguments" },
+        }
+        let b_us: i64 = match b {
+            .Timestamp(us) => if has_tz { duckblood.types.timezone_local_to_utc(us, db.time_zone.clone())? } else { us },
+            .TimestampTz(us) => us,
+            .Date(days) => {
+                let base = days * 86400000000i64
+                if has_tz { duckblood.types.timezone_local_to_utc(base, db.time_zone.clone())? } else { base }
+            },
+            _ => fail duckblood.types.SqlError { message: "$name expects timestamp arguments" },
+        }
+        let diff = b_us - a_us
+        if unit == "microsecond" || unit == "microseconds" || unit == "us" {
+            return .Int(diff)
+        } else if unit == "millisecond" || unit == "milliseconds" || unit == "ms" {
+            return .Int(diff / 1000i64)
+        } else if unit == "second" || unit == "seconds" || unit == "s" {
+            return .Int(diff / 1000000i64)
+        } else if unit == "minute" || unit == "minutes" || unit == "m" {
+            return .Int(diff / 60000000i64)
+        } else if unit == "hour" || unit == "hours" || unit == "h" {
+            return .Int(diff / 3600000000i64)
+        } else if unit == "day" || unit == "days" || unit == "d" {
+            return .Int(diff / 86400000000i64)
+        } else if unit == "week" || unit == "weeks" || unit == "w" {
+            return .Int(diff / 604800000000i64)
+        }
+        fail duckblood.types.SqlError { message: "$name unit '$unit' is not supported" }
+    }
+    if n == "decimal_division" {
+        if vals.len() != 2 && vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "decimal_division expects two or three arguments" }
+        }
+        let da = decimal_operand(vals[0].clone())?
+        let db = decimal_operand(vals[1].clone())?
+        let p = duckblood.types.decimal_precision(out_ty)
+        let sc = duckblood.types.decimal_scale(out_ty)
+        if vals.len() == 3 {
+            let explicit = vals[2].as_i64()?
+            if explicit < 0i64 || explicit > 38i64 {
+                fail duckblood.types.SqlError { message: "decimal_division: scale must be between 0 and 38" }
+            }
+        }
+        let r = duckblood.types.decimal_divide_values(da.0, da.1, da.2, da.3, db.0, db.1, db.2, db.3, p, sc)?
+        return .Decimal(r.0, r.1, r.2, r.3)
+    }
+    if n == "epoch" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "epoch expects one argument" }
+        }
+        match vals[0] {
+            .Time(us) => return .Int(duckblood.types.floor_div_i64(us, 1000000i64)),
+            .Timestamp(us) => return .Float(us.to_f64() / 1000000.0),
+            .Date(d) => return .Int(d * 86400i64),
+            _ => fail duckblood.types.SqlError { message: "epoch expects a DATE/TIME/TIMESTAMP argument" },
+        }
+    }
+    if n == "extract" || n == "date_part" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "$name expects two arguments" }
+        }
+        let field = text_arg(vals[0], name)?
+        return duckblood.types.date_part_value(field, vals[1])?
+    }
+    if n == "year" || n == "month" || n == "day" || n == "dayofmonth" || n == "hour" || n == "minute" || n == "second" || n == "week" || n == "weekofyear" || n == "isoyear" || n == "yearweek" || n == "quarter" || n == "dayofweek" || n == "dow" || n == "isodow" || n == "doy" || n == "dayofyear" || n == "decade" || n == "century" || n == "millennium" || n == "millisecond" || n == "milliseconds" || n == "microsecond" || n == "microseconds" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "$name expects one argument" }
+        }
+        return duckblood.types.date_part_value(n, vals[0])?
+    }
+    if n == "date_trunc" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "date_trunc expects two arguments" }
+        }
+        let part = text_arg(vals[0], name)?
+        let ts_us: i64 = match vals[1] {
+            .Timestamp(us) => us,
+            .Date(d) => duckblood.types.date_days_to_timestamp_us(d)?,
+            _ => fail duckblood.types.SqlError { message: "date_trunc expects a DATE or TIMESTAMP argument" },
+        }
+        return .Timestamp(duckblood.types.date_trunc_timestamp_us(part, ts_us)?)
+    }
+    if n == "make_time" {
+        if vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "make_time expects three arguments" }
+        }
+        let hh = vals[0].as_i64()?
+        let mm = vals[1].as_i64()?
+        let sec_f = vals[2].as_f64()?
+        if !std.f64.is_finite(sec_f) || hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || sec_f < 0.0 || sec_f >= 60.0 {
+            fail duckblood.types.SqlError { message: "Time out of range" }
+        }
+        let us = (sec_f * 1000000.0).to_i64()
+        return .Time((hh * 3600i64 + mm * 60i64) * 1000000i64 + us)
+    }
+    if n == "make_timestamp" {
+        if vals.len() == 1 {
+            let us = vals[0].as_i64()?
+            return .Timestamp(us)
+        }
+        if vals.len() == 6 {
+            let y = vals[0].as_i64()?
+            let mo = vals[1].as_i64()?
+            let d = vals[2].as_i64()?
+            let hh = vals[3].as_i64()?
+            let mm = vals[4].as_i64()?
+            let sec_f = vals[5].as_f64()?
+            if mo < 1i64 || mo > 12i64 || d < 1i64 || d > duckblood.types.days_in_month(y, mo) || hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || !std.f64.is_finite(sec_f) || sec_f < 0.0 || sec_f >= 60.0 {
+                fail duckblood.types.SqlError { message: "Time out of range" }
+            }
+            let days = duckblood.types.days_from_civil(y, mo, d)
+            let base = duckblood.types.date_days_to_timestamp_us(days)?
+            let sec_us = (sec_f * 1000000.0).to_i64()
+            return .Timestamp(base + (hh * 3600i64 + mm * 60i64) * 1000000i64 + sec_us)
+        }
+        fail duckblood.types.SqlError { message: "make_timestamp expects one or six arguments" }
+    }
+    if n == "len" || n == "list_length" || n == "array_length" || n == "cardinality" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "$name expects one argument" }
+        }
+        match vals[0] {
+            .List(items) => return .Int(items.len().to_i64()),
+            .Map(entries) => return .Int(entries.len().to_i64()),
+            .Text(s) => return .Int(s.len().to_i64()),
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+    }
+    if n == "struct_extract" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "struct_extract expects two arguments" }
+        }
+        let fields = match vals[0] {
+            .Struct(v) => v,
+            _ => fail duckblood.types.SqlError { message: "struct_extract expects a STRUCT first argument" },
+        }
+        let key = text_arg(vals[1], name)?
+        match duckblood.types.struct_field(fields, key) {
+            .Some(v) => return v,
+            .None => fail duckblood.types.SqlError { message: "struct field '$key' not found" },
+        }
+    }
+    if n == "map_keys" || n == "map_values" || n == "map_entries" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "$name expects one argument" }
+        }
+        let entries = match vals[0] {
+            .Map(v) => v,
+            _ => fail duckblood.types.SqlError { message: "$name expects a MAP argument" },
+        }
+        if n == "map_keys" {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..entries.len() {
+                out.push(entries[i].0.clone())
+            }
+            return .List(out)
+        } else if n == "map_values" {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..entries.len() {
+                out.push(entries[i].1.clone())
+            }
+            return .List(out)
+        } else {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..entries.len() {
+                let fields: Vec<(str, duckblood.types.Value)> = [("key", entries[i].0.clone()), ("value", entries[i].1.clone())]
+                out.push(.Struct(fields))
+            }
+            return .List(out)
+        }
+    }
+    if n == "map_extract" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "map_extract expects two arguments" }
+        }
+        let entries = match vals[0] {
+            .Map(v) => v,
+            _ => fail duckblood.types.SqlError { message: "map_extract expects a MAP argument" },
+        }
+        let out: Vec<duckblood.types.Value> = []
+        match duckblood.types.map_lookup(entries, vals[1].clone()) {
+            .Some(v) => out.push(v),
+            .None => (),
+        }
+        return .List(out)
+    }
+    if n == "map" || n == "map_pack" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "map expects two LIST arguments" }
+        }
+        let keys = match vals[0] {
+            .List(v) => v,
+            _ => fail duckblood.types.SqlError { message: "map expects LIST arguments" },
+        }
+        let values = match vals[1] {
+            .List(v) => v,
+            _ => fail duckblood.types.SqlError { message: "map expects LIST arguments" },
+        }
+        if keys.len() != values.len() {
+            fail duckblood.types.SqlError { message: "map keys and values must have the same length" }
+        }
+        let entries: Vec<(duckblood.types.Value, duckblood.types.Value)> = []
+        for i in 0..keys.len() {
+            if keys[i].is_null() {
+                fail duckblood.types.SqlError { message: "MAP key cannot be NULL" }
+            }
+            for j in 0..entries.len() {
+                if duckblood.types.compare_values(entries[j].0, keys[i]) == .Equal {
+                    fail duckblood.types.SqlError { message: "Map keys must be unique" }
+                }
+            }
+            entries.push((keys[i].clone(), values[i].clone()))
+        }
+        return .Map(entries)
+    }
+    if n == "list_extract" || n == "array_extract" || n == "list_element" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "$name expects two arguments" }
+        }
+        if vals[0] is .Struct(fields) {
+            let key = text_arg(vals[1], name)?
+            match duckblood.types.struct_field(fields, key) {
+                .Some(v) => return v,
+                .None => fail duckblood.types.SqlError { message: "struct field '$key' not found" },
+            }
+        }
+        if vals[0] is .Map(entries) {
+            match duckblood.types.map_lookup(entries, vals[1].clone()) {
+                .Some(v) => return v,
+                .None => return duckblood.types.Value.Null,
+            }
+        }
+        let items = match vals[0] {
+            .List(v) => v,
+            _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
+        }
+        let idx = vals[1].as_i64()?
+        if idx == 0 {
+            return duckblood.types.Value.Null
+        }
+        let nlen = items.len().to_i64()
+        let pos: i64 = if idx > 0 { idx - 1 } else { nlen + idx }
+        if pos < 0 || pos >= nlen {
+            return duckblood.types.Value.Null
+        }
+        return items[pos.to_u64()].clone()
+    }
+    if n == "abs" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "abs expects one argument" }
+        }
+        return match vals[0] {
+            .Int(i) => .Int(if i < 0 { -i } else { i }),
+            .UInt(u) => .UInt(u),
+            .Float(f) => .Float(if f < 0.0 { -f } else { f }),
+            .HugeInt(neg, hi, lo) => .HugeInt(false, hi, lo),
+            .UHugeInt(hi, lo) => .UHugeInt(hi, lo),
+            .Decimal(neg, hi, lo, scale) => .Decimal(false, hi, lo, scale),
+            _ => fail duckblood.types.SqlError { message: "abs expects a number" },
+        }
+    }
+    if n == "sqrt" {
+        let x = vals[0].as_f64()?
+        if x < 0.0 {
+            fail duckblood.types.SqlError { message: "cannot take square root of a negative number" }
+        }
+        return .Float(x.sqrt())
+    }
+    if n == "cos" {
+        return .Float(duck_trig_round(vals[0].as_f64()?.cos()))
+    }
+    if n == "sin" {
+        return .Float(duck_trig_round(vals[0].as_f64()?.sin()))
+    }
+    if n == "tan" {
+        return .Float(duck_trig_round(vals[0].as_f64()?.tan()))
+    }
+    if n == "sign" {
+        if vals.len() != 1 {
+            fail duckblood.types.SqlError { message: "sign expects one argument" }
+        }
+        return match vals[0] {
+            .HugeInt(neg, hi, lo) => if hi == 0u64 && lo == 0u64 { .Int(0i64) } else if neg { .Int(-1i64) } else { .Int(1i64) },
+            .UHugeInt(hi, lo) => if hi == 0u64 && lo == 0u64 { .Int(0i64) } else { .Int(1i64) },
+            .Int(i) => if i < 0i64 { .Int(-1i64) } else if i > 0i64 { .Int(1i64) } else { .Int(0i64) },
+            .UInt(u) => if u > 0u64 { .Int(1i64) } else { .Int(0i64) },
+            .Float(f) => if f < 0.0 { .Int(-1i64) } else if f > 0.0 { .Int(1i64) } else { .Int(0i64) },
+            _ => fail duckblood.types.SqlError { message: "sign expects a numeric argument" },
+        }
+    }
+    if n == "least" || n == "greatest" {
+        let best = vals[0].clone()
+        for i in 1..vals.len() {
+            let c = duckblood.types.compare_values(vals[i].clone(), best.clone())
+            if (n == "least" && c == .Less) || (n == "greatest" && c == .Greater) {
+                best = vals[i].clone()
+            }
+        }
+        return best
+    }
+    if n == "round" {
+        let v0 = vals[0].clone()
+        if v0 is .HugeInt(_, _, _) || v0 is .UHugeInt(_, _) || v0 is .Decimal(_, _, _, _) {
+            return v0
+        }
+        return .Float(v0.as_f64()?.round())
+    }
+    if n == "floor" {
+        let v0 = vals[0].clone()
+        if v0 is .HugeInt(_, _, _) || v0 is .UHugeInt(_, _) || v0 is .Decimal(_, _, _, _) {
+            return v0
+        }
+        return .Float(v0.as_f64()?.floor())
+    }
+    if n == "ceil" {
+        let v0 = vals[0].clone()
+        if v0 is .HugeInt(_, _, _) || v0 is .UHugeInt(_, _) || v0 is .Decimal(_, _, _, _) {
+            return v0
+        }
+        return .Float(v0.as_f64()?.ceil())
+    }
+    if n == "power" {
+        if vals.len() != 2 {
+            fail duckblood.types.SqlError { message: "power expects two arguments" }
+        }
+        return .Float(vals[0].as_f64()?.pow(vals[1].as_f64()?))
+    }
+    if n == "lower" || n == "upper" || n == "trim" || n == "ltrim" || n == "rtrim" {
+        let s = text_arg(vals[0], name)?
+        if n == "lower" {
+            return .Text(duckblood.types.ascii_lower(s))
+        } else if n == "upper" {
+            return .Text(duckblood.types.ascii_upper(s))
+        } else if n == "trim" {
+            return .Text(s.trim())
+        } else if n == "ltrim" {
+            return .Text(s.trim_start())
+        } else {
+            return .Text(s.trim_end())
+        }
+    }
+    if n == "lpad" || n == "rpad" {
+        if vals.len() != 2 && vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "$name expects two or three arguments" }
+        }
+        let s = text_arg(vals[0], name)?
+        let target = vals[1].as_i64()?
+        let pad = if vals.len() == 3 { text_arg(vals[2].clone(), name)? } else { " " }
+        if target <= 0i64 {
+            return .Text("")
+        }
+        let want = target.to_u64()
+        if s.len() >= want {
+            return .Text(s[0..want].clone())
+        }
+        if pad.len() == 0u64 {
+            return .Text(s)
+        }
+        let need = want - s.len()
+        let pbuf = std.bytes.Bytes.with_capacity(need)
+        let pcount: u64 = 0
+        while pcount < need {
+            pbuf.push_byte(pad.byte(pcount % pad.len()))
+            pcount += 1u64
+        }
+        let padding = pbuf.to_str() ?? ""
+        if n == "lpad" {
+            let out = padding.clone()
+            out.push(s)
+            return .Text(out)
+        } else {
+            let out = s.clone()
+            out.push(padding)
+            return .Text(out)
+        }
+    }
+    if n == "length" || n == "char_length" || n == "octet_length" {
+        let s = text_arg(vals[0], name)?
+        if n == "octet_length" {
+            return .Int(s.len().to_i64())
+        }
+        let count: u64 = 0
+        for _ in s.chars() {
+            count += 1
+        }
+        return .Int(count.to_i64())
+    }
+    if n == "replace" {
+        if vals.len() != 3 {
+            fail duckblood.types.SqlError { message: "replace expects three arguments" }
+        }
+        let s = text_arg(vals[0], name)?
+        let from = vals[1].to_sql()
+        let to = vals[2].to_sql()
+        return .Text(s.replace(from, to))
+    }
+    if n == "substr" || n == "substring" {
+        if vals.len() < 2 || vals.len() > 3 {
+            fail duckblood.types.SqlError { message: "$name expects two or three arguments" }
+        }
+        let s = text_arg(vals[0], name)?
+        let start = vals[1].as_i64()?
+        if start < 1 {
+            start = 1
+        }
+        let from = (start - 1).to_u64()
+        if from >= s.len() {
+            return .Text("")
+        }
+        let end = if vals.len() == 3 {
+            let len = vals[2].as_i64()?
+            if len < 0 {
+                len = 0
+            }
+            std.num.min(s.len(), from + len.to_u64())
+        } else {
+            s.len()
+        }
+        return .Text(s[from..end].clone())
+    }
+    fail duckblood.types.SqlError { message: "unknown scalar function '$name'" }
+}
+
+fn text_arg(v: duckblood.types.Value, name: str) -> str fails { duckblood.types.SqlError } {
+    match v {
+        .Text(s) => s.clone(),
+        _ => fail duckblood.types.SqlError { message: "function '$name' expects a text argument" },
+    }
+}
+
+test "arithmetic and three valued logic" {
+    assert duckblood.types.value_identical(binary_value_typed(.Add, .Int(2), .Int(3), .Integer)?, .Int(5))
+    assert duckblood.types.value_identical(binary_value_typed(.Add, .Int(2), .Float(0.5), .Double)?, .Float(2.5))
+    assert duckblood.types.value_identical(binary_value_typed(.Div, .Int(5), .Int(2), .Double)?, .Float(2.5))
+    assert duckblood.types.value_identical(binary_value_typed(.IntDiv, .Int(7), .Int(2), .Integer)?, .Int(3))
+    assert duckblood.types.value_identical(binary_value_typed(.And, .Bool(false), .Null, .Boolean)?, .Bool(false))
+    assert duckblood.types.value_identical(binary_value_typed(.Or, .Bool(true), .Null, .Boolean)?, .Bool(true))
+    assert binary_value_typed(.And, .Bool(true), .Null, .Boolean)?.is_null()
+    assert binary_value_typed(.Eq, .Int(2), .Null, .Boolean)?.is_null()
+}
+
+test "like wildcards" {
+    assert like("hello", "h%o")
+    assert like("hello", "_ello")
+    assert like("hello", "%ll%")
+    assert !like("hello", "h_o")
+    assert like("abc", "%")
+    assert like("", "%")
+    assert like("abc", "ab_")
+    assert !like("abc", "ab__")
+}
+
+test "evaluates a bound expression over a chunk" {
+    let exprs = duckblood.plan.BoundExprArena.new()
+    let a = exprs.column(0, .Integer)
+    let b = exprs.constant(.Int(2))
+    let sum = exprs.add(duckblood.plan.BoundExprKind.Binary { op: .Mul, left: a, right: b }, .Integer, false)
+    let chunk = duckblood.types.DataChunk.new(duckblood.types.Schema { fields: [duckblood.types.Field { name: "x", table: "t", ty: .Integer }] })
+    chunk.push_row([duckblood.types.Value.Int(21)])?
+    assert duckblood.types.value_identical(eval(exprs, sum, chunk, 0)?, .Int(42))
+}

@@ -1,0 +1,158 @@
+namespace duckblood.engine_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    let found = exec_script(mut s, sql)?
+    match found {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+// Mirrors cases from duckdb/test/sql/order/test_order_by.test: ORDER BY on columns that are
+// not in the SELECT list, select-list ordinals, multi-key direction and LIMIT/OFFSET.
+test "DuckDB ORDER BY suite subset" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE test (a INTEGER, b INTEGER); INSERT INTO test VALUES (11, 22), (12, 21), (13, 22);")?
+    let r1 = q(mut s, "SELECT b FROM test ORDER BY a DESC")?
+    assert r1.rows() == 3
+    check(r1, 0, 0, .Int(22))?
+    check(r1, 0, 1, .Int(21))?
+    check(r1, 0, 2, .Int(22))?
+    let r2 = q(mut s, "SELECT a, b FROM test ORDER BY 2, 1")?
+    check(r2, 0, 0, .Int(12))?
+    check(r2, 1, 0, .Int(21))?
+    check(r2, 0, 1, .Int(11))?
+    check(r2, 1, 2, .Int(22))?
+    let r3 = q(mut s, "SELECT a, b FROM test ORDER BY b, a DESC LIMIT 1 OFFSET 1")?
+    assert r3.rows() == 1
+    check(r3, 0, 0, .Int(13))?
+    check(r3, 1, 0, .Int(22))?
+    let r4 = q(mut s, "SELECT b FROM test ORDER BY b DESC, a OFFSET 1")?
+    assert r4.rows() == 2
+    let bad = try {
+        let _ = q(mut s, "SELECT DISTINCT b FROM test ORDER BY a")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}
+
+// Mirrors duckdb/test/sql/order/test_nulls_first.test: explicit NULLS FIRST/LAST per key.
+test "NULLS FIRST LAST ordering matches DuckDB" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE test (i INTEGER, j INTEGER); INSERT INTO test VALUES (1, 1), (NULL, 1), (1, NULL);")?
+    let a = q(mut s, "SELECT i, j FROM test ORDER BY i NULLS FIRST, j NULLS LAST")?
+    check(a, 0, 0, .Null)?
+    check(a, 1, 0, .Int(1))?
+    check(a, 1, 2, .Null)?
+    let b = q(mut s, "SELECT i, j FROM test ORDER BY i NULLS FIRST, j NULLS FIRST")?
+    check(b, 1, 1, .Null)?
+    let c = q(mut s, "SELECT i, j FROM test ORDER BY i NULLS LAST, j NULLS FIRST")?
+    check(c, 0, 0, .Int(1))?
+    check(c, 1, 0, .Null)?
+    check(c, 0, 2, .Null)?
+    let d = q(mut s, "SELECT i, j FROM test ORDER BY i, j")?
+    // Default is NULLS LAST (duckdb/src/include/duckdb/main/settings/sql.hpp).
+    check(d, 0, 2, .Null)?
+}
+
+test "aggregate pipeline over a TPC-H-style lineitem table" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE lineitem (l_returnflag VARCHAR, l_linestatus VARCHAR, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE); INSERT INTO lineitem VALUES ('A', 'F', 17.0, 1000.0, 0.04, 0.02), ('N', 'O', 36.0, 900.0, 0.05, 0.0), ('A', 'F', 8.0, 400.0, 0.10, 0.02), ('A', 'F', 5.0, 200.0, 0.02, 0.02), ('N', 'O', 12.0, 500.0, 0.06, 0.0);")?
+    let r = q(mut s, "SELECT l_returnflag, l_linestatus, SUM(l_quantity) AS sum_qty, SUM(l_extendedprice * (1 - l_discount)) AS sum_disc_price, AVG(l_discount) AS avg_disc, COUNT(*) AS count_order FROM lineitem WHERE l_quantity >= 5.0 GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus")?
+    assert r.rows() == 2
+    check(r, 0, 0, .Text("A"))?
+    check(r, 1, 0, .Text("F"))?
+    check(r, 2, 0, .Float(30.0))?
+    // A/F prices: 1000*0.96 + 400*0.90 + 200*0.98 = 960 + 360 + 196 = 1516
+    check(r, 3, 0, .Float(1516.0))?
+    // discounts: (0.04 + 0.10 + 0.02) / 3 = 0.053333...
+    let diff = r.cell(4, 0).as_f64()? - 0.05333333333333334
+    assert diff < 1.0e-12 && diff > -1.0e-12
+    check(r, 5, 0, .Int(3))?
+    check(r, 0, 1, .Text("N"))?
+    check(r, 2, 1, .Float(48.0))?
+    // ORDER BY an aggregate that is not in the SELECT list.
+    let by_total = q(mut s, "SELECT l_returnflag FROM lineitem GROUP BY l_returnflag ORDER BY SUM(l_quantity) DESC")?
+    assert by_total.rows() == 2
+    check(by_total, 0, 0, .Text("N"))?
+    check(by_total, 0, 1, .Text("A"))?
+}
+
+test "CASE NULL branches casts predicates and scalar functions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR, v DOUBLE); INSERT INTO t VALUES (1, ' ann ', 2.0), (2, NULL, NULL), (3, 'Bob', -3.5);")?
+    let a = q(mut s, "SELECT CASE WHEN id = 1 THEN NULL ELSE id END AS x, CASE id WHEN 3 THEN 'last' ELSE 'other' END AS label FROM t ORDER BY id")?
+    check(a, 0, 0, .Null)?
+    check(a, 0, 1, .Int(2))?
+    check(a, 1, 0, .Text("other"))?
+    check(a, 1, 2, .Text("last"))?
+    let b = q(mut s, "SELECT CAST('42' AS BIGINT) + 1 AS casted, 3.9::BIGINT AS trunc, upper(trim(name)) AS who FROM t WHERE id = 1")?
+    check(b, 0, 0, .Int(43))?
+    check(b, 1, 0, .Int(3))?
+    check(b, 2, 0, .Text("ANN"))?
+    let c = q(mut s, "SELECT id FROM t WHERE v NOT BETWEEN -1.0 AND 10.0 OR name IS NULL ORDER BY id")?
+    assert c.rows() == 2
+    check(c, 0, 0, .Int(2))?
+    check(c, 0, 1, .Int(3))?
+    let d = q(mut s, "SELECT COALESCE(NULL, name, 'fallback') AS n, NULLIF(id, 2) AS nil FROM t WHERE id IN (1, 2) ORDER BY id")?
+    check(d, 0, 0, .Text(" ann "))?
+    check(d, 1, 0, .Int(1))?
+    check(d, 0, 1, .Text("fallback"))?
+    check(d, 1, 1, .Null)?
+    let e = q(mut s, "SELECT ABS(v), LENGTH('héllo'), SUBSTR('abcdef', 2, 3), REPLACE('a-b-c', '-', '+') FROM t WHERE id = 3")?
+    check(e, 0, 0, .Float(3.5))?
+    check(e, 1, 0, .Int(5))?
+    check(e, 2, 0, .Text("bcd"))?
+    check(e, 3, 0, .Text("a+b+c"))?
+}
+
+test "constraints, failed statement atomicity and EXPLAIN plan" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); INSERT INTO t VALUES (1, 10), (2, 20);")?
+    let failed = try {
+        let _ = exec_script(mut s, "INSERT INTO t VALUES (3, 30), (1, 99);")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert failed
+    let count = q(mut s, "SELECT COUNT(*) FROM t")?
+    check(count, 0, 0, .Int(2))?
+    let null_failed = try {
+        let _ = exec_script(mut s, "UPDATE t SET v = NULL WHERE id = 1;")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert null_failed
+    let val = q(mut s, "SELECT v FROM t WHERE id = 1")?
+    check(val, 0, 0, .Int(10))?
+    let stmts = duckblood.parser.parse_sql("EXPLAIN SELECT t.id FROM t JOIN t AS u ON t.id = u.id WHERE t.v = 2 + 3 AND u.id > 1")?
+    let plan = s.execute(stmts[0])?.message
+    assert plan.contains("PROJECT [#0]\n  HASH INNER JOIN ON (#0 = #2)")
+    assert plan.contains("FILTER (#1 = 5)\n      SCAN t AS t")
+    assert plan.contains("FILTER (#0 > 1)\n      SCAN t AS u")
+}

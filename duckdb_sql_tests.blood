@@ -1,0 +1,359 @@
+namespace duckblood.duckdb_sql_tests
+
+// A broad, runnable subset of DuckDB SQL behavior, modeled on the suites under
+// duckdb/test/sql (aggregate, join, subquery, setops, window, cte, view, constraints).
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "DuckDB aggregate grouping and DISTINCT suite" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE sales (region VARCHAR, product VARCHAR, amount BIGINT); INSERT INTO sales VALUES ('east', 'a', 10), ('east', 'a', 20), ('east', 'b', NULL), ('west', 'a', 5), ('west', 'b', 15), ('west', 'b', 15);")?
+    let r = q(mut s, "SELECT region, product, COUNT(*) AS n, COUNT(amount) AS nn, SUM(amount) AS total, AVG(amount) AS avg, MIN(amount) AS lo, MAX(amount) AS hi FROM sales GROUP BY region, product ORDER BY region, product")?
+    assert r.rows() == 4
+    check(r, 0, 0, .Text("east"))?
+    check(r, 1, 0, .Text("a"))?
+    check(r, 2, 0, .Int(2))?
+    check(r, 3, 0, .Int(2))?
+    check(r, 4, 0, .Int(30))?
+    check(r, 5, 0, .Float(15.0))?
+    check(r, 6, 0, .Int(10))?
+    check(r, 7, 0, .Int(20))?
+    check(r, 1, 1, .Text("b"))?
+    check(r, 2, 1, .Int(1))?
+    check(r, 3, 1, .Int(0))?
+    check(r, 4, 1, .Null)?
+    check(r, 5, 1, .Null)?
+    check(r, 6, 1, .Null)?
+    check(r, 7, 1, .Null)?
+    check(r, 4, 3, .Int(30))?
+    check(r, 5, 3, .Float(15.0))?
+    let d = q(mut s, "SELECT region, SUM(amount) AS total, COUNT(DISTINCT amount) AS dv FROM sales GROUP BY region HAVING SUM(amount) IS NOT NULL ORDER BY total DESC, region")?
+    assert d.rows() == 2
+    check(d, 0, 0, .Text("west"))?
+    check(d, 1, 0, .Int(35))?
+    check(d, 2, 0, .Int(2))?
+    check(d, 0, 1, .Text("east"))?
+    check(d, 1, 1, .Int(30))?
+    check(d, 2, 1, .Int(2))?
+    let empty = q(mut s, "SELECT COUNT(*), SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM sales WHERE region = 'north'")?
+    assert empty.rows() == 1
+    check(empty, 0, 0, .Int(0))?
+    check(empty, 1, 0, .Null)?
+    let hidden = q(mut s, "SELECT region FROM sales GROUP BY region ORDER BY SUM(amount) DESC")?
+    check(hidden, 0, 0, .Text("west"))?
+    check(hidden, 0, 1, .Text("east"))?
+    let input_order = q(mut s, "SELECT product FROM sales WHERE region = 'west' ORDER BY amount DESC, product LIMIT 2")?
+    assert input_order.rows() == 2
+    check(input_order, 0, 0, .Text("b"))?
+    check(input_order, 0, 1, .Text("b"))?
+}
+
+test "DuckDB joins outer joins and subquery suite" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR); CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT, mgr_id BIGINT, salary BIGINT); INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'empty'); INSERT INTO emp VALUES (1, 1, NULL, 100), (2, 1, 1, 200), (3, 2, 1, 80), (4, 2, 1, 120), (5, 1, 2, 150);")?
+    let counts = q(mut s, "SELECT d.name, COUNT(e.id) AS n FROM dept AS d LEFT JOIN emp AS e ON d.id = e.dept_id GROUP BY d.name ORDER BY d.name")?
+    assert counts.rows() == 3
+    check(counts, 0, 0, .Text("empty"))?
+    check(counts, 1, 0, .Int(0))?
+    check(counts, 1, 1, .Int(3))?
+    check(counts, 1, 2, .Int(2))?
+    let mgr = q(mut s, "SELECT e.id, m.id AS mgr FROM emp AS e LEFT JOIN emp AS m ON e.mgr_id = m.id ORDER BY e.id")?
+    assert mgr.rows() == 5
+    check(mgr, 1, 0, .Null)?
+    check(mgr, 1, 1, .Int(1))?
+    check(mgr, 1, 2, .Int(1))?
+    check(mgr, 1, 4, .Int(2))?
+    let cross = q(mut s, "SELECT COUNT(*) FROM dept CROSS JOIN emp")?
+    check(cross, 0, 0, .Int(15))?
+    let semijoin = q(mut s, "SELECT d.name FROM dept AS d WHERE d.id IN (SELECT e.dept_id FROM emp AS e) ORDER BY d.name")?
+    assert semijoin.rows() == 2
+    check(semijoin, 0, 0, .Text("eng"))?
+    check(semijoin, 0, 1, .Text("sales"))?
+    let anti = q(mut s, "SELECT d.name FROM dept AS d WHERE NOT EXISTS (SELECT 1 FROM emp AS e WHERE e.dept_id = d.id) ORDER BY d.name")?
+    assert anti.rows() == 1
+    check(anti, 0, 0, .Text("empty"))?
+    let corr = q(mut s, "SELECT e.id FROM emp AS e WHERE e.salary > (SELECT AVG(x.salary) FROM emp AS x WHERE x.dept_id = e.dept_id) ORDER BY e.id")?
+    assert corr.rows() == 2
+    check(corr, 0, 0, .Int(2))?
+    check(corr, 0, 1, .Int(4))?
+    let scalar = q(mut s, "SELECT d.name, (SELECT MAX(e.salary) FROM emp AS e WHERE e.dept_id = d.id) AS mx FROM dept AS d ORDER BY d.name")?
+    check(scalar, 1, 0, .Null)?
+    check(scalar, 1, 1, .Int(200))?
+    check(scalar, 1, 2, .Int(120))?
+}
+
+test "DuckDB setops ordering and precedence suite" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE a (x BIGINT); CREATE TABLE b (x BIGINT); INSERT INTO a VALUES (1), (2), (2), (3); INSERT INTO b VALUES (2), (2), (4);")?
+    // duckdb/test/sql/setops/test_union_order.test expects branch order for UNION ALL.
+    let ua = q(mut s, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT NULL UNION ALL SELECT 3")?
+    assert ua.rows() == 4
+    check(ua, 0, 0, .Int(1))?
+    check(ua, 0, 1, .Int(2))?
+    check(ua, 0, 2, .Null)?
+    check(ua, 0, 3, .Int(3))?
+    let ud = q(mut s, "SELECT 1 UNION SELECT 2 UNION SELECT NULL UNION SELECT 3 ORDER BY 1")?
+    assert ud.rows() == 4
+    check(ud, 0, 0, .Int(1))?
+    check(ud, 0, 3, .Null)?
+    // INTERSECT binds tighter than UNION: 1 UNION (2 INTERSECT 2) = {1, 2}.
+    let prec = q(mut s, "SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1")?
+    assert prec.rows() == 2
+    check(prec, 0, 0, .Int(1))?
+    check(prec, 0, 1, .Int(2))?
+    let inter = q(mut s, "SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x")?
+    assert inter.rows() == 1
+    check(inter, 0, 0, .Int(2))?
+    let inter_all = q(mut s, "SELECT x FROM a INTERSECT ALL SELECT x FROM b ORDER BY x")?
+    assert inter_all.rows() == 2
+    check(inter_all, 0, 1, .Int(2))?
+    let exc = q(mut s, "SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x")?
+    assert exc.rows() == 2
+    check(exc, 0, 0, .Int(1))?
+    check(exc, 0, 1, .Int(3))?
+    let exc_all = q(mut s, "SELECT x FROM a EXCEPT ALL SELECT x FROM b ORDER BY x")?
+    assert exc_all.rows() == 2
+    let all = q(mut s, "SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x DESC LIMIT 5")?
+    assert all.rows() == 5
+    check(all, 0, 0, .Int(4))?
+    check(all, 0, 2, .Int(2))?
+}
+
+test "DuckDB views CTAS and view dependencies" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5); CREATE VIEW totals AS SELECT grp, SUM(v) AS total FROM t GROUP BY grp;")?
+    let v1 = q(mut s, "SELECT grp, total FROM totals ORDER BY total DESC")?
+    assert v1.rows() == 2
+    check(v1, 0, 0, .Text("a"))?
+    check(v1, 1, 0, .Int(30))?
+    check(v1, 0, 1, .Text("b"))?
+    check(v1, 1, 1, .Int(5))?
+    // A view is rebound against current data, not materialized.
+    let _ = exec_script(mut s, "INSERT INTO t VALUES (4, 'a', 30)")?
+    let v2 = q(mut s, "SELECT total FROM totals WHERE grp = 'a'")?
+    check(v2, 0, 0, .Int(60))?
+    let _ = exec_script(mut s, "CREATE VIEW big(grp, total) AS SELECT grp, total FROM totals WHERE total > 10")?
+    let v3 = q(mut s, "SELECT b.grp, b.total FROM big AS b ORDER BY b.total DESC")?
+    assert v3.rows() == 1
+    check(v3, 0, 0, .Text("a"))?
+    check(v3, 1, 0, .Int(60))?
+    // Views compose with joins, windows, CTEs and set operations.
+    let _ = exec_script(mut s, "CREATE VIEW ranked AS SELECT grp, total, RANK() OVER (ORDER BY total DESC) AS rk FROM totals; CREATE VIEW combined AS WITH x AS (SELECT grp FROM totals) SELECT grp FROM x UNION SELECT 'all' ORDER BY grp")?
+    let v4 = q(mut s, "SELECT grp, rk FROM ranked ORDER BY rk")?
+    check(v4, 0, 0, .Text("a"))?
+    check(v4, 1, 0, .Int(1))?
+    check(v4, 0, 1, .Text("b"))?
+    check(v4, 1, 1, .Int(2))?
+    let v5 = q(mut s, "SELECT grp FROM combined ORDER BY grp")?
+    assert v5.rows() == 3
+    check(v5, 0, 0, .Text("a"))?
+    check(v5, 0, 1, .Text("all"))?
+    check(v5, 0, 2, .Text("b"))?
+    assert expect_error(mut s, "CREATE TABLE totals (x BIGINT)")
+    assert expect_error(mut s, "CREATE VIEW totals AS SELECT 1")
+    assert expect_error(mut s, "CREATE TABLE IF NOT EXISTS totals AS SELECT 1") == false
+    // CTAS materializes query results (aggregates, windows, set operations).
+    let _ = exec_script(mut s, "CREATE TABLE summary AS SELECT grp, total, ROW_NUMBER() OVER (ORDER BY total DESC) AS rn FROM totals; CREATE TABLE IF NOT EXISTS summary AS SELECT 1 AS x;")?
+    let c1 = q(mut s, "SELECT grp, total, rn FROM summary ORDER BY rn")?
+    assert c1.rows() == 2
+    check(c1, 0, 0, .Text("a"))?
+    check(c1, 1, 0, .Int(60))?
+    check(c1, 2, 1, .Int(2))?
+    let _ = exec_script(mut s, "INSERT INTO t VALUES (5, 'c', 100)")?
+    let c2 = q(mut s, "SELECT COUNT(*), SUM(total) FROM summary")?
+    check(c2, 0, 0, .Int(2))?
+    check(c2, 1, 0, .Int(65))?
+    assert expect_error(mut s, "CREATE TABLE summary AS SELECT 1")
+    let _ = exec_script(mut s, "DROP VIEW big; DROP TABLE summary;")?
+    assert expect_error(mut s, "SELECT * FROM big")
+    assert expect_error(mut s, "DROP VIEW missing")
+    let _ = exec_script(mut s, "DROP VIEW IF EXISTS missing; DROP TABLE IF EXISTS missing;")?
+}
+
+test "DuckDB windows frames and aggregate windows suite" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE emp (id BIGINT, dept VARCHAR, salary BIGINT); INSERT INTO emp VALUES (1, 'eng', 100), (2, 'eng', 200), (3, 'sales', 80), (4, 'sales', 120), (5, 'hr', 250), (6, 'hr', 250);")?
+    let rank = q(mut s, "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS rn, RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS rk, DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS dr FROM emp ORDER BY id")?
+    check(rank, 1, 0, .Int(2))?
+    check(rank, 2, 0, .Int(2))?
+    check(rank, 3, 0, .Int(2))?
+    check(rank, 1, 4, .Int(1))?
+    check(rank, 2, 4, .Int(1))?
+    let frames = q(mut s, "SELECT id, SUM(salary) OVER (ORDER BY salary ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s1, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS r10, COUNT(*) OVER (ORDER BY salary ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS fut FROM emp ORDER BY id")?
+    // Ordered salaries: 80(id3), 100(id1), 120(id4), 200(id2), 250(id5), 250(id6)
+    check(frames, 1, 0, .Int(180))?
+    check(frames, 2, 0, .Int(100))?
+    check(frames, 3, 0, .Int(2))?
+    check(frames, 1, 1, .Int(320))?
+    check(frames, 2, 1, .Int(200))?
+    check(frames, 1, 2, .Int(80))?
+    check(frames, 2, 2, .Int(80))?
+    check(frames, 1, 3, .Int(220))?
+    check(frames, 2, 3, .Int(120))?
+    check(frames, 1, 4, .Int(450))?
+    check(frames, 2, 4, .Int(500))?
+    check(frames, 1, 5, .Int(500))?
+    check(frames, 3, 4, .Int(1))?
+    check(frames, 3, 5, .Int(0))?
+    let aggwin = q(mut s, "SELECT dept, SUM(salary) AS total, RANK() OVER (ORDER BY SUM(salary) DESC) AS rk, SUM(SUM(salary)) OVER () AS grand FROM emp GROUP BY dept ORDER BY rk")?
+    assert aggwin.rows() == 3
+    check(aggwin, 0, 0, .Text("hr"))?
+    check(aggwin, 1, 0, .Int(500))?
+    check(aggwin, 2, 0, .Int(1))?
+    check(aggwin, 3, 0, .Int(1000))?
+    check(aggwin, 0, 1, .Text("eng"))?
+    check(aggwin, 2, 1, .Int(2))?
+    check(aggwin, 0, 2, .Text("sales"))?
+    check(aggwin, 2, 2, .Int(3))?
+    let hidden_order = q(mut s, "SELECT dept FROM emp GROUP BY dept ORDER BY ROW_NUMBER() OVER (ORDER BY SUM(salary) DESC)")?
+    check(hidden_order, 0, 0, .Text("hr"))?
+    check(hidden_order, 0, 1, .Text("eng"))?
+    check(hidden_order, 0, 2, .Text("sales"))?
+    assert expect_error(mut s, "SELECT SUM(salary) OVER (ORDER BY salary, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp")
+}
+
+test "DuckDB foreign keys views CTAS and recursive CTE suite" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR UNIQUE); CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES dept(id), mgr_id BIGINT, FOREIGN KEY (mgr_id) REFERENCES emp(id)); INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'); INSERT INTO emp VALUES (1, 1, NULL), (2, 1, 1), (3, 2, 1);")?
+    assert expect_error(mut s, "INSERT INTO emp VALUES (4, 99, NULL)")
+    assert expect_error(mut s, "INSERT INTO dept VALUES (3, 'eng')")
+    // NULL child keys are allowed and do not require a parent.
+    let _ = exec_script(mut s, "INSERT INTO emp VALUES (4, NULL, NULL)")?
+    let null_dept = q(mut s, "SELECT COUNT(*) FROM emp WHERE dept_id IS NULL")?
+    check(null_dept, 0, 0, .Int(1))?
+    // Parent DELETE/UPDATE and DROP are RESTRICTed while children reference the row.
+    assert expect_error(mut s, "DELETE FROM dept WHERE id = 1")
+    assert expect_error(mut s, "UPDATE dept SET id = 10 WHERE id = 1")
+    assert expect_error(mut s, "DROP TABLE dept")
+    assert expect_error(mut s, "DELETE FROM emp WHERE id = 1")
+    let _ = exec_script(mut s, "DELETE FROM emp WHERE id = 4; DELETE FROM emp WHERE id = 3; DELETE FROM emp WHERE id = 2; DELETE FROM emp WHERE id = 1;")?
+    let _ = exec_script(mut s, "DELETE FROM dept WHERE id = 1;")?
+    let left = q(mut s, "SELECT id FROM dept ORDER BY id")?
+    assert left.rows() == 1
+    check(left, 0, 0, .Int(2))?
+    let _ = exec_script(mut s, "CREATE TABLE ref_default (x BIGINT, y BIGINT, FOREIGN KEY (y) REFERENCES dept); INSERT INTO ref_default VALUES (1, 2);")?
+    assert expect_error(mut s, "INSERT INTO ref_default VALUES (2, 1)")
+    assert expect_error(mut s, "CREATE TABLE bad_fk (x BIGINT REFERENCES dept(name, id), z BIGINT)")
+    // Recursive CTE used inside a view.
+    let _ = exec_script(mut s, "CREATE TABLE edges (src BIGINT, dst BIGINT); INSERT INTO edges VALUES (1, 2), (2, 3), (3, 1), (2, 4); CREATE VIEW reachable AS WITH RECURSIVE r(node) AS (SELECT 1 UNION SELECT e.dst FROM edges AS e JOIN r ON e.src = r.node) SELECT node FROM r;")?
+    let reach = q(mut s, "SELECT node FROM reachable ORDER BY node")?
+    assert reach.rows() == 4
+    check(reach, 0, 0, .Int(1))?
+    check(reach, 0, 3, .Int(4))?
+    let _ = exec_script(mut s, "INSERT INTO ref_default VALUES (2, 2); CREATE TABLE copied AS SELECT * FROM ref_default;")?
+    assert expect_error(mut s, "DELETE FROM dept WHERE id = 2")
+    let _ = exec_script(mut s, "DELETE FROM ref_default; DELETE FROM dept WHERE id = 2;")?
+    assert expect_error(mut s, "DROP TABLE dept")
+    let _ = exec_script(mut s, "DROP TABLE ref_default; DROP TABLE emp; DROP TABLE dept;")?
+    assert expect_error(mut s, "SELECT * FROM dept")
+}
+
+test "DuckDB persistence of views foreign keys and CTAS" {
+    provide { std.sys.MemFs } {
+        let s = duckblood.executor.Session.new()
+        let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR); CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES dept(id), salary BIGINT, UNIQUE (dept_id, salary)); INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'); INSERT INTO emp VALUES (1, 1, 100), (2, 2, 200), (3, 1, 150); CREATE VIEW v AS SELECT d.name, COUNT(*) AS n, SUM(e.salary) AS total FROM dept AS d JOIN emp AS e ON e.dept_id = d.id GROUP BY d.name; CREATE TABLE snapshot AS SELECT * FROM v;")?
+        duckblood.persist.save_database(s.db, "/enterprise.dbld")?
+        let loaded = duckblood.persist.load_database("/enterprise.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let r = q(mut s2, "SELECT name, n, total FROM v ORDER BY total DESC")?
+        assert r.rows() == 2
+        check(r, 0, 0, .Text("eng"))?
+        check(r, 1, 0, .Int(2))?
+        check(r, 2, 0, .Int(250))?
+        check(r, 0, 1, .Text("sales"))?
+        check(r, 1, 1, .Int(1))?
+        check(r, 2, 1, .Int(200))?
+        let snap = q(mut s2, "SELECT COUNT(*) FROM snapshot")?
+        check(snap, 0, 0, .Int(2))?
+        // Loaded foreign key and composite unique constraints are still enforced.
+        assert expect_error(mut s2, "INSERT INTO emp VALUES (4, 99, 300)")
+        assert expect_error(mut s2, "INSERT INTO emp VALUES (4, 1, 100)")
+        let _ = exec_script(mut s2, "INSERT INTO emp VALUES (4, 1, 300)")?
+        let r2 = q(mut s2, "SELECT n, total FROM v WHERE name = 'eng'")?
+        check(r2, 0, 0, .Int(3))?
+        check(r2, 1, 0, .Int(550))?
+        assert expect_error(mut s2, "DELETE FROM dept WHERE id = 1")
+        let _ = exec_script(mut s2, "DROP VIEW v; DROP TABLE snapshot;")?
+        duckblood.persist.save_database(s2.db, "/enterprise2.dbld")?
+        let loaded2 = duckblood.persist.load_database("/enterprise2.dbld")?
+        assert loaded2.views.len() == 0
+        assert loaded2.table("emp")?.foreign_keys.len() == 1
+    }
+}
+
+test "DuckDB expression transactions and DML suite" {
+    let s = duckblood.executor.Session.new()
+    let e = q(mut s, "SELECT 1 + 2 * 3 AS a, 7 / 2 AS b, 7 // 2 AS c, 7 % 2 AS d, 'ab' || 'cd' AS e, NOT (1 = 2) AS f")?
+    check(e, 0, 0, .Int(7))?
+    check(e, 1, 0, .Float(3.5))?
+    check(e, 2, 0, .Int(3))?
+    check(e, 3, 0, .Int(1))?
+    check(e, 4, 0, .Text("abcd"))?
+    check(e, 5, 0, .Bool(true))?
+    let n = q(mut s, "SELECT NULL AND FALSE, NULL OR TRUE, NULL + 1, CASE WHEN NULL THEN 1 ELSE 2 END, COALESCE(NULL, 'x', 'y'), NULLIF(1, 1)")?
+    check(n, 0, 0, .Bool(false))?
+    check(n, 1, 0, .Bool(true))?
+    check(n, 2, 0, .Null)?
+    check(n, 3, 0, .Int(2))?
+    check(n, 4, 0, .Text("x"))?
+    check(n, 5, 0, .Null)?
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT UNIQUE); INSERT INTO t VALUES (1, 10), (2, 20);")?
+    let _ = exec_script(mut s, "BEGIN; INSERT INTO t VALUES (3, 30); UPDATE t SET v = v + 1 WHERE id = 1; ROLLBACK;")?
+    let after_rb = q(mut s, "SELECT COUNT(*), SUM(v) FROM t")?
+    check(after_rb, 0, 0, .Int(2))?
+    check(after_rb, 1, 0, .Int(30))?
+    let _ = exec_script(mut s, "BEGIN; INSERT INTO t SELECT id + 10, v + 100 FROM t; COMMIT;")?
+    let after_c = q(mut s, "SELECT COUNT(*), SUM(v) FROM t")?
+    check(after_c, 0, 0, .Int(4))?
+    check(after_c, 1, 0, .Int(260))?
+    assert expect_error(mut s, "BEGIN; INSERT INTO t VALUES (5, 50); INSERT INTO t VALUES (5, 60); COMMIT;")
+    // A failed statement inside a transaction leaves the transaction snapshot restorable.
+    let _ = exec_script(mut s, "ROLLBACK;")?
+    let final = q(mut s, "SELECT COUNT(*) FROM t")?
+    check(final, 0, 0, .Int(4))?
+    let _ = exec_script(mut s, "UPDATE t SET v = 999 WHERE id = 11")?
+    let updated = q(mut s, "SELECT v FROM t WHERE id = 11")?
+    check(updated, 0, 0, .Int(999))?
+    let _ = exec_script(mut s, "DELETE FROM t WHERE id = 12")?
+    let gone = q(mut s, "SELECT COUNT(*) FROM t WHERE id = 12")?
+    check(gone, 0, 0, .Int(0))?
+}

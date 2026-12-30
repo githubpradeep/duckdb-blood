@@ -1,0 +1,95 @@
+namespace duckblood.merge_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "merge insert update delete using ctes returning and source actions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE mstock(item_id INTEGER, balance INTEGER); CREATE TABLE mbuy(item_id INTEGER, volume INTEGER); INSERT INTO mbuy VALUES (10, 1000), (30, 300);")?
+    let c1 = q(mut s, "WITH initial(item_id, balance) AS (VALUES (10, 2200), (20, 1900)) MERGE INTO mstock USING initial ON FALSE WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (initial.item_id, initial.balance)")?
+    assert row_str(c1, 0) == "2"
+    assert row_str(q(mut s, "SELECT item_id, balance FROM mstock ORDER BY item_id")?, 1) == "20|1900"
+    let c2 = q(mut s, "WITH initial(item_id, balance) AS (VALUES (10, 2200), (20, 1900)) MERGE INTO mstock USING initial USING (item_id) WHEN NOT MATCHED THEN INSERT VALUES (item_id, initial.balance)")?
+    assert row_str(c2, 0) == "0"
+    let r1 = q(mut s, "MERGE INTO mstock AS s USING mbuy AS b ON s.item_id = b.item_id WHEN MATCHED THEN UPDATE SET balance = balance + b.volume WHEN NOT MATCHED THEN INSERT VALUES (b.item_id, b.volume) RETURNING merge_action, *")?
+    assert r1.rows() == 2
+    assert row_str(r1, 0) == "UPDATE|10|3200" && row_str(r1, 1) == "INSERT|30|300"
+    let r1b = q(mut s, "MERGE INTO mstock AS s USING (VALUES (10, 1), (30, 1)) AS b(item_id, volume) ON s.item_id = b.item_id WHEN MATCHED THEN UPDATE SET balance = balance + b.volume RETURNING *, merge_action")?
+    assert r1b.rows() == 2 && row_str(r1b, 0) == "10|3201|UPDATE" && row_str(r1b, 1) == "30|301|UPDATE"
+    let _ = exec_script(mut s, "CREATE TABLE msale(id INTEGER, v INTEGER); INSERT INTO msale VALUES (1, 10), (2, 20);")?
+    let r2 = q(mut s, "MERGE INTO msale USING (VALUES (1, 10), (2, 5)) src(id, amt) USING (id) WHEN MATCHED AND src.amt = msale.v THEN DELETE WHEN MATCHED THEN UPDATE SET v = v - src.amt RETURNING id, merge_action, v")?
+    assert r2.rows() == 2 && row_str(r2, 0) == "1|DELETE|10" && row_str(r2, 1) == "2|UPDATE|15"
+    let _ = exec_script(mut s, "CREATE TABLE mby(id INTEGER, v INTEGER); INSERT INTO mby VALUES (5, 10), (10, 20), (20, 30);")?
+    let c3 = q(mut s, "MERGE INTO mby USING (VALUES (5, 20), (10, 30)) src(id, v) USING (id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE")?
+    assert row_str(c3, 0) == "3"
+    let b = q(mut s, "SELECT id, v FROM mby ORDER BY id")?
+    assert b.rows() == 2 && row_str(b, 0) == "5|20" && row_str(b, 1) == "10|30"
+    let _ = exec_script(mut s, "CREATE TABLE mins(id INTEGER, v INTEGER);")?
+    let c4 = q(mut s, "MERGE INTO mins USING (VALUES (7, 1)) kv(v, id) USING (id) WHEN NOT MATCHED THEN INSERT BY NAME")?
+    assert row_str(c4, 0) == "1"
+    assert row_str(q(mut s, "SELECT id, v FROM mins")?, 0) == "1|7"
+    assert error_message(mut s, "MERGE INTO mby USING (VALUES (999)) src(id) ON mby.id = src.id WHEN NOT MATCHED THEN ERROR 'missing id'").contains("missing id")
+}
+
+test "merge constraints conflicts rollback triggers views and prepared merge" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE mc(id INTEGER NOT NULL, v INTEGER, CHECK (v > 0)); INSERT INTO mc VALUES (1, 10);")?
+    assert error_message(mut s, "MERGE INTO mc USING (VALUES (NULL, NULL)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)").contains("NOT NULL")
+    assert error_message(mut s, "MERGE INTO mc USING (VALUES (1, 15)) src(id, amt) USING (id) WHEN MATCHED THEN UPDATE SET v = v - src.amt").contains("CHECK")
+    assert row_str(q(mut s, "SELECT id, v FROM mc")?, 0) == "1|10"
+    let _ = exec_script(mut s, "MERGE INTO mc USING (VALUES (2, 20)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v);")?
+    assert q(mut s, "SELECT COUNT(*) FROM mc")?.cell(0, 0).to_sql() == "2"
+    assert error_message(mut s, "MERGE INTO mc USING (VALUES (1, 5), (1, 6)) src(id, v) USING (id) WHEN MATCHED THEN UPDATE SET v = src.v").contains("Conflict on update!")
+    let _ = exec_script(mut s, "CREATE TABLE mt(id INTEGER); INSERT INTO mt VALUES (1);")?
+    assert error_message(mut s, "MERGE INTO mt USING (VALUES (1, 2), (1, 3)) src(id, v) ON mt.id = src.id WHEN MATCHED AND src.v = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET id = src.v").contains("Conflict on update!")
+    assert row_str(q(mut s, "SELECT id FROM mt")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE VIEW mv AS SELECT id, v FROM mc;")?
+    assert error_message(mut s, "MERGE INTO mv USING (VALUES (9, 9)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)").contains("base tables")
+    let _ = exec_script(mut s, "CREATE TABLE mtr(id INTEGER, v INTEGER); CREATE TABLE mtrlog(x INTEGER); CREATE TRIGGER mtr_i AFTER INSERT ON mtr FOR EACH STATEMENT INSERT INTO mtrlog VALUES (1);")?
+    assert error_message(mut s, "MERGE INTO mtr USING (VALUES (1, 2)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)").contains("triggers")
+    let _ = exec_script(mut s, "PREPARE pmerge AS MERGE INTO mt USING (VALUES ($1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id);")?
+    let _ = exec_script(mut s, "EXECUTE pmerge(9);")?
+    assert q(mut s, "SELECT COUNT(*) FROM mt WHERE id = 9")?.cell(0, 0).to_sql() == "1"
+    let _ = exec_script(mut s, "MERGE INTO mc USING (VALUES (2)) src(id) USING (id) WHEN MATCHED THEN DELETE;")?
+    assert q(mut s, "SELECT COUNT(*) FROM mc")?.cell(0, 0).to_sql() == "1"
+}

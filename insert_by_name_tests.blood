@@ -1,0 +1,64 @@
+namespace duckblood.insert_by_name_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "insert by name position defaults generated and replace" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE integers(i INTEGER, j INTEGER); INSERT INTO integers BY NAME SELECT 42 AS j; INSERT INTO integers BY NAME SELECT 84 AS i; INSERT INTO integers BY NAME SELECT 99 AS j, 9 AS i; INSERT INTO integers BY POSITION SELECT 1 AS j, 10 AS i;")?
+    let r = q(mut s, "SELECT i, j FROM integers ORDER BY i NULLS LAST, j")?
+    assert r.rows() == 4
+    assert row_str(r, 0) == "1|10" && row_str(r, 1) == "9|99" && row_str(r, 2) == "84|NULL" && row_str(r, 3) == "NULL|42"
+    assert error_message(mut s, "INSERT INTO integers BY NAME SELECT 1 AS xxx").contains("column 'xxx' does not exist")
+    assert error_message(mut s, "INSERT INTO integers BY NAME SELECT 1 AS i, 2 AS i").contains("specified more than once")
+    assert error_message(mut s, "INSERT INTO integers BY NAME VALUES (42, 84)").contains("INSERT BY NAME requires a SELECT")
+    assert error_message(mut s, "INSERT INTO integers BY NAME (i) SELECT 1 AS j").contains("explicit column list")
+    let _ = exec_script(mut s, "CREATE TABLE \"My Table\"(\"My Column 1\" INT, \"My Column 2\" INT); INSERT INTO \"My Table\" BY NAME SELECT 1 AS \"My Column 2\";")?
+    assert row_str(q(mut s, "SELECT \"My Column 1\", \"My Column 2\" FROM \"My Table\"")?, 0) == "NULL|1"
+    let _ = exec_script(mut s, "CREATE TABLE gen(price INTEGER, total_price AS (price * 2));")?
+    assert error_message(mut s, "INSERT INTO gen BY NAME SELECT 1 AS total_price").contains("generated")
+    let _ = exec_script(mut s, "CREATE TABLE t2(a INTEGER, b INTEGER PRIMARY KEY); INSERT INTO t2 BY NAME (SELECT 22 AS b); INSERT OR REPLACE INTO t2 BY NAME (SELECT 22 AS b); INSERT OR REPLACE INTO t2 BY NAME (SELECT 22 AS b, 1 AS a);")?
+    assert row_str(q(mut s, "SELECT a, b FROM t2")?, 0) == "1|22"
+    let _ = exec_script(mut s, "CREATE TABLE dm(a INTEGER DEFAULT 5, b INTEGER DEFAULT 8, c INTEGER DEFAULT 9); INSERT INTO dm BY NAME SELECT 2 AS b;")?
+    assert row_str(q(mut s, "SELECT a, b, c FROM dm")?, 0) == "5|2|9"
+}

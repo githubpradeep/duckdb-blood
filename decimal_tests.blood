@@ -1,0 +1,88 @@
+namespace duckblood.decimal_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "DECIMAL parsing casts rounding types arithmetic and errors" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT '1.023450000001'::DECIMAL(5,4), '1.234499999'::DECIMAL(4,3), '1.23499999'::DECIMAL(4,3), '-1.023450000001'::DECIMAL(5,4)")?
+    assert r.rows() == 1 && row_str(r, 0) == "1.0235|1.234|1.235|-1.0235"
+    let r2 = q(mut s, "SELECT CAST(9.49 AS DECIMAL(1,0)), typeof(100::DECIMAL(3,0)), typeof(1.25::DECIMAL(5,2)), 100::UTINYINT * 100::DECIMAL(3,0), CAST(176030871715840 AS DECIMAL), CAST(2.2 AS DECIMAL), CAST(1.25::DOUBLE AS DECIMAL())")?
+    assert r2.rows() == 1
+    assert row_str(r2, 0) == "9|DECIMAL(3,0)|DECIMAL(5,2)|10000|176030871715840.000|2.200|1.250"
+    let r3 = q(mut s, "SELECT typeof(1.5 + 2.5), typeof(100::DECIMAL(5,2) + 100::DECIMAL(3,0)), typeof(100::DECIMAL(5,2) * 10::DECIMAL(2,0))")?
+    assert r3.rows() == 1 && row_str(r3, 0) == "DOUBLE|DECIMAL(6,2)|DECIMAL(7,2)"
+    assert expect_error(mut s, "SELECT CAST(9.5 AS DECIMAL(1,0))")
+    assert expect_error(mut s, "SELECT CAST(-9.5 AS DECIMAL(1,0))")
+    assert expect_error(mut s, "SELECT CAST('abc' AS DECIMAL(5,2))")
+    assert expect_error(mut s, "SELECT 100::DECIMAL(2,0)")
+    assert expect_error(mut s, "SELECT '12.3456'::DECIMAL(3,2)")
+}
+
+test "DECIMAL table storage arithmetic overflow update persistence and DECIMAL(38,10)" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE decs(id BIGINT, d DECIMAL(18,1)); INSERT INTO decs VALUES (1, 99000000000000000.0), (2, 2.2);")?
+    let rows = q(mut s, "SELECT id, d FROM decs ORDER BY id")?
+    assert rows.rows() == 2 && row_str(rows, 0) == "1|99000000000000000.0" && row_str(rows, 1) == "2|2.2"
+    let add = q(mut s, "SELECT d + 1000000000000000.0, typeof(d + 1000000000000000.0), -1000000000000000.0 - d, typeof(-1000000000000000.0 - d) FROM decs WHERE id = 1")?
+    assert add.rows() == 1 && row_str(add, 0) == "100000000000000000.0|DECIMAL(19,1)|-100000000000000000.0|DECIMAL(19,1)"
+    let mul = q(mut s, "SELECT 1 * d FROM decs WHERE id = 1")?
+    assert mul.rows() == 1 && row_str(mul, 0) == "99000000000000000.0"
+    assert expect_error(mut s, "SELECT 2 * d FROM decs WHERE id = 1")
+    let _ = exec_script(mut s, "CREATE TABLE qbig (big DECIMAL(38,10)); INSERT INTO qbig VALUES (9999999999999999899999999999.9999999999), (-9999999999999999899999999999.9999999999);")?
+    let big = q(mut s, "SELECT big FROM qbig")?
+    assert big.rows() == 2
+    assert row_str(big, 0) == "9999999999999999899999999999.9999999999"
+    assert row_str(big, 1) == "-9999999999999999899999999999.9999999999"
+    let _ = exec_script(mut s, "UPDATE decs SET d = 1.2345 WHERE id = 2;")?
+    let upd = q(mut s, "SELECT d FROM decs WHERE id = 2")?
+    assert upd.rows() == 1 && row_str(upd, 0) == "1.2"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/decimal_vals.dbld")?
+        let loaded = duckblood.persist.load_database("/decimal_vals.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let rr = q(mut s2, "SELECT id, d FROM decs ORDER BY id")?
+        assert rr.rows() == 2 && row_str(rr, 0) == "1|99000000000000000.0" && row_str(rr, 1) == "2|1.2"
+        let huge = q(mut s2, "SELECT big FROM qbig")?
+        assert huge.rows() == 2 && row_str(huge, 0) == "9999999999999999899999999999.9999999999"
+        let ty = q(mut s2, "SELECT typeof(d) FROM decs LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "DECIMAL(18,1)"
+    }
+}

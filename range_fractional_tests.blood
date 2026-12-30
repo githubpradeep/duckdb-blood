@@ -1,0 +1,80 @@
+namespace duckblood.range_fractional_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "fractional numeric RANGE offsets with ASC DESC and NULL keys" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE rf(a DOUBLE, b INTEGER); INSERT INTO rf VALUES (5, 10), (10, 20), (13, 26), (13, 26), (15, 30), (20, 40), (22, 80), (30, 90);")?
+    let r1 = q(mut s, "SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE BETWEEN 5.1 PRECEDING AND 5.3 FOLLOWING) FROM rf ORDER BY a, b")?
+    assert r1.rows() == 8
+    let e1 = ["5|30", "10|112", "13|102", "13|102", "15|142", "20|150", "22|120", "30|90"]
+    for i in 0..8 { assert row_str(r1, i) == e1[i] }
+    let r2 = q(mut s, "SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE BETWEEN 10.2 PRECEDING AND 5.4 PRECEDING) FROM rf ORDER BY a, b")?
+    assert r2.rows() == 8
+    let e2 = ["5|NULL", "10|NULL", "13|10", "13|10", "15|10", "20|72", "22|82", "30|120"]
+    for i in 0..8 { assert row_str(r2, i) == e2[i] }
+    let r3 = q(mut s, "SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE BETWEEN 2.6 FOLLOWING AND 3.5 FOLLOWING) FROM rf ORDER BY a, b")?
+    assert r3.rows() == 8
+    let e3 = ["5|NULL", "10|52", "13|NULL", "13|NULL", "15|NULL", "20|NULL", "22|NULL", "30|NULL"]
+    for i in 0..8 { assert row_str(r3, i) == e3[i] }
+    let r4 = q(mut s, "SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a DESC RANGE BETWEEN 5.7 PRECEDING AND 5.8 FOLLOWING) FROM rf ORDER BY a DESC, b")?
+    assert r4.rows() == 8
+    let e4 = ["30|90", "22|120", "20|150", "15|142", "13|102", "13|102", "10|112", "5|30"]
+    for i in 0..8 { assert row_str(r4, i) == e4[i] }
+    let r5 = q(mut s, "SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE 5.1 PRECEDING) FROM rf ORDER BY a, b")?
+    assert r5.rows() == 8
+    let e5 = ["5|10", "10|30", "13|72", "13|72", "15|102", "20|70", "22|120", "30|90"]
+    for i in 0..8 { assert row_str(r5, i) == e5[i] }
+    let rn = q(mut s, "SELECT SUM(y) OVER (ORDER BY x NULLS FIRST RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) FROM (VALUES (CAST(NULL AS DOUBLE), 1), (CAST(NULL AS DOUBLE), 2), (1.0, 4), (1.5, 8), (2.0, 16)) AS t(x, y) ORDER BY x NULLS FIRST, y")?
+    assert rn.rows() == 5
+    assert row_str(rn, 0) == "3" && row_str(rn, 1) == "3" && row_str(rn, 2) == "12" && row_str(rn, 3) == "28" && row_str(rn, 4) == "24"
+    let ri = q(mut s, "SELECT k, SUM(x) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) FROM (VALUES (1, 10), (2, 20), (4, 40)) AS t(k, x) ORDER BY k")?
+    assert ri.rows() == 3
+    assert row_str(ri, 0) == "1|30" && row_str(ri, 1) == "2|30" && row_str(ri, 2) == "4|40"
+}
+
+test "fractional numeric RANGE offset validation errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE rf(k TIMESTAMP, n DOUBLE, x INTEGER); INSERT INTO rf VALUES ('2024-01-01 00:00:00', 1.0, 10);")?
+    assert expect_error(mut s, "SELECT SUM(x) OVER (ORDER BY n ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM rf")
+    assert expect_error(mut s, "SELECT SUM(x) OVER (ORDER BY n GROUPS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM rf")
+    assert expect_error(mut s, "SELECT SUM(x) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM rf")
+    assert expect_error(mut s, "SELECT SUM(x) OVER (ORDER BY n RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM rf")
+}

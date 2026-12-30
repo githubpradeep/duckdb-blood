@@ -1,0 +1,139 @@
+namespace duckblood.recursive_search_cycle_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "SEARCH DEPTH/BREADTH FIRST ordering on recursive CTEs" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tree (id BIGINT, parent BIGINT, label VARCHAR); INSERT INTO tree VALUES (1, NULL, 'root'), (2, 1, 'b'), (3, 1, 'a'), (4, 2, 'd'), (5, 2, 'c'), (6, 3, 'e');")?
+    let dfs_sql = "WITH RECURSIVE r(id, parent) AS (SELECT id, parent FROM tree WHERE parent IS NULL UNION ALL SELECT tree.id, tree.parent FROM tree JOIN r ON tree.parent = r.id) SEARCH DEPTH FIRST BY id SET ord SELECT id, ord FROM r ORDER BY ord"
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $dfs_sql")?[0])?.message
+    assert plan.contains("SEARCH DEPTH FIRST BY [#0] SET ord")
+    let dfs = q(mut s, dfs_sql)?
+    assert dfs.rows() == 6
+    assert row_str(dfs, 0).starts_with("1|")
+    assert dfs.cell(0, 0).to_sql() == "1"
+    assert dfs.cell(0, 1).to_sql() == "2"
+    assert dfs.cell(0, 2).to_sql() == "4"
+    assert dfs.cell(0, 3).to_sql() == "5"
+    assert dfs.cell(0, 4).to_sql() == "3"
+    assert dfs.cell(0, 5).to_sql() == "6"
+    assert dfs.schema.fields[1].ty == .Varchar
+    let bfs_sql = "WITH RECURSIVE r(id, parent) AS (SELECT id, parent FROM tree WHERE parent IS NULL UNION ALL SELECT tree.id, tree.parent FROM tree JOIN r ON tree.parent = r.id) SEARCH BREADTH FIRST BY id SET ord SELECT id, ord FROM r ORDER BY ord"
+    let bfs = q(mut s, bfs_sql)?
+    assert bfs.rows() == 6
+    assert bfs.cell(0, 0).to_sql() == "1"
+    assert bfs.cell(0, 1).to_sql() == "2"
+    assert bfs.cell(0, 2).to_sql() == "3"
+    assert bfs.cell(0, 3).to_sql() == "4"
+    assert bfs.cell(0, 4).to_sql() == "5"
+    assert bfs.cell(0, 5).to_sql() == "6"
+    // SEARCH BY a VARCHAR column orders siblings by that column, not input order.
+    let by_label_sql = "WITH RECURSIVE r(id, parent, label) AS (SELECT id, parent, label FROM tree WHERE parent IS NULL UNION ALL SELECT tree.id, tree.parent, tree.label FROM tree JOIN r ON tree.parent = r.id) SEARCH DEPTH FIRST BY label SET ord SELECT id, label FROM r ORDER BY ord"
+    let by_label_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $by_label_sql")?[0])?.message
+    assert by_label_plan.contains("SEARCH DEPTH FIRST BY [#2] SET ord")
+    let by_label = q(mut s, by_label_sql)?
+    assert by_label.rows() == 6
+    // root(1), child 3 ('a'), grandchild 6 ('e'), child 2 ('b'), children 5 ('c'), 4 ('d')
+    assert row_str(by_label, 0) == "1|root"
+    assert row_str(by_label, 1) == "3|a"
+    assert row_str(by_label, 2) == "6|e"
+    assert row_str(by_label, 3) == "2|b"
+    assert row_str(by_label, 4) == "5|c"
+    assert row_str(by_label, 5) == "4|d"
+    // Validation errors.
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) SEARCH DEPTH FIRST BY nope SET ord SELECT * FROM r")
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) SEARCH DEPTH FIRST BY id SET id SELECT * FROM r")
+    assert expect_error(mut s, "WITH r(id) AS (SELECT 1) SEARCH DEPTH FIRST BY id SET ord SELECT * FROM r")
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) SEARCH DEPTH FIRST BY id SET SELECT * FROM r")
+}
+
+test "CYCLE clauses track paths and stop recursive expansion" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE g (src BIGINT, dst BIGINT); INSERT INTO g VALUES (1, 2), (1, 3), (2, 3), (3, 1), (3, 4);")?
+    let cyc_sql = "WITH RECURSIVE reach(node) AS (SELECT 1 UNION ALL SELECT g.dst FROM g JOIN reach ON g.src = reach.node) CYCLE node SET is_cycle TO true DEFAULT false USING path SELECT node, is_cycle, path FROM reach ORDER BY path"
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $cyc_sql")?[0])?.message
+    assert plan.contains("CYCLE BY [#0] SET is_cycle USING path")
+    let r = q(mut s, cyc_sql)?
+    assert r.rows() == 8
+    assert row_str(r, 0) == "1|false|1"
+    assert row_str(r, 1) == "2|false|1/2"
+    assert row_str(r, 2) == "3|false|1/2/3"
+    assert row_str(r, 3) == "1|true|1/2/3/1"
+    assert row_str(r, 4) == "4|false|1/2/3/4"
+    assert row_str(r, 5) == "3|false|1/3"
+    assert row_str(r, 6) == "1|true|1/3/1"
+    assert row_str(r, 7) == "4|false|1/3/4"
+    assert r.schema.fields[1].ty == .Boolean && r.schema.fields[2].ty == .Varchar
+    // Alternate TO/DEFAULT boolean values.
+    let alt = q(mut s, "WITH RECURSIVE reach(node) AS (SELECT 1 UNION ALL SELECT g.dst FROM g JOIN reach ON g.src = reach.node) CYCLE node SET cyc TO false DEFAULT true USING path SELECT node, cyc, path FROM reach WHERE node = 1 ORDER BY path")?
+    assert alt.rows() == 3
+    assert row_str(alt, 0) == "1|true|1"
+    assert row_str(alt, 1) == "1|false|1/2/3/1"
+    assert row_str(alt, 2) == "1|false|1/3/1"
+    // Composite CYCLE BY columns.
+    let _ = exec_script(mut s, "CREATE TABLE pairs (a BIGINT, b BIGINT); INSERT INTO pairs VALUES (1, 1), (1, 2), (2, 1), (2, 2);")?
+    let comp = q(mut s, "WITH RECURSIVE walk(a, b) AS (SELECT 1, 1 UNION ALL SELECT p.a, p.b FROM walk JOIN pairs AS p ON p.a = walk.b + 1) CYCLE a, b SET cyc TO true DEFAULT false USING pth SELECT a, b, cyc, pth FROM walk ORDER BY pth")?
+    assert comp.rows() >= 2
+    assert row_str(comp, 0) == "1|1|false|1,1"
+    assert row_str(comp, 1) == "2|1|false|1,1/2,1"
+    // SEARCH and CYCLE combined.
+    let both_sql = "WITH RECURSIVE reach(node) AS (SELECT 1 UNION ALL SELECT g.dst FROM g JOIN reach ON g.src = reach.node) SEARCH DEPTH FIRST BY node SET ord CYCLE node SET is_cycle TO true DEFAULT false USING path SELECT node, is_cycle, path, ord FROM reach ORDER BY ord"
+    let both_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $both_sql")?[0])?.message
+    assert both_plan.contains("SEARCH DEPTH FIRST BY [#0] SET ord")
+    assert both_plan.contains("CYCLE BY [#0] SET is_cycle USING path")
+    let both = q(mut s, both_sql)?
+    assert both.rows() == 8
+    assert both.cell(0, 0).to_sql() == "1"
+    assert both.cell(0, 5).to_sql() == "3"
+    assert both.schema.fields[0].name == "node"
+    assert both.schema.fields[1].name == "is_cycle"
+    assert both.schema.fields[2].name == "path"
+    assert both.schema.fields[3].name == "ord"
+    // Validation errors.
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) CYCLE nope SET c TO true DEFAULT false USING p SELECT * FROM r")
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) CYCLE id SET id TO true DEFAULT false USING p SELECT * FROM r")
+    assert expect_error(mut s, "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM r WHERE r.id < 3) CYCLE id SET c TO true USING p SELECT * FROM r")
+}

@@ -1,0 +1,79 @@
+namespace duckblood.generated_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "generated columns compute insert update and trigger old images" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE g(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2)); CREATE TABLE g_infer(a INTEGER, b AS (a + 1)); CREATE TABLE g_order(x INTEGER, g2 INTEGER GENERATED ALWAYS AS (g1 + 1), g1 INTEGER GENERATED ALWAYS AS (x + 1)); CREATE TABLE g_log(old_x INTEGER, old_g2 INTEGER, old_g1 INTEGER, new_x INTEGER, new_g2 INTEGER, new_g1 INTEGER); INSERT INTO g (id, a) VALUES (1, 5), (2, 6); INSERT INTO g VALUES (3, 7); INSERT INTO g SELECT id + 10, a + 1 FROM g WHERE id = 1; INSERT INTO g_infer VALUES (41); INSERT INTO g_order (x) VALUES (1); CREATE TRIGGER g_order_tr AFTER UPDATE ON g_order REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO g_log SELECT o.x, o.g2, o.g1, n.x, n.g2, n.g1 FROM o JOIN n ON true; UPDATE g_order SET x = 10;")?
+    let gr = q(mut s, "SELECT id, a, total FROM g ORDER BY id")?
+    assert gr.rows() == 4
+    assert row_str(gr, 0) == "1|5|10"
+    assert row_str(gr, 1) == "2|6|12"
+    assert row_str(gr, 2) == "3|7|14"
+    assert row_str(gr, 3) == "11|6|12"
+    assert row_str(q(mut s, "SELECT a, b FROM g_infer")?, 0) == "41|42"
+    assert row_str(q(mut s, "SELECT x, g2, g1 FROM g_order")?, 0) == "10|12|11"
+    assert row_str(q(mut s, "SELECT old_x, old_g2, old_g1, new_x, new_g2, new_g1 FROM g_log")?, 0) == "1|3|2|10|12|11"
+}
+
+test "generated column validation metadata and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE gv(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2)); CREATE TABLE gdep(x INTEGER, g2 INTEGER GENERATED ALWAYS AS (g1 + 1), g1 INTEGER GENERATED ALWAYS AS (x + 1)); INSERT INTO gv (id, a) VALUES (1, 4); INSERT INTO gdep (x) VALUES (2);")?
+    assert expect_error(mut s, "CREATE TABLE onlygen(g AS (1))")
+    assert expect_error(mut s, "CREATE TABLE badsub(x INTEGER, g INTEGER GENERATED ALWAYS AS (SELECT 1))")
+    assert expect_error(mut s, "CREATE TABLE badref(x INTEGER, g INTEGER GENERATED ALWAYS AS (missing + 1))")
+    assert expect_error(mut s, "INSERT INTO gv (id, total) VALUES (2, 8)")
+    assert expect_error(mut s, "UPDATE gv SET total = 99")
+    let meta = q(mut s, "SELECT column_name, is_generated, generation_expression FROM duckdb_columns WHERE table_name = 'gv' ORDER BY column_index")?
+    assert meta.rows() == 3
+    assert row_str(meta, 0) == "id|false|NULL"
+    assert row_str(meta, 1) == "a|false|NULL"
+    assert row_str(meta, 2) == "total|true|(a * 2)"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/generated.dbld")?
+        let loaded = duckblood.persist.load_database("/generated.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT total FROM gv")?, 0) == "8"
+        let _ = exec_script(mut s2, "INSERT INTO gv VALUES (2, 5); UPDATE gdep SET x = 4;")?
+        assert row_str(q(mut s2, "SELECT total FROM gv WHERE id = 2")?, 0) == "10"
+        assert row_str(q(mut s2, "SELECT x, g2, g1 FROM gdep")?, 0) == "4|6|5"
+    }
+}

@@ -1,0 +1,63 @@
+namespace duckblood.join_using_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn rows_str(r: duckblood.types.ResultSet) -> str {
+    let out = ""
+    for row in 0..r.rows() {
+        if row > 0u64 { out.push("\n") }
+        for c in 0..r.schema.fields.len() {
+            if c > 0u64 { out.push("|") }
+            out.push(r.cell(c, row).to_sql())
+        }
+    }
+    out
+}
+
+test "JOIN USING coalesces columns for inner left right full and composite keys" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ua(id INTEGER, a VARCHAR); INSERT INTO ua VALUES (1,'x'),(2,'y'),(3,'z'); CREATE TABLE ub(id INTEGER, b VARCHAR); INSERT INTO ub VALUES (2,'p'),(3,'q'),(4,'r');")?
+    let inner = q(mut s, "SELECT * FROM ua JOIN ub USING(id) ORDER BY id")?
+    assert inner.schema.fields.len() == 3u64
+    assert rows_str(inner) == "2|y|p\n3|z|q"
+    let left = q(mut s, "SELECT * FROM ua LEFT JOIN ub USING(id) ORDER BY id")?
+    assert rows_str(left) == "1|x|NULL\n2|y|p\n3|z|q"
+    let right = q(mut s, "SELECT * FROM ua RIGHT JOIN ub USING(id) ORDER BY id")?
+    assert rows_str(right) == "2|y|p\n3|z|q\n4|NULL|r"
+    let full = q(mut s, "SELECT * FROM ua FULL JOIN ub USING(id) ORDER BY id")?
+    assert rows_str(full) == "1|x|NULL\n2|y|p\n3|z|q\n4|NULL|r"
+    let filtered = q(mut s, "SELECT id, a, b FROM ua JOIN ub USING(id) WHERE b = 'q'")?
+    assert filtered.schema.fields.len() == 3u64 && rows_str(filtered) == "3|z|q"
+    let _ = exec_script(mut s, "CREATE TABLE u1(a INTEGER, b INTEGER, x VARCHAR); INSERT INTO u1 VALUES (1,2,'u'),(1,3,'v'); CREATE TABLE u2(a INTEGER, b INTEGER, y VARCHAR); INSERT INTO u2 VALUES (1,2,'p'),(1,4,'q');")?
+    let comp = q(mut s, "SELECT * FROM u1 JOIN u2 USING(a, b) ORDER BY a, b")?
+    assert comp.schema.fields.len() == 4u64 && rows_str(comp) == "1|2|u|p"
+}
+
+test "JOIN USING over INTERVAL HUGEINT and UHUGEINT hash keys" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE iv(i INTERVAL); INSERT INTO iv VALUES (INTERVAL '1' MONTH), (INTERVAL '1' MONTH), (INTERVAL '1' YEAR); CREATE TABLE hv(h HUGEINT); INSERT INTO hv VALUES (42::HUGEINT), ('1267650600228229401496703205376'::HUGEINT); CREATE TABLE uv(u UHUGEINT); INSERT INTO uv VALUES (42::UHUGEINT), (0::UHUGEINT);")?
+    let ir = q(mut s, "SELECT * FROM iv i1 JOIN iv i2 USING(i)")?
+    assert ir.schema.fields.len() == 1u64 && ir.rows() == 5u64
+    let hr = q(mut s, "SELECT * FROM hv h1 JOIN hv h2 USING(h)")?
+    assert hr.schema.fields.len() == 1u64 && rows_str(hr) == "42\n1267650600228229401496703205376"
+    let ur = q(mut s, "SELECT * FROM uv u1 JOIN uv u2 USING(u) ORDER BY 1")?
+    assert ur.schema.fields.len() == 1u64 && rows_str(ur) == "0\n42"
+}

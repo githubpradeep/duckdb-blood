@@ -1,0 +1,107 @@
+namespace duckblood.grouping_sets_tests
+
+priv fn run(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let out = s.execute(st)?
+        match out.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("\t") }
+        out.push(r.chunk.cell(c, row).to_sql())
+    }
+    out
+}
+
+fn result_or_empty(opt: Option<duckblood.types.ResultSet>) -> duckblood.types.ResultSet {
+    match opt {
+        .Some(r) => r.clone(),
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+test "GROUPING SETS ROLLUP CUBE and GROUPING masks" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE gs (course VARCHAR, type VARCHAR, grade INTEGER); INSERT INTO gs VALUES ('CS','Bachelor',8), ('CS','Bachelor',8), ('CS','PhD',10), ('Math','Masters',NULL), ('CS',NULL,7), ('CS',NULL,7), ('Math',NULL,8);")?
+    let r = result_or_empty(run(mut s, "SELECT course, type, COUNT(*) FROM gs GROUP BY GROUPING SETS ((course, type), (course), ()) ORDER BY course, type NULLS LAST, 3")?)
+    assert r.rows() == 8
+    assert row_str(r, 0) == "CS\tBachelor\t2"
+    assert row_str(r, 1) == "CS\tPhD\t1"
+    assert row_str(r, 2) == "CS\tNULL\t2"
+    assert row_str(r, 3) == "CS\tNULL\t5"
+    assert row_str(r, 7) == "NULL\tNULL\t7"
+    let r2 = result_or_empty(run(mut s, "SELECT course, COUNT(*) FROM gs GROUP BY ROLLUP (course) ORDER BY course NULLS FIRST, 2")?)
+    assert r2.rows() == 3
+    assert row_str(r2, 0) == "NULL\t7"
+    assert row_str(r2, 1) == "CS\t5"
+    assert row_str(r2, 2) == "Math\t2"
+    let r3 = result_or_empty(run(mut s, "SELECT GROUPING(course, type), GROUPING(), course, type, COUNT(*) FROM gs GROUP BY CUBE (course, type) ORDER BY 1, 2, 3 NULLS FIRST, 4 NULLS FIRST")?)
+    assert r3.rows() == 12
+    assert row_str(r3, 0) == "0\t0\tCS\tNULL\t2"
+    assert row_str(r3, 5) == "1\t1\tCS\tNULL\t5"
+    assert row_str(r3, 7) == "2\t2\tNULL\tNULL\t3"
+    assert row_str(r3, 11) == "3\t3\tNULL\tNULL\t7"
+    let r4 = result_or_empty(run(mut s, "SELECT GROUPING_ID(course), GROUPING(course, type, course, course, type, type, course), course, type FROM gs GROUP BY CUBE (course, type) ORDER BY 1, 2, 3 NULLS FIRST, 4 NULLS FIRST")?)
+    assert r4.rows() == 12
+    assert row_str(r4, 5) == "0\t38\tCS\tNULL"
+    assert row_str(r4, 7) == "1\t89\tNULL\tNULL"
+}
+
+test "grouping sets empty duplicates nested cross products aliases and ordinals" {
+    let s = duckblood.executor.Session.new()
+    let r = result_or_empty(run(mut s, "SELECT 42 GROUP BY GROUPING SETS ((), ())")?)
+    assert r.rows() == 2
+    let r2 = result_or_empty(run(mut s, "SELECT 42 FROM range(0) GROUP BY GROUPING SETS ((), (), ())")?)
+    assert r2.rows() == 3
+    let _ = run(mut s, "CREATE TABLE gs2 (a INTEGER, b INTEGER); INSERT INTO gs2 VALUES (1, 10), (2, 20), (2, 20);")?
+    let r3 = result_or_empty(run(mut s, "SELECT a % 2 AS x, COUNT(*) AS c FROM gs2 GROUP BY GROUPING SETS ((1), (x), ()) ORDER BY 1 NULLS LAST, 2")?)
+    assert r3.rows() == 5
+    assert row_str(r3, 0) == "0\t2"
+    assert row_str(r3, 1) == "0\t2"
+    assert row_str(r3, 2) == "1\t1"
+    assert row_str(r3, 3) == "1\t1"
+    assert row_str(r3, 4) == "NULL\t3"
+    let r4 = result_or_empty(run(mut s, "SELECT a AS x, b, COUNT(*) FROM gs2 GROUP BY GROUPING SETS (ROLLUP (x)), (), b ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3")?)
+    assert r4.rows() == 4
+    assert row_str(r4, 0) == "1\t10\t1"
+    assert row_str(r4, 3) == "NULL\t20\t2"
+    let _ = run(mut s, "SET default_null_order='nulls_first';")?
+    let r5 = result_or_empty(run(mut s, "SELECT a, b, COUNT(*) FROM gs2 GROUP BY CUBE (a), CUBE (b) ORDER BY ALL")?)
+    assert r5.rows() == 7
+    assert row_str(r5, 0) == "NULL\tNULL\t3"
+    assert row_str(r5, 6) == "2\t20\t2"
+}
+
+test "grouping sets with HAVING windows views and filtered aggregates" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE gs3 (k INTEGER, cat VARCHAR, v INTEGER); INSERT INTO gs3 VALUES (1, 'x', 2), (1, 'x', 4), (2, 'y', 5);")?
+    let r = result_or_empty(run(mut s, "SELECT k, cat, SUM(v) FILTER (WHERE v > 2) FROM gs3 GROUP BY ROLLUP (k, cat) HAVING SUM(v) > 2 OR k IS NULL ORDER BY k NULLS FIRST, cat NULLS FIRST")?)
+    assert r.rows() == 5
+    let w = result_or_empty(run(mut s, "SELECT k, COUNT(*) FROM gs3 GROUP BY GROUPING SETS ((k), ()) QUALIFY row_number() OVER (ORDER BY k NULLS FIRST, COUNT(*) DESC) <= 2 ORDER BY k NULLS FIRST")?)
+    assert w.rows() == 2
+    let _ = run(mut s, "CREATE VIEW gsv AS SELECT k, COUNT(*) AS c FROM gs3 GROUP BY CUBE (k);")?
+    let v = result_or_empty(run(mut s, "SELECT k, c FROM gsv ORDER BY k NULLS LAST")?)
+    assert v.rows() == 3
+    let bad = try {
+        let _ = run(mut s, "SELECT cat FROM gs3 GROUP BY GROUPING SETS ((k), ())")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+    let _ = run(mut s, "RESET disabled_optimizers;")?
+    let _ = run(mut s, "SET disabled_optimizers='unused_columns';")?
+    let ct = result_or_empty(run(mut s, "WITH g AS MATERIALIZED (SELECT 42 AS v FROM range(0) GROUP BY GROUPING SETS ((), ())) SELECT count(*) FROM g CROSS JOIN range(3)")?)
+    assert ct.rows() == 1 && row_str(ct, 0) == "6"
+    let ct2 = result_or_empty(run(mut s, "WITH g AS NOT MATERIALIZED (SELECT k, COUNT(*) AS c FROM gs3 GROUP BY ROLLUP (k)) SELECT count(*) FROM g")?)
+    assert ct2.rows() == 1 && row_str(ct2, 0) == "3"
+}

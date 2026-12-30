@@ -1,0 +1,136 @@
+namespace duckblood.upsert_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "on conflict targets nothing update excluded and conditions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tbl(i INT PRIMARY KEY, j INT UNIQUE, k INT); INSERT INTO tbl VALUES (1, 10, 1), (2, 20, 1), (3, 30, 2);")?
+    let _ = exec_script(mut s, "INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET i = i + 1;")?
+    let r1 = q(mut s, "SELECT i, j, k FROM tbl ORDER BY i")?
+    assert r1.rows() == 3 && row_str(r1, 0) == "1|10|1" && row_str(r1, 1) == "2|20|1" && row_str(r1, 2) == "4|30|2"
+    let _ = exec_script(mut s, "INSERT INTO tbl VALUES (4, 30, 2) ON CONFLICT (i) DO UPDATE SET i = i - 1; INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = k + excluded.k;")?
+    assert row_str(q(mut s, "SELECT k FROM tbl WHERE i = 3")?, 0) == "3"
+    assert error_message(mut s, "INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (k) DO UPDATE SET k = excluded.k").contains("not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT")
+    let c1 = q(mut s, "INSERT INTO tbl VALUES (4, 2, 3), (3, 5, 10) ON CONFLICT (i) DO NOTHING")?
+    assert row_str(c1, 0) == "1"
+    let _ = exec_script(mut s, "INSERT INTO tbl VALUES (3, 3, 10), (3, 3, 10) ON CONFLICT (i) DO UPDATE SET k = excluded.k;")?
+    assert row_str(q(mut s, "SELECT i, j, k FROM tbl WHERE i = 3")?, 0) == "3|30|10"
+    let c2 = q(mut s, "INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = 1 WHERE k < 5")?
+    assert row_str(c2, 0) == "0"
+    let c3 = q(mut s, "INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = 1 WHERE k >= 5")?
+    assert row_str(c3, 0) == "1"
+    assert row_str(q(mut s, "SELECT k FROM tbl WHERE i = 3")?, 0) == "1"
+    assert error_message(mut s, "INSERT INTO tbl VALUES (5, 1, 0), (3, 5, 20) ON CONFLICT DO UPDATE SET k = excluded.k").contains("Conflict target has to be provided")
+    let c4 = q(mut s, "INSERT INTO tbl VALUES (5, 1, 0), (3, 5, 20) ON CONFLICT DO NOTHING")?
+    assert row_str(c4, 0) == "1"
+    let _ = exec_script(mut s, "CREATE TABLE single_c(i INTEGER PRIMARY KEY, j INTEGER, k VARCHAR); INSERT INTO single_c VALUES (5, 1, 'hello'), (1, 10, 'test'); INSERT INTO single_c VALUES (1, 5, 'bye'), (3, 10, 'quack') ON CONFLICT DO UPDATE SET j = excluded.j, k = concat(k, excluded.k);")?
+    assert row_str(q(mut s, "SELECT j, k FROM single_c WHERE i = 1")?, 0) == "5|testbye"
+    assert error_message(mut s, "INSERT INTO tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET i = i - 2").contains("violation")
+    let _ = exec_script(mut s, "CREATE TABLE comp(a INT, b INT, c INT, PRIMARY KEY (a, b)); INSERT INTO comp VALUES (1, 2, 3), (1, 4, 5);")?
+    assert error_message(mut s, "INSERT INTO comp VALUES (1, 4, 7), (1, 8, 4) ON CONFLICT (a) DO UPDATE SET c = 5").contains("not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT")
+    let _ = exec_script(mut s, "INSERT INTO comp VALUES (1, 4, 7), (1, 8, 4) ON CONFLICT (a, b) DO UPDATE SET c = 5;")?
+    let cr = q(mut s, "SELECT c FROM comp WHERE a = 1 AND b = 4")?
+    assert row_str(cr, 0) == "5"
+}
+
+test "on conflict returning generated defaults triggers and restrictions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE users(id BIGINT PRIMARY KEY, username TEXT UNIQUE, email TEXT);")?
+    let r1 = q(mut s, "INSERT INTO users (id, username, email) VALUES (1, 'john_doe', 'john@example.com') ON CONFLICT (username) DO NOTHING RETURNING *")?
+    assert r1.rows() == 1 && row_str(r1, 0) == "1|john_doe|john@example.com"
+    let r2 = q(mut s, "INSERT INTO users (id, username, email) VALUES (1, 'john_doe', 'john@example.com') ON CONFLICT (username) DO NOTHING RETURNING *")?
+    assert r2.rows() == 0
+    let r3 = q(mut s, "INSERT INTO users (id, username, email) VALUES (1, 'john_doe', 'john_new@example.com') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'john_new@example.com' RETURNING *")?
+    assert r3.rows() == 0
+    let r4 = q(mut s, "INSERT INTO users (id, username, email) VALUES (1, 'john_doe', 'john_new@example.com'), (2, 'not_john_doe', 'not_john_new@example.com') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'john_new@example.com' RETURNING *")?
+    assert r4.rows() == 1 && row_str(r4, 0) == "2|not_john_doe|not_john_new@example.com"
+    let r5 = q(mut s, "INSERT INTO users VALUES (3, 'inner', 'test'), (3, 'inner', 'test') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'test' RETURNING *")?
+    assert r5.rows() == 1 && row_str(r5, 0) == "3|inner|test"
+    let r6 = q(mut s, "INSERT INTO users VALUES (3, 'unused', 'updated'), (3, 'unused', 'updated') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'test' RETURNING *")?
+    assert r6.rows() == 1 && row_str(r6, 0) == "3|inner|updated"
+    assert row_str(q(mut s, "SELECT email FROM users WHERE id = 3")?, 0) == "updated"
+    let _ = exec_script(mut s, "CREATE TABLE dflt(a INT PRIMARY KEY DEFAULT 7, b INT DEFAULT 9); INSERT INTO dflt VALUES (1, 1); INSERT INTO dflt(b) VALUES (2) ON CONFLICT (a) DO UPDATE SET b = DEFAULT;")?
+    assert row_str(q(mut s, "SELECT a, b FROM dflt WHERE a = 7")?, 0) == "7|2"
+    let _ = exec_script(mut s, "CREATE TABLE tr_t(id INTEGER PRIMARY KEY, val INTEGER); CREATE TABLE tr_log(msg VARCHAR); CREATE TRIGGER tr_ins AFTER INSERT ON tr_t FOR EACH STATEMENT INSERT INTO tr_log VALUES ('fired'); INSERT INTO tr_t VALUES (1, 10); INSERT INTO tr_t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET val = excluded.val; INSERT INTO tr_t VALUES (1, 30) ON CONFLICT (id) DO NOTHING;")?
+    assert row_str(q(mut s, "SELECT val FROM tr_t WHERE id = 1")?, 0) == "20"
+    assert q(mut s, "SELECT COUNT(*) FROM tr_log")?.cell(0, 0).to_sql() == "3"
+    let _ = exec_script(mut s, "CREATE TABLE row_t(id INTEGER PRIMARY KEY); CREATE TABLE row_log(x INTEGER); CREATE TRIGGER row_trg AFTER INSERT ON row_t FOR EACH ROW INSERT INTO row_log VALUES (NEW.id);")?
+    assert error_message(mut s, "INSERT INTO row_t VALUES (1) ON CONFLICT DO NOTHING").contains("FOR EACH ROW triggers")
+    let _ = exec_script(mut s, "CREATE TABLE ref_t(id INTEGER PRIMARY KEY, v INTEGER); CREATE TABLE ref_log(id INTEGER); CREATE TRIGGER ref_trg AFTER INSERT ON ref_t REFERENCING NEW TABLE AS ins FOR EACH STATEMENT INSERT INTO ref_log SELECT id FROM ins; INSERT INTO ref_t VALUES (1, 10);")?
+    assert error_message(mut s, "INSERT INTO ref_t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v").contains("REFERENCING NEW TABLE AS")
+    let c1 = q(mut s, "INSERT INTO ref_t VALUES (1, 30), (2, 40) ON CONFLICT DO NOTHING")?
+    assert row_str(c1, 0) == "1"
+    assert row_str(q(mut s, "SELECT id FROM ref_log ORDER BY id")?, 1) == "2"
+}
+
+test "insert target aliases or ignore or replace shorthand" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tbl(i INTEGER, j INTEGER UNIQUE); INSERT INTO tbl VALUES (5, 3), (6, 7); INSERT INTO tbl AS test VALUES (3, 5), (8, 3), (2, 6) ON CONFLICT (j) DO UPDATE SET i = excluded.i * 2 WHERE i <= excluded.i;")?
+    let r1 = q(mut s, "SELECT i, j FROM tbl ORDER BY i, j")?
+    assert r1.rows() == 4 && row_str(r1, 0) == "2|6" && row_str(r1, 1) == "3|5" && row_str(r1, 2) == "6|7" && row_str(r1, 3) == "16|3"
+    let _ = exec_script(mut s, "INSERT INTO tbl AS test VALUES (2, 3) ON CONFLICT DO UPDATE SET i = test.i; INSERT INTO tbl AS test VALUES (2, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.j WHERE test.i < 5; INSERT INTO tbl AS test VALUES (2, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.j WHERE test.i >= 5;")?
+    assert row_str(q(mut s, "SELECT i, j FROM tbl WHERE j = 3")?, 0) == "3|3"
+    assert error_message(mut s, "INSERT INTO tbl AS excluded VALUES (8, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.i").contains("Ambiguous reference to table")
+    let _ = exec_script(mut s, "CREATE TABLE sh(a INTEGER, b INTEGER UNIQUE); INSERT INTO sh VALUES (1, 2), (2, 1); INSERT INTO sh VALUES (1, 2) ON CONFLICT DO UPDATE SET a = excluded.a; INSERT OR IGNORE INTO sh VALUES (1, 2), (2, 1); INSERT OR REPLACE INTO sh VALUES (5, 2), (10, 1);")?
+    let shr = q(mut s, "SELECT a, b FROM sh ORDER BY a")?
+    assert shr.rows() == 2 && row_str(shr, 0) == "5|2" && row_str(shr, 1) == "10|1"
+    assert error_message(mut s, "INSERT OR REPLACE INTO sh VALUES (4, 3) ON CONFLICT DO NOTHING").contains("You can not provide both OR")
+    let _ = exec_script(mut s, "CREATE TABLE mc(id INTEGER PRIMARY KEY, uniq INTEGER UNIQUE);")?
+    let c = q(mut s, "INSERT OR IGNORE INTO mc VALUES (1, 1), (2, 1)")?
+    assert row_str(c, 0) == "1"
+    assert row_str(q(mut s, "SELECT uniq FROM mc")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE OR REPLACE TABLE mc2(a INTEGER UNIQUE, b INTEGER UNIQUE);")?
+    assert error_message(mut s, "INSERT OR REPLACE INTO mc2 VALUES (1, 2)").contains("Conflict target has to be provided")
+}
+
+test "duplicate inserted conflict keys short aliases and parenthesized insert" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE gm(number INTEGER PRIMARY KEY, str VARCHAR); INSERT INTO gm VALUES (1, 'd'), (3, 'nope'), (2, 'n'); INSERT INTO gm VALUES (1, 'c'), (6, 'yep'), (3, 'abc'), (4, 'abc'), (7, 'tes'), (2, 'b'), (1, 'c'), (5, 'abc'), (7, 'tes'), (2, 'b') ON CONFLICT (number) DO UPDATE SET str = excluded.str || 'e';")?
+    let gr = q(mut s, "SELECT number, str FROM gm ORDER BY number")?
+    assert gr.rows() == 7 && row_str(gr, 0) == "1|ce" && row_str(gr, 2) == "3|abce" && row_str(gr, 6) == "7|tes"
+    let _ = exec_script(mut s, "CREATE TABLE st(a SHORT PRIMARY KEY, b SHORT); BEGIN TRANSACTION; INSERT INTO st (SELECT 5::SHORT, 4::SHORT); COMMIT;")?
+    assert row_str(q(mut s, "SELECT a, b FROM st")?, 0) == "5|4"
+    let _ = exec_script(mut s, "CREATE TABLE pq(a INTEGER PRIMARY KEY, b INTEGER); INSERT INTO pq (SELECT 1, 10); INSERT INTO pq (SELECT 1, 20) ON CONFLICT (a) DO UPDATE SET b = excluded.b;")?
+    assert row_str(q(mut s, "SELECT a, b FROM pq")?, 0) == "1|20"
+}

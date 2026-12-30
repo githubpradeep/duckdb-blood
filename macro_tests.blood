@@ -1,0 +1,229 @@
+namespace duckblood.macro_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "scalar macros expand with expression arguments nesting and replacement" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE MACRO add1(x) AS x + 1; CREATE MACRO add2(x) AS add1(x) + 1; CREATE MACRO cat(a, b) AS a || b; CREATE MACRO fortytwo() AS 42; CREATE MACRO pick(x, y) AS CASE WHEN x > y THEN x ELSE y END;")?
+    let r = q(mut s, "SELECT add1(4), add2(3), cat('x','y'), fortytwo(), pick(2, 5)")?
+    assert row_str(r, 0) == "5|5|xy|42|5"
+    let expr = q(mut s, "SELECT add1(v * 2) FROM (VALUES (1),(2)) t(v) ORDER BY 1")?
+    assert row_str(expr, 0) == "3"
+    assert row_str(expr, 1) == "5"
+    let agg = q(mut s, "SELECT add1(SUM(v)) FROM (VALUES (1),(2)) t(v)")?
+    assert row_str(agg, 0) == "4"
+    let _ = exec_script(mut s, "CREATE OR REPLACE MACRO add1(x) AS x + 10;")?
+    let replaced = q(mut s, "SELECT add1(3), add2(3)")?
+    assert row_str(replaced, 0) == "13|14"
+    let cat = q(mut s, "SELECT function_name, function_type, parameters, parameter_types, return_type, macro_definition, internal FROM duckdb_functions WHERE function_type = 'MACRO' ORDER BY function_name")?
+    assert cat.rows() == 5
+    assert row_str(cat, 0) == "add1|MACRO|[x]|[]|ANY|x + 10|false"
+    assert row_str(cat, 1) == "add2|MACRO|[x]|[]|ANY|add1(x) + 1|false"
+    assert row_str(cat, 2) == "cat|MACRO|[a, b]|[]|ANY|a || b|false"
+    assert row_str(cat, 3) == "fortytwo|MACRO|[]|[]|ANY|42|false"
+    assert row_str(cat, 4) == "pick|MACRO|[x, y]|[]|ANY|CASE WHEN x > y THEN x ELSE y END|false"
+    let oid = q(mut s, "SELECT COUNT(*), COUNT(DISTINCT function_oid) FROM duckdb_functions WHERE function_type = 'MACRO'")?
+    assert row_str(oid, 0) == "5|5"
+    assert expect_error(mut s, "SELECT add1(1, 2)")
+    assert expect_error(mut s, "SELECT fortytwo(1)")
+    assert expect_error(mut s, "CREATE MACRO add1(x) AS x + 1")
+    assert expect_error(mut s, "CREATE MACRO bad(x) AS x +")
+    let _ = exec_script(mut s, "DROP MACRO add1;")?
+    assert expect_error(mut s, "SELECT add1(2)")
+    assert expect_error(mut s, "DROP MACRO add1")
+    let _ = exec_script(mut s, "DROP MACRO IF EXISTS add1;")?
+}
+
+test "macro schemas temp attached and cascade cleanup with functions catalog" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA ms; SET schema = 'ms'; CREATE MACRO m(x) AS x + 1;")?
+    assert row_str(q(mut s, "SELECT m(4)")?, 0) == "5"
+    assert row_str(q(mut s, "SELECT ms.m(4)")?, 0) == "5"
+    let meta = q(mut s, "SELECT database_name, schema_name, function_name, function_type FROM duckdb_functions WHERE function_name = 'm'")?
+    assert row_str(meta, 0) == "memory|ms|m|MACRO"
+    let _ = exec_script(mut s, "RESET schema; DROP SCHEMA ms CASCADE;")?
+    assert expect_error(mut s, "SELECT m(1)")
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM duckdb_functions WHERE function_name = 'm'")?, 0) == "0"
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS mc; CREATE SCHEMA mc.a; USE mc.a; CREATE MACRO inc(x) AS x + 1;")?
+    assert row_str(q(mut s, "SELECT inc(4)")?, 0) == "5"
+    assert row_str(q(mut s, "SELECT mc.a.inc(4)")?, 0) == "5"
+    let am = q(mut s, "SELECT database_name, schema_name, function_name, function_type FROM duckdb_functions WHERE function_name = 'inc'")?
+    assert row_str(am, 0) == "mc|a|inc|MACRO"
+    let _ = exec_script(mut s, "CREATE TEMP MACRO tm(x) AS x + 100;")?
+    assert row_str(q(mut s, "SELECT tm(1)")?, 0) == "101"
+    assert row_str(q(mut s, "SELECT database_name, schema_name, temporary FROM (SELECT database_name, schema_name, false AS temporary FROM duckdb_functions WHERE function_name = 'tm')")?, 0) == "temp|main|false"
+    let _ = exec_script(mut s, "USE memory; DETACH mc;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM duckdb_functions WHERE database_name = 'mc'")?, 0) == "0"
+    assert expect_error(mut s, "SELECT inc(1)")
+}
+
+test "macros persist through DBLD9 while temp macros remain session local" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE MACRO p_dbl(x) AS x * 2; CREATE TEMP MACRO t_add(x) AS x + 100; ATTACH ':memory:' AS pc; CREATE SCHEMA pc.s; USE pc.s; CREATE MACRO p_inc(x) AS x + 1; USE memory; CREATE SCHEMA s2; SET schema = 's2'; CREATE MACRO s_dbl(x) AS x * 3; RESET schema;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/macros.dbld")?
+        let loaded = duckblood.persist.load_database("/macros.dbld")?
+        assert loaded.macros.len() == 3
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT p_dbl(6)")?, 0) == "12"
+        assert expect_error(mut s2, "SELECT t_add(1)")
+        let ma = q(mut s2, "SELECT database_name, schema_name, function_name, macro_definition FROM duckdb_functions WHERE function_type = 'MACRO' ORDER BY function_name")?
+        assert ma.rows() == 3
+        assert row_str(ma, 0) == "memory|main|p_dbl|x * 2"
+        assert row_str(ma, 1) == "pc|s|p_inc|x + 1"
+        assert row_str(ma, 2) == "memory|s2|s_dbl|x * 3"
+        let _ = exec_script(mut s2, "USE pc.s;")?
+        assert row_str(q(mut s2, "SELECT p_inc(9)")?, 0) == "10"
+        let _ = exec_script(mut s2, "USE memory; DROP MACRO p_dbl; DROP SCHEMA s2 CASCADE;")?
+        assert row_str(q(mut s2, "SELECT COUNT(*) FROM duckdb_functions WHERE function_type = 'MACRO'")?, 0) == "1"
+    }
+}
+
+test "table macros expand in FROM with arguments aliases nesting and catalog metadata" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE MACRO tm1(x) AS TABLE SELECT x AS v, x + 1 AS w; CREATE MACRO tm2(x) AS TABLE SELECT * FROM tm1(x) WHERE v > 0; CREATE MACRO tm3(n) AS TABLE SELECT range AS i FROM range(n); CREATE MACRO tm_glob(pattern) AS TABLE SELECT pattern AS file, 'pattern' AS literal; CREATE MACRO tm_zero() AS TABLE SELECT 42 AS z; CREATE TEMP MACRO tm_tmp(x) AS TABLE SELECT x AS y;")?
+    assert row_str(q(mut s, "SELECT v, w FROM tm1(1 + 4)")?, 0) == "5|6"
+    let aliased = q(mut s, "SELECT t.a, t.b FROM tm1(2) AS t(a, b)")?
+    assert row_str(aliased, 0) == "2|3"
+    let joined = q(mut s, "SELECT a.v, b.w FROM tm1(1) a JOIN tm2(2) b ON a.v < b.v")?
+    assert row_str(joined, 0) == "1|3"
+    assert row_str(q(mut s, "SELECT file, literal FROM tm_glob('not replaced')")?, 0) == "not replaced|pattern"
+    let nums = q(mut s, "SELECT i FROM tm3(3) ORDER BY i")?
+    assert nums.rows() == 3
+    assert row_str(nums, 0) == "0"
+    assert row_str(nums, 2) == "2"
+    assert row_str(q(mut s, "SELECT z FROM tm_zero()")?, 0) == "42"
+    assert row_str(q(mut s, "SELECT y FROM tm_tmp(9)")?, 0) == "9"
+    let cat = q(mut s, "SELECT function_name, function_type, parameters, return_type, macro_definition FROM duckdb_functions WHERE function_type = 'TABLE_MACRO' ORDER BY function_name")?
+    assert cat.rows() == 6
+    assert row_str(cat, 0) == "tm1|TABLE_MACRO|[x]|TABLE|SELECT x AS v, x + 1 AS w"
+    assert row_str(cat, 1) == "tm2|TABLE_MACRO|[x]|TABLE|SELECT * FROM tm1(x) WHERE v > 0"
+    assert row_str(cat, 2) == "tm3|TABLE_MACRO|[n]|TABLE|SELECT range AS i FROM range(n)"
+    assert row_str(cat, 3) == "tm_glob|TABLE_MACRO|[pattern]|TABLE|SELECT pattern AS file, 'pattern' AS literal"
+    assert row_str(cat, 4) == "tm_tmp|TABLE_MACRO|[x]|TABLE|SELECT x AS y"
+    assert row_str(cat, 5) == "tm_zero|TABLE_MACRO|[]|TABLE|SELECT 42 AS z"
+    assert expect_error(mut s, "SELECT * FROM tm1(1, 2)")
+    assert expect_error(mut s, "SELECT * FROM tm1(CAST('bad' AS INTEGER))")
+    assert expect_error(mut s, "CREATE MACRO tm1(x) AS TABLE SELECT x")
+}
+
+test "table macros persist through DBLD9 with schema attached and temp scopes" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE MACRO tm_p(x) AS TABLE SELECT x * 2 AS y; CREATE TEMP MACRO tm_t(x) AS TABLE SELECT x + 7 AS y; CREATE SCHEMA tms; CREATE MACRO tms.tm_s(x) AS TABLE SELECT x + 1 AS z; ATTACH ':memory:' AS tmc; CREATE SCHEMA tmc.a; USE tmc.a; CREATE MACRO tm_a(x) AS TABLE SELECT x + 10 AS w; USE memory;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/table_macros.dbld")?
+        let loaded = duckblood.persist.load_database("/table_macros.dbld")?
+        assert loaded.macros.len() == 3
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT y FROM tm_p(4)")?, 0) == "8"
+        assert expect_error(mut s2, "SELECT * FROM tm_t(1)")
+        assert row_str(q(mut s2, "SELECT z FROM tms.tm_s(4)")?, 0) == "5"
+        let cat = q(mut s2, "SELECT database_name, schema_name, function_name, function_type FROM duckdb_functions WHERE function_type = 'TABLE_MACRO' ORDER BY function_name")?
+        assert cat.rows() == 3
+        assert row_str(cat, 0) == "tmc|a|tm_a|TABLE_MACRO"
+        assert row_str(cat, 1) == "memory|main|tm_p|TABLE_MACRO"
+        assert row_str(cat, 2) == "memory|tms|tm_s|TABLE_MACRO"
+        let _ = exec_script(mut s2, "USE tmc.a;")?
+        assert row_str(q(mut s2, "SELECT w FROM tm_a(1)")?, 0) == "11"
+        let _ = exec_script(mut s2, "USE memory; DROP MACRO TABLE tm_p; DROP SCHEMA tms CASCADE;")?
+        assert row_str(q(mut s2, "SELECT COUNT(*) FROM duckdb_functions WHERE function_type = 'TABLE_MACRO'")?, 0) == "1"
+        assert expect_error(mut s2, "SELECT * FROM tm_p(2)")
+    }
+}
+
+test "scalar macros with subquery bodies expand in caller context" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE nums(a INTEGER); INSERT INTO nums VALUES (1),(2); CREATE MACRO subq(x) AS (SELECT x); CREATE MACRO subq_col(x) AS (SELECT x + 1); CREATE MACRO extract_b(x) AS (SELECT x.a.b); CREATE MACRO has_val(x) AS x IN (SELECT a FROM nums); CREATE MACRO exists_val(x) AS EXISTS(SELECT 1 FROM nums WHERE a = x); CREATE MACRO twice_subq(x) AS subq(x) + subq(x);")?
+    assert row_str(q(mut s, "SELECT subq(3), subq(NULL), extract_b({'a': {'b': 42}}), twice_subq(4)")?, 0) == "3|NULL|42|8"
+    let corr = q(mut s, "SELECT subq(3) + a FROM nums ORDER BY a")?
+    assert corr.rows() == 2 && row_str(corr, 0) == "4" && row_str(corr, 1) == "5"
+    let col = q(mut s, "SELECT subq_col(a) FROM nums ORDER BY a")?
+    assert row_str(col, 0) == "2" && row_str(col, 1) == "3"
+    let inp = q(mut s, "SELECT has_val(1), has_val(9), exists_val(2), exists_val(7)")?
+    assert row_str(inp, 0) == "true|false|true|false"
+    let cat = q(mut s, "SELECT function_name, function_type FROM duckdb_functions WHERE function_name = 'subq'")?
+    assert row_str(cat, 0) == "subq|MACRO"
+}
+
+test "table macro defaults named and correlated arguments persist" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE inputs(q VARCHAR); INSERT INTO inputs VALUES ('a,a'),('b'); CREATE TABLE nums(n INTEGER); INSERT INTO nums VALUES (1),(2),(3); CREATE MACRO gen(start, finish, stride INTEGER := 3) AS TABLE SELECT * FROM generate_series(start, finish, stride); CREATE MACRO named_t(a, b) AS TABLE SELECT a AS x, b AS y; CREATE MACRO defref(a, b := a + 1) AS TABLE SELECT a AS x, b AS y; CREATE MACRO scalar_def(a, b := 10) AS a + b; CREATE MACRO split_tags(q) AS TABLE WITH sel AS (SELECT unnest(string_split(q, ',')) AS tag) SELECT tag FROM sel; CREATE MACRO bigger(q) AS TABLE SELECT n FROM nums WHERE n > q;")?
+    let g1 = q(mut s, "SELECT * FROM gen(0, 6) ORDER BY 1")?
+    assert g1.rows() == 3 && row_str(g1, 0) == "0" && row_str(g1, 2) == "6"
+    let g2 = q(mut s, "SELECT * FROM gen(0, 2, 1) ORDER BY 1")?
+    assert g2.rows() == 3 && row_str(g2, 1) == "1"
+    assert row_str(q(mut s, "SELECT x, y FROM named_t(b := 20, a := 10)")?, 0) == "10|20"
+    assert row_str(q(mut s, "SELECT x, y FROM defref(5)")?, 0) == "5|6"
+    assert row_str(q(mut s, "SELECT scalar_def(3), scalar_def(3, 4)")?, 0) == "13|7"
+    let corr = q(mut s, "SELECT i.q, m.tag FROM inputs i, split_tags(i.q) m ORDER BY i.q, m.tag")?
+    assert corr.rows() == 3
+    assert row_str(corr, 0) == "a,a|a" && row_str(corr, 1) == "a,a|a" && row_str(corr, 2) == "b|b"
+    let big = q(mut s, "SELECT i.q, m.n FROM (VALUES (1)) i(q) JOIN bigger(i.q) m ON true ORDER BY m.n")?
+    assert big.rows() == 2 && row_str(big, 0) == "1|2" && row_str(big, 1) == "1|3"
+    assert expect_error(mut s, "SELECT * FROM named_t(a := 1, a := 2)")
+    assert expect_error(mut s, "SELECT * FROM named_t(z := 1)")
+    let _ = exec_script(mut s, "CREATE MACRO pers(a, b := 7) AS TABLE SELECT a AS x, b AS y;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/macro_args.dbld")?
+        let loaded = duckblood.persist.load_database("/macro_args.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT x, y FROM pers(1)")?, 0) == "1|7"
+        assert row_str(q(mut s2, "SELECT x, y FROM pers(b := 9, a := 2)")?, 0) == "2|9"
+        assert row_str(q(mut s2, "SELECT x, y FROM defref(4)")?, 0) == "4|5"
+    }
+}
+
+test "scalar macros support named out-of-order arguments and reject column conflicts" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE MACRO sub(a, b) AS a - b; CREATE MACRO add_def(a, b := 2) AS a + b; CREATE MACRO mixed(a, b, c := 3) AS a + b + c;")?
+    assert row_str(q(mut s, "SELECT sub(b := 10, a := 3), sub(10, 3)")?, 0) == "-7|7"
+    assert row_str(q(mut s, "SELECT add_def(b := 5, a := 1), add_def(4), mixed(1, c := 10, b := 2)")?, 0) == "6|6|13"
+    assert expect_error(mut s, "SELECT sub(a := 1, a := 2)")
+    assert expect_error(mut s, "SELECT sub(z := 1)")
+    assert expect_error(mut s, "SELECT sub(1, 2, 3)")
+    let _ = exec_script(mut s, "CREATE TABLE ints(a INTEGER); INSERT INTO ints VALUES (1);")?
+    assert expect_error(mut s, "CREATE MACRO bad1(a) AS (SELECT a + a FROM ints)")
+    assert expect_error(mut s, "CREATE MACRO bad2(a) AS (SELECT i.a + a FROM ints i)")
+    let _ = exec_script(mut s, "CREATE MACRO ok1(b) AS (SELECT a + a FROM ints); CREATE MACRO ok2(b) AS (SELECT i.a + b FROM ints i);")?
+    assert row_str(q(mut s, "SELECT ok1(5), ok2(5)")?, 0) == "2|6"
+}

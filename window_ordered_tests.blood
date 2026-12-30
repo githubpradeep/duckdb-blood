@@ -1,0 +1,98 @@
+namespace duckblood.window_ordered_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "ordered FIRST LAST NTH value functions with IGNORE NULLS and EXCLUDE" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "WITH src(id, v) AS (VALUES (1,10),(2,20)) SELECT id, FIRST_VALUE(v ORDER BY v DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW), LAST_VALUE(v ORDER BY v DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW), NTH_VALUE(v, 1 ORDER BY v DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW), NTH_VALUE(v, 0 ORDER BY v DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM src ORDER BY id")?
+    assert r.rows() == 2
+    assert row_str(r, 0) == "1|20|20|20|NULL"
+    assert row_str(r, 1) == "2|10|10|10|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE n(id INTEGER, v INTEGER); INSERT INTO n VALUES (1,1),(2,2),(3,NULL),(4,NULL),(5,5),(6,NULL),(7,NULL);")?
+    let ni = q(mut s, "SELECT id, FIRST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), NTH_VALUE(v, 1 IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM n ORDER BY id")?
+    assert ni.rows() == 7
+    let en = ["1|2|5|2", "2|5|5|5", "3|5|5|5", "4|5|5|5", "5|NULL|NULL|NULL", "6|NULL|NULL|NULL", "7|NULL|NULL|NULL"]
+    for i in 0..7 { assert row_str(ni, i) == en[i] }
+    let resp = q(mut s, "SELECT id, FIRST_VALUE(v RESPECT NULLS) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), LAST_VALUE(v RESPECT NULLS) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM n ORDER BY id")?
+    assert row_str(resp, 1) == "2|2|NULL" && row_str(resp, 2) == "3|NULL|NULL"
+    let ord = q(mut s, "SELECT id, FIRST_VALUE(v ORDER BY v ASC NULLS LAST) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), LAST_VALUE(v ORDER BY v ASC NULLS LAST) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM n ORDER BY id")?
+    assert row_str(ord, 0) == "1|1|1" && row_str(ord, 1) == "2|1|2" && row_str(ord, 2) == "3|1|NULL"
+}
+
+test "ordered LEAD LAG with secondary ORDER BY IGNORE NULLS and validation" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(id INTEGER, val INTEGER); INSERT INTO t VALUES (1,NULL),(2,2),(3,NULL),(4,4);")?
+    let lead = q(mut s, "SELECT id, LAG(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LEAD(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id")?
+    assert lead.rows() == 4
+    let el = ["1|2|NULL", "2|4|NULL", "3|4|2", "4|NULL|2"]
+    for i in 0..4 { assert row_str(lead, i) == el[i] }
+    let def = q(mut s, "SELECT id, LAG(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id), LEAD(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id) FROM t ORDER BY id")?
+    assert def.rows() == 4
+    let ed = ["1|NULL|NULL", "2|NULL|NULL", "3|NULL|2", "4|NULL|2"]
+    for i in 0..4 { assert row_str(def, i) == ed[i] }
+    let _ = exec_script(mut s, "CREATE TABLE u(o INTEGER, v INTEGER); INSERT INTO u VALUES (1,10),(2,20),(3,30),(4,NULL);")?
+    let ud = q(mut s, "SELECT o, LEAD(v, 2, 999 ORDER BY v IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LEAD(v, -1, 999 ORDER BY v IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAG(v, -1, 999 ORDER BY v IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAG(v, 0, -1 IGNORE NULLS) OVER (ORDER BY o) FROM u ORDER BY o")?
+    assert row_str(ud, 0) == "1|30|999|20|10"
+    assert row_str(ud, 1) == "2|999|10|30|20"
+    assert row_str(ud, 3) == "4|999|30|999|NULL"
+    assert row_str(q(mut s, "SELECT SUM(v ORDER BY v DESC) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM u ORDER BY o")?, 2) == "60"
+    assert row_str(q(mut s, "SELECT SUM(v IGNORE NULLS) OVER (ORDER BY o) FROM u")?, 3) == "60"
+    assert expect_error(mut s, "SELECT ROW_NUMBER() OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM u")
+    assert expect_error(mut s, "SELECT FIRST_VALUE(v ORDER BY v) FROM u")
+    assert expect_error(mut s, "SELECT FIRST_VALUE(v IGNORE NULLS) FROM u")
+}
+
+test "ordered aggregate-window arguments and FIRST LAST aggregate windows" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE oa(id INTEGER, q INTEGER, v INTEGER); INSERT INTO oa VALUES (1,1,10),(2,3,20),(3,2,30),(4,4,NULL);")?
+    let r = q(mut s, "SELECT id, FIRST(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), LAST(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), FIRST(v ORDER BY q DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), LAST(v ORDER BY q DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), SUM(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), COUNT(v ORDER BY q) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM oa ORDER BY id")?
+    assert r.rows() == 4
+    let e = ["1|10|10|10|10|10|1", "2|20|10|20|10|30|2", "3|20|10|20|10|60|3", "4|NULL|10|20|10|60|3"]
+    for i in 0..4 { assert row_str(r, i) == e[i] }
+    let _ = exec_script(mut s, "CREATE TABLE nl(id INTEGER, v INTEGER); INSERT INTO nl VALUES (1,NULL),(2,10),(3,NULL),(4,20);")?
+    let nr = q(mut s, "SELECT id, FIRST(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), LAST(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), SUM(v ORDER BY v DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM nl ORDER BY id")?
+    assert nr.rows() == 4
+    let en = ["1|NULL|NULL|NULL", "2|10|10|10", "3|10|10|10", "4|10|20|30"]
+    for i in 0..4 { assert row_str(nr, i) == en[i] }
+    let filt = q(mut s, "SELECT id, SUM(v ORDER BY v DESC) FILTER (WHERE v > 10) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM nl ORDER BY id")?
+    assert row_str(filt, 2) == "3|NULL" && row_str(filt, 3) == "4|20"
+    assert expect_error(mut s, "SELECT COUNT(* ORDER BY id) OVER (ORDER BY id) FROM nl")
+    assert expect_error(mut s, "SELECT SUM(v ORDER BY v) FROM nl")
+}

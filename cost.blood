@@ -1,0 +1,923 @@
+/// Cost-based query planner pass: statistics-backed table/column analysis, selectivity and
+/// cardinality estimation, index-vs-scan and hash-vs-merge/nested-loop operator costing.
+namespace duckblood.cost
+
+/// Statistics for one column, computed from a table snapshot.
+pub struct ColumnStats {
+    pub null_count: u64
+    pub distinct_count: u64
+    pub has_minmax: bool
+    pub min_value: duckblood.types.Value
+    pub max_value: duckblood.types.Value
+}
+
+/// Statistics for one base table.
+pub struct TableStats {
+    pub row_count: u64
+    pub columns: Vec<ColumnStats>
+}
+
+struct RelEst {
+    rows: f64
+    cost: f64
+    selectivity: f64
+    cols: Vec<ColumnStats>
+}
+
+pub fn analyze_table(table: duckblood.storage.Table) -> TableStats fails { duckblood.types.SqlError } {
+    let all = table.read_all()?
+    let nrows = all.chunk.row_count
+    let cols: Vec<ColumnStats> = []
+    for c in 0..table.columns.len() {
+        let distinct: Set<str> = Set.new()
+        let nulls: u64 = 0
+        let has = false
+        let min_v = duckblood.types.Value.Null
+        let max_v = duckblood.types.Value.Null
+        for r in 0..nrows {
+            let v = all.chunk.cell(c, r)
+            if v.is_null() {
+                nulls += 1
+                continue
+            }
+            let _ = distinct.insert(duckblood.executor.encode_value(v.clone()))
+            if !has {
+                min_v = v.clone()
+                max_v = v.clone()
+                has = true
+            } else {
+                if duckblood.types.compare_values(v.clone(), min_v.clone()) == .Less {
+                    min_v = v.clone()
+                }
+                if duckblood.types.compare_values(v.clone(), max_v.clone()) == .Greater {
+                    max_v = v.clone()
+                }
+            }
+        }
+        cols.push(ColumnStats {
+            null_count: nulls,
+            distinct_count: if has { distinct.len() } else { 0 },
+            has_minmax: has,
+            min_value: min_v,
+            max_value: max_v,
+        })
+    }
+    TableStats { row_count: nrows, columns: cols }
+}
+
+pub fn analyze_database(db: duckblood.storage.Database) -> Vec<TableStats> fails { duckblood.types.SqlError } {
+    let out: Vec<TableStats> = []
+    for i in 0..db.tables.len() {
+        out.push(analyze_table(db.tables[i].clone())?)
+    }
+    out
+}
+
+fn lookup_table_stats(db: duckblood.storage.Database, stats: Vec<TableStats>, name: str) -> Option<TableStats> {
+    match db.table_index(name) {
+        .Some(i) => if i < stats.len() { .Some(stats[i].clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn unknown_col(rows: f64) -> ColumnStats {
+    let n = if rows < 1.0 { 1u64 } else { rows.to_u64() }
+    let d = if n > 10 { 10u64 } else { n }
+    ColumnStats { null_count: 0, distinct_count: d, has_minmax: false, min_value: duckblood.types.Value.Null, max_value: duckblood.types.Value.Null }
+}
+
+fn unknown_cols(rows: f64, n: u64) -> Vec<ColumnStats> {
+    let out: Vec<ColumnStats> = []
+    for _ in 0..n {
+        out.push(unknown_col(rows))
+    }
+    out
+}
+
+fn scale_cols(cols: Vec<ColumnStats>, old_rows: f64, new_rows: f64) -> Vec<ColumnStats> {
+    let out: Vec<ColumnStats> = []
+    let factor = if old_rows <= 0.0 { 0.0 } else { new_rows / old_rows }
+    for i in 0..cols.len() {
+        let c = cols[i].clone()
+        let new_nulls = (c.null_count.to_f64() * factor).to_u64()
+        let mut_d = (c.distinct_count.to_f64() * factor).to_u64()
+        if mut_d < 1 && c.distinct_count > 0 && new_rows > 0.0 {
+            mut_d = 1
+        }
+        let max_d = if new_rows < 1.0 { 0u64 } else { new_rows.to_u64() }
+        if mut_d > max_d && max_d > 0 {
+            mut_d = max_d
+        }
+        out.push(ColumnStats {
+            null_count: new_nulls,
+            distinct_count: mut_d,
+            has_minmax: c.has_minmax,
+            min_value: c.min_value.clone(),
+            max_value: c.max_value.clone(),
+        })
+    }
+    out
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn maxf(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn minf(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn log2_approx(n: f64) -> f64 {
+    if n <= 1.0 {
+        return 0.0
+    }
+    let x = n
+    let l: f64 = 0.0
+    while x > 2.0 {
+        x = x / 2.0
+        l += 1.0
+    }
+    l + (x - 1.0)
+}
+
+fn value_as_f64(v: duckblood.types.Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+fn const_expr(exprs: duckblood.plan.BoundExprArena, id: u64) -> Option<duckblood.types.Value> {
+    match exprs.nodes[id].kind {
+        .Const(v) => .Some(v.clone()),
+        .Cast { arg, ty } => match const_expr(exprs, arg) {
+            .Some(v) => {
+                let r: Option<duckblood.types.Value> = try {
+                    .Some(duckblood.types.cast_value(v.clone(), ty)?)
+                } catch {
+                    duckblood.types.SqlError { .. } => .None,
+                }
+                r
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn expr_column(exprs: duckblood.plan.BoundExprArena, id: u64) -> Option<u64> {
+    match exprs.nodes[id].kind {
+        .Column { index } => .Some(index),
+        .Cast { arg, .. } => expr_column(exprs, arg),
+        _ => .None,
+    }
+}
+
+fn col_at(cols: Vec<ColumnStats>, index: u64, rows: f64) -> ColumnStats {
+    if index < cols.len() {
+        cols[index].clone()
+    } else {
+        unknown_col(rows)
+    }
+}
+
+fn non_null_fraction(col: ColumnStats, rows: f64) -> f64 {
+    if rows <= 0.0 {
+        return 0.0
+    }
+    clamp01(1.0 - (col.null_count.to_f64() / rows))
+}
+
+fn eq_selectivity(col: ColumnStats, value: duckblood.types.Value, rows: f64) -> f64 {
+    let nn = non_null_fraction(col, rows)
+    if nn <= 0.0 {
+        return 0.0
+    }
+    if col.has_minmax {
+        if duckblood.types.compare_values(value.clone(), col.min_value.clone()) == .Less {
+            return 0.0
+        }
+        if duckblood.types.compare_values(value.clone(), col.max_value.clone()) == .Greater {
+            return 0.0
+        }
+    }
+    if col.distinct_count > 0 {
+        clamp01(nn / col.distinct_count.to_f64())
+    } else {
+        nn * 0.1
+    }
+}
+
+fn range_selectivity(col: ColumnStats, op: duckblood.ast.BinaryOp, value: duckblood.types.Value, rows: f64) -> f64 {
+    let nn = non_null_fraction(col, rows)
+    if nn <= 0.0 {
+        return 0.0
+    }
+    if !col.has_minmax {
+        return nn * 0.33
+    }
+    // Integer columns: use the discrete inclusive range width so `col > min` is < 100%.
+    match (col.min_value.clone(), col.max_value.clone(), value.clone()) {
+        (.Int(lo_i), .Int(hi_i), .Int(c_i)) => {
+            let span_i = if hi_i >= lo_i { (hi_i - lo_i + 1).to_f64() } else { 1.0 }
+            let frac = match op {
+                .Lt => if c_i <= lo_i { 0.0 } else if c_i > hi_i { 1.0 } else { (c_i - lo_i).to_f64() / span_i },
+                .LtEq => if c_i < lo_i { 0.0 } else if c_i >= hi_i { 1.0 } else { (c_i - lo_i + 1).to_f64() / span_i },
+                .Gt => if c_i < lo_i { 1.0 } else if c_i >= hi_i { 0.0 } else { (hi_i - c_i).to_f64() / span_i },
+                .GtEq => if c_i <= lo_i { 1.0 } else if c_i > hi_i { 0.0 } else { (hi_i - c_i + 1).to_f64() / span_i },
+                .Eq => {
+                    if c_i < lo_i || c_i > hi_i { 0.0 } else if col.distinct_count > 0 { 1.0 / col.distinct_count.to_f64() } else { 1.0 / span_i }
+                },
+                .NotEq => 1.0,
+                _ => 0.33,
+            }
+            return nn * clamp01(frac)
+        },
+        _ => (),
+    }
+    let v = value_as_f64(value.clone())
+    let mn = value_as_f64(col.min_value.clone())
+    let mx = value_as_f64(col.max_value.clone())
+    match (v, mn, mx) {
+        (.Some(c), .Some(lo), .Some(hi)) => {
+            if hi <= lo {
+                let ok = match op {
+                    .Lt => lo < c,
+                    .LtEq => lo <= c,
+                    .Gt => lo > c,
+                    .GtEq => lo >= c,
+                    .Eq => lo == c,
+                    .NotEq => lo != c,
+                    _ => true,
+                }
+                return if ok { nn } else { 0.0 }
+            }
+            let span = hi - lo
+            let frac = match op {
+                .Lt => (c - lo) / span,
+                .LtEq => (c - lo) / span,
+                .Gt => (hi - c) / span,
+                .GtEq => (hi - c) / span,
+                .Eq => {
+                    if c < lo || c > hi { 0.0 } else { if col.distinct_count > 0 { 1.0 / col.distinct_count.to_f64() } else { 0.1 } }
+                },
+                .NotEq => 1.0,
+                _ => 0.33,
+            }
+            nn * clamp01(frac)
+        },
+        _ => nn * 0.33,
+    }
+}
+
+fn flip_range_op(op: duckblood.ast.BinaryOp) -> duckblood.ast.BinaryOp {
+    match op {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        _ => op,
+    }
+}
+
+fn predicate_selectivity(exprs: duckblood.plan.BoundExprArena, id: u64, cols: Vec<ColumnStats>, rows: f64) -> f64 {
+    match exprs.nodes[id].kind {
+        .Const(v) => match v {
+            .Bool(true) => 1.0,
+            .Bool(false) => 0.0,
+            .Null => 0.0,
+            _ => 0.5,
+        },
+        .Unary { op: .Not, arg } => 1.0 - predicate_selectivity(exprs, arg, cols, rows),
+        .Binary { op: .And, left, right } => {
+            let a = predicate_selectivity(exprs, left, cols.clone(), rows)
+            let b = predicate_selectivity(exprs, right, cols, rows)
+            clamp01(a * b)
+        },
+        .Binary { op: .Or, left, right } => {
+            let a = predicate_selectivity(exprs, left, cols.clone(), rows)
+            let b = predicate_selectivity(exprs, right, cols, rows)
+            clamp01(a + b - a * b)
+        },
+        .Binary { op, left, right } => {
+            match op {
+                .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq => {
+                    let lcol = expr_column(exprs, left)
+                    let rcol = expr_column(exprs, right)
+                    let lval = const_expr(exprs, left)
+                    let rval = const_expr(exprs, right)
+                    if lcol is .Some(ci) && rval is .Some(cv) {
+                        let col = col_at(cols, ci, rows)
+                        if op == .Eq { eq_selectivity(col, cv, rows) }
+                        else if op == .NotEq { 1.0 - eq_selectivity(col, cv, rows) }
+                        else { range_selectivity(col, op, cv, rows) }
+                    } else if rcol is .Some(ci) && lval is .Some(cv) {
+                        let col = col_at(cols, ci, rows)
+                        let fop = flip_range_op(op)
+                        if fop == .Eq { eq_selectivity(col, cv, rows) }
+                        else if fop == .NotEq { 1.0 - eq_selectivity(col, cv, rows) }
+                        else { range_selectivity(col, fop, cv, rows) }
+                    } else if lcol is .Some(li) && rcol is .Some(ri) {
+                        if li == ri {
+                            if op == .Eq || op == .LtEq || op == .GtEq { 1.0 } else { 0.0 }
+                        } else { 0.3 }
+                    } else { 0.5 }
+                },
+                _ => 0.5,
+            }
+        },
+        .IsNull { arg, negated } => {
+            match expr_column(exprs, arg) {
+                .Some(ci) => {
+                    let col = col_at(cols, ci, rows)
+                    let frac = if rows > 0.0 { clamp01(col.null_count.to_f64() / rows) } else { 0.0 }
+                    if negated { 1.0 - frac } else { frac }
+                },
+                .None => if negated { 0.9 } else { 0.1 },
+            }
+        },
+        .Between { arg, lo, hi, negated } => {
+            let base = match expr_column(exprs, arg) {
+                .Some(ci) => {
+                    let col = col_at(cols, ci, rows)
+                    let nn = non_null_fraction(col.clone(), rows)
+                    match (const_expr(exprs, lo), const_expr(exprs, hi)) {
+                        (.Some(lv), .Some(hv)) => {
+                            let lf = value_as_f64(lv)
+                            let hf = value_as_f64(hv)
+                            let mn = value_as_f64(col.min_value.clone())
+                            let mx = value_as_f64(col.max_value.clone())
+                            match (lf, hf, mn, mx) {
+                                (.Some(a), .Some(b), .Some(mlo), .Some(mhi)) => {
+                                    if mhi <= mlo {
+                                        if a <= mlo && b >= mhi { nn } else { 0.0 }
+                                    } else {
+                                        let lo_frac = clamp01((a - mlo) / (mhi - mlo))
+                                        let hi_frac = clamp01((b - mlo) / (mhi - mlo))
+                                        nn * clamp01(hi_frac - lo_frac)
+                                    }
+                                },
+                                _ => nn * 0.25,
+                            }
+                        },
+                        _ => nn * 0.25,
+                    }
+                },
+                .None => 0.25,
+            }
+            if negated { 1.0 - base } else { base }
+        },
+        .InList { arg, list, negated } => {
+            let base = match expr_column(exprs, arg) {
+                .Some(ci) => {
+                    let col = col_at(cols, ci, rows)
+                    let total = 0.0
+                    for i in 0..list.len() {
+                        match const_expr(exprs, list[i]) {
+                            .Some(cv) => total += eq_selectivity(col, cv, rows),
+                            .None => (),
+                        }
+                    }
+                    clamp01(total)
+                },
+                .None => 0.1,
+            }
+            if negated { 1.0 - base } else { base }
+        },
+        .Like { negated, .. } => if negated { 0.9 } else { 0.1 },
+        _ => 0.5,
+    }
+}
+
+fn sort_cost(rows: f64) -> f64 {
+    if rows <= 1.0 { rows } else { rows * (log2_approx(rows) + 1.0) }
+}
+
+fn sorted_cols_est(nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, id: u64) -> Vec<u64> {
+    match nodes[id].kind {
+        .Sort { input: _, keys } => {
+            let out: Vec<u64> = []
+            let stop = false
+            for k in keys {
+                if stop { continue }
+                if k.desc { stop = true; continue }
+                match expr_column(exprs, k.expr) {
+                    .Some(index) => if index < nodes[id].schema.fields.len() { out.push(index) } else { stop = true },
+                    .None => stop = true,
+                }
+            }
+            out
+        },
+        .Project { input, exprs: list } => {
+            let child = sorted_cols_est(nodes, exprs, input)
+            let out: Vec<u64> = []
+            let stop = false
+            for c in child {
+                if stop { continue }
+                let found: Option<u64> = .None
+                for i in 0..list.len() {
+                    match expr_column(exprs, list[i]) {
+                        .Some(index) => if index == c && found is .None { found = .Some(i) },
+                        .None => (),
+                    }
+                }
+                match found {
+                    .Some(i) => out.push(i),
+                    .None => stop = true,
+                }
+            }
+            out
+        },
+        .Filter { input, .. } => sorted_cols_est(nodes, exprs, input),
+        .Limit { input, .. } => sorted_cols_est(nodes, exprs, input),
+        _ => [],
+    }
+}
+
+fn can_merge_keys(nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, left: u64, right: u64, left_keys: Vec<u64>, right_keys: Vec<u64>) -> bool {
+    if left_keys.len() == 0 || left_keys.len() != right_keys.len() {
+        return false
+    }
+    let lw = nodes[left].schema.fields.len()
+    let rw = nodes[right].schema.fields.len()
+    let lcols: Vec<u64> = []
+    let rcols: Vec<u64> = []
+    for i in 0..left_keys.len() {
+        match expr_column(exprs, left_keys[i]) {
+            .Some(index) => if index < lw { lcols.push(index) } else { return false },
+            .None => return false,
+        }
+        match expr_column(exprs, right_keys[i]) {
+            .Some(index) => if index >= lw && index < lw + rw { rcols.push(index - lw) } else { return false },
+            .None => return false,
+        }
+    }
+    let lsorted = sorted_cols_est(nodes, exprs, left)
+    let rsorted = sorted_cols_est(nodes, exprs, right)
+    if lsorted.len() < lcols.len() || rsorted.len() < rcols.len() {
+        return false
+    }
+    for i in 0..lcols.len() {
+        if lsorted[i] != lcols[i] || rsorted[i] != rcols[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn equi_join_rows(left: RelEst, right: RelEst, exprs: duckblood.plan.BoundExprArena, left_keys: Vec<u64>, right_keys: Vec<u64>) -> f64 {
+    if left.rows <= 0.0 || right.rows <= 0.0 {
+        return 0.0
+    }
+    let lw = left.cols.len()
+    let mut_l = 1.0
+    let mut_r = 1.0
+    for i in 0..left_keys.len() {
+        match expr_column(exprs, left_keys[i]) {
+            .Some(ci) => {
+                let c = col_at(left.cols, ci, left.rows)
+                let d = if c.distinct_count > 0 { c.distinct_count.to_f64() } else { maxf(1.0, left.rows * 0.1) }
+                mut_l *= d
+            },
+            .None => mut_l *= 10.0,
+        }
+        match expr_column(exprs, right_keys[i]) {
+            .Some(ci) => {
+                let ridx = if ci >= lw { ci - lw } else { ci }
+                let c = col_at(right.cols, ridx, right.rows)
+                let d = if c.distinct_count > 0 { c.distinct_count.to_f64() } else { maxf(1.0, right.rows * 0.1) }
+                mut_r *= d
+            },
+            .None => mut_r *= 10.0,
+        }
+    }
+    let lndv = minf(left.rows, maxf(1.0, mut_l))
+    let rndv = minf(right.rows, maxf(1.0, mut_r))
+    left.rows * right.rows / maxf(1.0, maxf(lndv, rndv))
+}
+
+fn outer_rows(kind: duckblood.ast.JoinKind, left_rows: f64, right_rows: f64, inner_rows: f64) -> f64 {
+    match kind {
+        .Inner | .Cross => inner_rows,
+        .Left => maxf(inner_rows, left_rows),
+        .Right => maxf(inner_rows, right_rows),
+        .Full => maxf(inner_rows, maxf(left_rows, right_rows)),
+    }
+}
+
+fn combine_cols(left: RelEst, right: RelEst) -> Vec<ColumnStats> {
+    let out: Vec<ColumnStats> = []
+    for i in 0..left.cols.len() { out.push(left.cols[i].clone()) }
+    for i in 0..right.cols.len() { out.push(right.cols[i].clone()) }
+    out
+}
+
+fn estimate_join_operator(nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, rels: Vec<RelEst>, ncols: u64, left: u64, right: u64, jk: duckblood.ast.JoinKind, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64>, was_merge: bool) -> (RelEst, Option<duckblood.plan.PlanKind>, duckblood.plan.PlanEstimate) {
+    let le = if left < rels.len() { rels[left].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+    let re = if right < rels.len() { rels[right].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+    let combined_cols = combine_cols(le.clone(), re.clone())
+    let equi_rows = equi_join_rows(le.clone(), re.clone(), exprs, left_keys.clone(), right_keys.clone())
+    let equi_sel = if le.rows * re.rows > 0.0 { clamp01(equi_rows / (le.rows * re.rows)) } else { 0.0 }
+    let mut_residual = 1.0
+    match on {
+        .Some(pid) => {
+            let on_sel = clamp01(predicate_selectivity(exprs, pid, combined_cols.clone(), maxf(1.0, le.rows * re.rows)))
+            if equi_sel > 0.0 {
+                mut_residual = clamp01(on_sel / equi_sel)
+            } else {
+                mut_residual = on_sel
+            }
+        },
+        .None => (),
+    }
+    let inner_rows = equi_rows * mut_residual
+    let out_rows = outer_rows(jk, le.rows, re.rows, inner_rows)
+    let sel = if le.rows * re.rows > 0.0 { clamp01(inner_rows / (le.rows * re.rows)) } else { 0.0 }
+    let sorted_ok = can_merge_keys(nodes.clone(), exprs, left, right, left_keys.clone(), right_keys.clone())
+    let hash_cost = le.cost + re.cost + le.rows + re.rows * 1.2 + out_rows * 0.1
+    let merge_cost = le.cost + re.cost + (if sorted_ok { 0.0 } else { sort_cost(le.rows) + sort_cost(re.rows) }) + le.rows + re.rows + out_rows * 0.05
+    let choose_merge = sorted_ok && merge_cost <= hash_cost
+    let chosen_kind: Option<duckblood.plan.PlanKind> = if choose_merge {
+        if was_merge {
+            .None
+        } else {
+            .Some(duckblood.plan.PlanKind.MergeJoin { left: left, right: right, kind: jk, on: on, left_keys: left_keys.clone(), right_keys: right_keys.clone() })
+        }
+    } else {
+        if was_merge {
+            .Some(duckblood.plan.PlanKind.HashJoin { left: left, right: right, kind: jk, on: on, left_keys: left_keys.clone(), right_keys: right_keys.clone() })
+        } else {
+            .None
+        }
+    }
+    let cost = if choose_merge { merge_cost } else { hash_cost }
+    (RelEst { rows: out_rows, cost: cost, selectivity: sel, cols: combined_cols }, chosen_kind, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: sel })
+}
+
+fn estimate_for_plan(db: duckblood.storage.Database, stats: Vec<TableStats>, nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, id: u64, rels: Vec<RelEst>) -> (RelEst, Option<duckblood.plan.PlanKind>, duckblood.plan.PlanEstimate) fails { duckblood.types.SqlError } {
+    let node = nodes[id].clone()
+    let kind = node.kind.clone()
+    let ncols = node.schema.fields.len()
+    match kind {
+        .Scan { table, alias } => {
+            match lookup_table_stats(db, stats, table.clone()) {
+                .Some(ts) => {
+                    let rows = ts.row_count.to_f64()
+                    let est = RelEst { rows: rows, cost: rows, selectivity: 1.0, cols: ts.columns }
+                    let pe = duckblood.plan.PlanEstimate { rows: rows, cost: rows, selectivity: 1.0 }
+                    (est, .None, pe)
+                },
+                .None => {
+                    let cols = unknown_cols(10.0, ncols)
+                    let est = RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: cols }
+                    (est, .None, duckblood.plan.PlanEstimate { rows: 10.0, cost: 10.0, selectivity: 1.0 })
+                },
+            }
+        },
+        .IndexScan { table, alias, index, bounds } => {
+            match lookup_table_stats(db, stats.clone(), table.clone()) {
+                .Some(ts) => {
+                    let rows_in = ts.row_count.to_f64()
+                    let sel = 1.0
+                    let mut_sel = sel
+                    let ix = db.index(index.clone())?
+                    let idx_cols: Vec<u64> = ix.columns.clone()
+                    for bi in 0..bounds.len() {
+                        let b = bounds[bi]
+                        let col_pos = if b.key_index < idx_cols.len() { idx_cols[b.key_index] } else { b.key_index }
+                        let col = col_at(ts.columns, col_pos, rows_in)
+                        match const_expr(exprs, b.value_expr) {
+                            .Some(cv) => {
+                                let s = match b.op {
+                                    .Eq => eq_selectivity(col, cv, rows_in),
+                                    .Lt => range_selectivity(col, .Lt, cv, rows_in),
+                                    .Le => range_selectivity(col, .LtEq, cv, rows_in),
+                                    .Gt => range_selectivity(col, .Gt, cv, rows_in),
+                                    .Ge => range_selectivity(col, .GtEq, cv, rows_in),
+                                }
+                                mut_sel *= s
+                            },
+                            .None => mut_sel *= 0.25,
+                        }
+                    }
+                    let index_rows = maxf(0.0, rows_in * clamp01(mut_sel))
+                    let index_cost = index_rows + 1.0
+                    if index_cost <= rows_in {
+                        let est = RelEst { rows: index_rows, cost: index_cost, selectivity: clamp01(mut_sel), cols: scale_cols(ts.columns.clone(), rows_in, index_rows) }
+                        let pe = duckblood.plan.PlanEstimate { rows: index_rows, cost: index_cost, selectivity: clamp01(mut_sel) }
+                        (est, .None, pe)
+                    } else {
+                        // Cost-based index-vs-scan choice: a nearly full-range lookup is cheaper as a scan.
+                        let est = RelEst { rows: rows_in, cost: rows_in, selectivity: 1.0, cols: ts.columns.clone() }
+                        let new_kind = duckblood.plan.PlanKind.Scan { table: table.clone(), alias: alias.clone() }
+                        let _ = bounds
+                        (est, .Some(new_kind), duckblood.plan.PlanEstimate { rows: rows_in, cost: rows_in, selectivity: 1.0 })
+                    }
+                },
+                .None => {
+                    let cols = unknown_cols(10.0, ncols)
+                    let est = RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: cols }
+                    (est, .None, duckblood.plan.PlanEstimate { rows: 10.0, cost: 10.0, selectivity: 1.0 })
+                },
+            }
+        },
+        .ValuesOne => {
+            let cols = unknown_cols(1.0, ncols)
+            (RelEst { rows: 1.0, cost: 1.0, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: 1.0, cost: 1.0, selectivity: 1.0 })
+        },
+        .Values { rows: vrows } => {
+            let n = vrows.len().to_f64()
+            let cols = unknown_cols(n, ncols)
+            (RelEst { rows: n, cost: n, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: n, cost: n, selectivity: 1.0 })
+        },
+        .InlineTable { data } => {
+            let n = data.rows.len().to_f64()
+            let cols = unknown_cols(n, ncols)
+            (RelEst { rows: n, cost: n, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: n, cost: n, selectivity: 1.0 })
+        },
+        .Unpivot { input, in_cols, .. } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let mult = if in_cols.len() > 0 { in_cols.len().to_f64() } else { 1.0 }
+            let rows = child.rows * mult
+            let cost = child.cost + rows
+            let cols = unknown_cols(rows, ncols)
+            (RelEst { rows: rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: rows, cost: cost, selectivity: 1.0 })
+        },
+        .RangeFunction { name: _, args, inclusive } => {
+            let mut_n = 10.0
+            if args.len() == 1 {
+                match const_expr(exprs, args[0]) {
+                    .Some(.Int(v)) => mut_n = if v < 0 { 0.0 } else { v.to_f64() },
+                    _ => (),
+                }
+                if inclusive { mut_n = maxf(0.0, mut_n) } else { mut_n = maxf(0.0, mut_n) }
+            } else if args.len() >= 2 {
+                match (const_expr(exprs, args[0]), const_expr(exprs, args[1])) {
+                    (.Some(.Int(a)), .Some(.Int(b))) => {
+                        let step = if args.len() >= 3 { match const_expr(exprs, args[2]) { .Some(.Int(s)) => if s == 0 { 1 } else { s }, _ => 1 } } else { 1 }
+                        if step > 0 {
+                            let end_v = if inclusive { b + 1 } else { b }
+                            if end_v > a { mut_n = ((end_v - a + step - 1) / step).to_f64() } else { mut_n = 0.0 }
+                        } else if step < 0 {
+                            let end_v = if inclusive { b - 1 } else { b }
+                            if a > end_v { mut_n = ((a - end_v - step - 1) / (0 - step)).to_f64() } else { mut_n = 0.0 }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let cols = unknown_cols(mut_n, ncols)
+            (RelEst { rows: mut_n, cost: mut_n, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: mut_n, cost: mut_n, selectivity: 1.0 })
+        },
+        .DynamicTableFunction { name: _, path_expr: _, header: _ } | .UnnestFunction { arg: _ } => {
+            let cols = unknown_cols(10.0, ncols)
+            (RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: 10.0, cost: 10.0, selectivity: 1.0 })
+        },
+        .Filter { input, predicate } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let sel = clamp01(predicate_selectivity(exprs, predicate, child.cols.clone(), child.rows))
+            let out_rows = maxf(0.0, child.rows * sel)
+            let cols = scale_cols(child.cols.clone(), child.rows, out_rows)
+            let cost = child.cost + child.rows * 0.5
+            (RelEst { rows: out_rows, cost: cost, selectivity: sel, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: sel })
+        },
+        .Project { input, exprs: list } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let cols: Vec<ColumnStats> = []
+            for i in 0..list.len() {
+                match expr_column(exprs, list[i]) {
+                    .Some(ci) => cols.push(col_at(child.cols, ci, child.rows)),
+                    .None => {
+                        match const_expr(exprs, list[i]) {
+                            .Some(_) => cols.push(ColumnStats { null_count: 0, distinct_count: 1, has_minmax: false, min_value: duckblood.types.Value.Null, max_value: duckblood.types.Value.Null }),
+                            .None => cols.push(unknown_col(clamp01(child.rows * 0.5))),
+                        }
+                    },
+                }
+            }
+            let cost = child.cost + child.rows * 0.05
+            (RelEst { rows: child.rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: child.rows, cost: cost, selectivity: 1.0 })
+        },
+        .Aggregate { input, group_by, aggs, .. } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let out_rows = if group_by.len() == 0 {
+                1.0
+            } else {
+                let mut_d = 1.0
+                for gi in 0..group_by.len() {
+                    match expr_column(exprs, group_by[gi]) {
+                        .Some(ci) => {
+                            let c = col_at(child.cols, ci, child.rows)
+                            let d = if c.distinct_count > 0 { c.distinct_count.to_f64() } else { maxf(1.0, child.rows * 0.1) }
+                            mut_d *= d
+                        },
+                        .None => mut_d *= 10.0,
+                    }
+                }
+                maxf(1.0, minf(child.rows, mut_d))
+            }
+            let cols: Vec<ColumnStats> = []
+            for gi in 0..group_by.len() {
+                match expr_column(exprs, group_by[gi]) {
+                    .Some(ci) => cols.push(col_at(child.cols, ci, child.rows)),
+                    .None => cols.push(unknown_col(out_rows)),
+                }
+            }
+            for _ in 0..aggs.len() {
+                cols.push(unknown_col(out_rows))
+            }
+            while cols.len() < ncols { cols.push(unknown_col(out_rows)) }
+            let cost = child.cost + child.rows * 0.2 + out_rows
+            (RelEst { rows: out_rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: 1.0 })
+        },
+        .Join { left, right, kind: jk, on } => {
+            let le = if left < rels.len() { rels[left].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let re = if right < rels.len() { rels[right].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let combined_cols = combine_cols(le.clone(), re.clone())
+            let pred_sel = match on {
+                .Some(pid) => clamp01(predicate_selectivity(exprs, pid, combined_cols.clone(), maxf(1.0, le.rows * re.rows))),
+                .None => 1.0,
+            }
+            let inner_rows = le.rows * re.rows * pred_sel
+            let out_rows = outer_rows(jk, le.rows, re.rows, inner_rows)
+            let cost = le.cost + re.cost + le.rows * re.rows + out_rows * 0.1
+            let sel = if le.rows * re.rows > 0.0 { clamp01(inner_rows / (le.rows * re.rows)) } else { 0.0 }
+            (RelEst { rows: out_rows, cost: cost, selectivity: sel, cols: combined_cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: sel })
+        },
+        .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            estimate_join_operator(nodes.clone(), exprs, rels, ncols, left, right, jk, on, left_keys, right_keys, false)
+        },
+        .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            estimate_join_operator(nodes.clone(), exprs, rels, ncols, left, right, jk, on, left_keys, right_keys, true)
+        },
+        .LateralJoin { left, right, kind: jk, on } => {
+            let le = if left < rels.len() { rels[left].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let re = if right < rels.len() { rels[right].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let combined_cols = combine_cols(le.clone(), re.clone())
+            let inner_rows = le.rows * re.rows
+            let out_rows = outer_rows(jk, le.rows, re.rows, inner_rows)
+            let cost = le.cost + le.rows * re.cost
+            let sel = if le.rows * re.rows > 0.0 { 1.0 } else { 0.0 }
+            (RelEst { rows: out_rows, cost: cost, selectivity: sel, cols: combined_cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: sel })
+        },
+        .Sort { input, keys } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let cost = child.cost + sort_cost(child.rows)
+            (RelEst { rows: child.rows, cost: cost, selectivity: 1.0, cols: child.cols }, .None, duckblood.plan.PlanEstimate { rows: child.rows, cost: cost, selectivity: 1.0 })
+        },
+        .Limit { input, limit, offset } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let out_rows = match limit {
+                .Some(l) => minf(child.rows, l.to_f64()),
+                .None => maxf(0.0, child.rows - offset.to_f64()),
+            }
+            let sel = if child.rows > 0.0 { clamp01(out_rows / child.rows) } else { 1.0 }
+            let cost = child.cost + out_rows
+            (RelEst { rows: out_rows, cost: cost, selectivity: sel, cols: child.cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: sel })
+        },
+        .Distinct { input } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let mut_d = 1.0
+            for ci in 0..child.cols.len() {
+                let d = if child.cols[ci].distinct_count > 0 { child.cols[ci].distinct_count.to_f64() } else { maxf(1.0, child.rows * 0.5) }
+                mut_d *= d
+            }
+            let out_rows = maxf(1.0, minf(child.rows, mut_d))
+            let cost = child.cost + child.rows
+            (RelEst { rows: out_rows, cost: cost, selectivity: 1.0, cols: scale_cols(child.cols, child.rows, out_rows) }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: 1.0 })
+        },
+        .SetOp { op, all: _, left, right } => {
+            let le = if left < rels.len() { rels[left].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let re = if right < rels.len() { rels[right].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let out_rows = match op {
+                .Union => le.rows + re.rows,
+                .Intersect => minf(le.rows, re.rows),
+                .Except => maxf(0.0, le.rows - re.rows),
+            }
+            let cost = le.cost + re.cost + out_rows
+            (RelEst { rows: out_rows, cost: cost, selectivity: 1.0, cols: le.cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: 1.0 })
+        },
+        .Window { input, functions } => {
+            let child = if input < rels.len() { rels[input].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let cols: Vec<ColumnStats> = child.cols.clone()
+            while cols.len() < ncols { cols.push(unknown_col(child.rows)) }
+            let cost = child.cost + sort_cost(child.rows) + child.rows
+            (RelEst { rows: child.rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: child.rows, cost: cost, selectivity: 1.0 })
+        },
+        .RecursiveCte { anchor, step, union_all: _, work_table: _, search: _, cycle: _ } => {
+            let mut_ar = 1.0
+            let mut_ac = 1.0
+            if anchor < exprs.subplans.len() {
+                let sp = exprs.subplans[anchor].clone()
+                if sp.root < sp.estimates.len() {
+                    mut_ar = sp.estimates[sp.root].rows
+                    mut_ac = sp.estimates[sp.root].cost
+                }
+            }
+            let mut_sr = mut_ar
+            let mut_sc = mut_ac
+            if step < exprs.subplans.len() {
+                let sp2 = exprs.subplans[step].clone()
+                if sp2.root < sp2.estimates.len() {
+                    mut_sr = sp2.estimates[sp2.root].rows
+                    mut_sc = sp2.estimates[sp2.root].cost
+                }
+            }
+            let out_rows = maxf(mut_ar, mut_ar + mut_sr)
+            let cost = mut_ac + mut_sc * 3.0
+            let cols = unknown_cols(out_rows, ncols)
+            (RelEst { rows: out_rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: 1.0 })
+        },
+    }
+}
+
+priv fn child_nodes(kind: duckblood.plan.PlanKind, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match kind {
+        .Filter { input, .. } => if input < n { out.push(input) },
+        .Project { input, .. } => if input < n { out.push(input) },
+        .Aggregate { input, .. } => if input < n { out.push(input) },
+        .Sort { input, .. } => if input < n { out.push(input) },
+        .Limit { input, .. } => if input < n { out.push(input) },
+        .Distinct { input } => if input < n { out.push(input) },
+        .Window { input, .. } => if input < n { out.push(input) },
+        .Join { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        .HashJoin { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        .MergeJoin { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        .LateralJoin { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        .SetOp { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn ensure_estimate(db: duckblood.storage.Database, stats: Vec<TableStats>, nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, id: u64, mut rels: Vec<RelEst>, mut estimates: Vec<duckblood.plan.PlanEstimate>, mut chosen: Vec<Option<duckblood.plan.PlanKind>>, mut done: Vec<bool>) fails { duckblood.types.SqlError } {
+    if id >= nodes.len() || done[id] {
+        return
+    }
+    done[id] = true
+    let children = child_nodes(nodes[id].kind.clone(), nodes.len())
+    for ci in 0..children.len() {
+        let cid = children[ci]
+        if cid != id && cid < nodes.len() {
+            ensure_estimate(db, stats, nodes, exprs, cid, mut rels, mut estimates, mut chosen, mut done)?
+        }
+    }
+    let child_rels = rels.clone()
+    let computed = estimate_for_plan(db, stats, nodes, exprs, id, child_rels)?
+    rels[id] = computed.0
+    estimates[id] = computed.2
+    chosen[id] = computed.1
+}
+
+/// Run the cost-based planning pass: compute node estimates and choose physical scan/join
+/// operators (Seq Scan vs Index Scan, Hash Join vs Merge Join) using the cost model.
+pub fn plan_costs(db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan) -> duckblood.plan.QueryPlan fails { duckblood.types.SqlError } {
+    let stats = analyze_database(db)?
+    let nodes = plan.nodes.clone()
+    let exprs = plan.exprs.clone()
+    let n = nodes.len()
+    let rels: Vec<RelEst> = []
+    let estimates: Vec<duckblood.plan.PlanEstimate> = []
+    let chosen: Vec<Option<duckblood.plan.PlanKind>> = []
+    let done: Vec<bool> = []
+    for _ in 0..n {
+        rels.push(RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: [] })
+        estimates.push(duckblood.plan.PlanEstimate { rows: 10.0, cost: 10.0, selectivity: 1.0 })
+        chosen.push(.None)
+        done.push(false)
+    }
+    ensure_estimate(db, stats, nodes, exprs, plan.root, mut rels, mut estimates, mut chosen, mut done)?
+    let out_nodes = plan.nodes.clone()
+    for i in 0..n {
+        match chosen[i].clone() {
+            .Some(new_kind) => {
+                out_nodes[i] = duckblood.plan.PlanNode { kind: new_kind, schema: out_nodes[i].schema.clone_schema() }
+            },
+            .None => (),
+        }
+    }
+    duckblood.plan.QueryPlan { nodes: out_nodes, root: plan.root, exprs: exprs, estimates: estimates }
+}

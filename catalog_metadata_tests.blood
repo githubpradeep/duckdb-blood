@@ -1,0 +1,118 @@
+namespace duckblood.catalog_metadata_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "duckdb_constraints reports not null primary key unique and foreign keys" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a INTEGER NOT NULL, b INTEGER UNIQUE, c INTEGER, d INTEGER, PRIMARY KEY(a,b), CONSTRAINT uq UNIQUE(c), CONSTRAINT fk1 FOREIGN KEY (d) REFERENCES p(id) ON DELETE CASCADE); CREATE TABLE ch(id INTEGER, k INTEGER, FOREIGN KEY (k) REFERENCES p(id)); CREATE TEMP TABLE tt(x INTEGER NOT NULL UNIQUE);")?
+    let c = q(mut s, "SELECT table_name, constraint_name, constraint_type, constraint_text, constraint_column_names, constraint_column_indexes FROM duckdb_constraints WHERE table_name IN ('p','t','ch') ORDER BY constraint_oid")?
+    assert c.rows() == 9
+    assert row_str(c, 0) == "p|p_id_not_null|NOT NULL|NOT NULL|[id]|[0]"
+    assert row_str(c, 1) == "p|p_id_pkey|PRIMARY KEY|PRIMARY KEY(id)|[id]|[0]"
+    assert row_str(c, 2) == "t|t_a_not_null|NOT NULL|NOT NULL|[a]|[0]"
+    assert row_str(c, 3) == "t|t_b_not_null|NOT NULL|NOT NULL|[b]|[1]"
+    assert row_str(c, 4) == "t|t_b_key|UNIQUE|UNIQUE(b)|[b]|[1]"
+    assert row_str(c, 5) == "t|t_a_b_pkey|PRIMARY KEY|PRIMARY KEY(a,b)|[a, b]|[0, 1]"
+    assert row_str(c, 6) == "t|t_c_key|UNIQUE|UNIQUE(c)|[c]|[2]"
+    assert row_str(c, 7) == "t|t_d_id_fkey|FOREIGN KEY|FOREIGN KEY (d) REFERENCES p(id) ON DELETE CASCADE|[d]|[3]"
+    assert row_str(c, 8) == "ch|ch_k_id_fkey|FOREIGN KEY|FOREIGN KEY (k) REFERENCES p(id)|[k]|[1]"
+    let tmp = q(mut s, "SELECT database_name, schema_name, table_name, constraint_type FROM duckdb_constraints() WHERE table_name = 'tt' ORDER BY constraint_oid")?
+    assert tmp.rows() == 2
+    assert row_str(tmp, 0) == "temp|main|tt|NOT NULL"
+    assert row_str(tmp, 1) == "temp|main|tt|UNIQUE"
+    let join = q(mut s, "SELECT t.table_name, c.constraint_type FROM duckdb_constraints c JOIN duckdb_tables t USING (table_oid) WHERE t.table_name = 'tt' AND c.constraint_type = 'UNIQUE'")?
+    assert row_str(join, 0) == "tt|UNIQUE"
+    let attached = q(mut s, "ATTACH ':memory:' AS c2; CREATE SCHEMA c2.s; CREATE TABLE c2.s.x(a INTEGER PRIMARY KEY); SELECT database_name, schema_name, table_name, constraint_type FROM duckdb_constraints WHERE database_name = 'c2' ORDER BY constraint_oid")?
+    assert attached.rows() == 2
+    assert row_str(attached, 0) == "c2|s|x|NOT NULL"
+    assert row_str(attached, 1) == "c2|s|x|PRIMARY KEY"
+    assert expect_error(mut s, "SELECT * FROM duckdb_constraints(1)")
+}
+
+test "duckdb_types and duckdb_settings reflect current session settings" {
+    let s = duckblood.executor.Session.new()
+    let t = q(mut s, "SELECT type_name, logical_type, type_size, internal FROM duckdb_types() WHERE type_name IN ('BOOLEAN','BIGINT','TIMESTAMPTZ','LIST') ORDER BY type_oid")?
+    assert t.rows() == 4
+    assert row_str(t, 0) == "BOOLEAN|BOOLEAN|1|false"
+    assert row_str(t, 1) == "BIGINT|BIGINT|8|false"
+    assert row_str(t, 2) == "TIMESTAMPTZ|TIMESTAMPTZ|8|false"
+    assert row_str(t, 3) == "LIST|LIST|-1|false"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_types")?.cell(0, 0).to_sql() == "19"
+    assert q(mut s, "SELECT COUNT(DISTINCT type_oid) FROM duckdb_types")?.cell(0, 0).to_sql() == "19"
+    let st0 = q(mut s, "SELECT name, value, input_type, scope FROM duckdb_settings WHERE name IN ('TimeZone','Calendar','null_order','search_path','schema') ORDER BY name")?
+    assert st0.rows() == 5
+    assert row_str(st0, 0) == "Calendar|gregorian|VARCHAR|LOCAL"
+    assert row_str(st0, 1) == "TimeZone|UTC|VARCHAR|LOCAL"
+    assert row_str(st0, 2) == "null_order|NULLS_LAST|VARCHAR|LOCAL"
+    assert row_str(st0, 3) == "schema|main|VARCHAR|LOCAL"
+    assert row_str(st0, 4) == "search_path|temp,main|VARCHAR|LOCAL"
+    let _ = exec_script(mut s, "SET TimeZone='pacific/honolulu'; SET null_order='NULLS_FIRST';")?
+    let st1 = q(mut s, "SELECT (SELECT value FROM duckdb_settings WHERE name = 'TimeZone'), (SELECT value FROM duckdb_settings WHERE name = 'default_null_order'), current_setting('TimeZone'), current_setting('null_order')")?
+    assert row_str(st1, 0) == "Pacific/Honolulu|NULLS_FIRST|Pacific/Honolulu|NULLS_FIRST"
+    let _ = exec_script(mut s, "RESET null_order; RESET TimeZone;")?
+    assert row_str(q(mut s, "SELECT current_setting('null_order'), current_setting('TimeZone')")?, 0) == "NULLS_LAST|UTC"
+    assert expect_error(mut s, "SET null_order='sideways'")
+}
+
+test "constraint metadata types and settings persist through DBLD9" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS c2; CREATE SCHEMA c2.s; CREATE TABLE c2.s.p(id INTEGER PRIMARY KEY); CREATE TABLE c2.s.t(a INTEGER NOT NULL, b INTEGER, FOREIGN KEY (b) REFERENCES c2.s.p(id)); SET TimeZone='America/New_York'; SET default_null_order='nulls_first';")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/meta.dbld")?
+        let loaded = duckblood.persist.load_database("/meta.dbld")?
+        assert loaded.time_zone == "America/New_York"
+        assert loaded.default_null_order_first
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT value FROM duckdb_settings WHERE name = 'TimeZone'")?, 0) == "America/New_York"
+        assert row_str(q(mut s2, "SELECT value FROM duckdb_settings WHERE name = 'default_null_order'")?, 0) == "NULLS_FIRST"
+        assert row_str(q(mut s2, "SELECT current_setting('TimeZone'), current_setting('null_order')")?, 0) == "America/New_York|NULLS_FIRST"
+        let c = q(mut s2, "SELECT database_name, schema_name, table_name, constraint_type, constraint_text FROM duckdb_constraints WHERE database_name = 'c2' ORDER BY constraint_oid")?
+        assert c.rows() == 4
+        assert row_str(c, 0) == "c2|s|p|NOT NULL|NOT NULL"
+        assert row_str(c, 1) == "c2|s|p|PRIMARY KEY|PRIMARY KEY(id)"
+        assert row_str(c, 2) == "c2|s|t|NOT NULL|NOT NULL"
+        assert row_str(c, 3) == "c2|s|t|FOREIGN KEY|FOREIGN KEY (b) REFERENCES c2.s.p(id)"
+        let fk = q(mut s2, "SELECT constraint_text, constraint_column_names FROM duckdb_constraints WHERE constraint_type = 'FOREIGN KEY'")?
+        assert row_str(fk, 0) == "FOREIGN KEY (b) REFERENCES c2.s.p(id)|[b]"
+        let _ = exec_script(mut s2, "DROP TABLE c2.s.t; DROP TABLE c2.s.p;")?
+        assert q(mut s2, "SELECT COUNT(*) FROM duckdb_constraints WHERE database_name = 'c2'")?.cell(0, 0).to_sql() == "0"
+    }
+}

@@ -1,0 +1,193 @@
+namespace duckblood.list_unnest_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "LIST literals storage casts and comparisons" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT [1, 2, 3] AS a, ARRAY[1.5, 2.5] AS b, ['x', 'y'] AS c, [true, false] AS d, [1, NULL] AS e, [] AS f")?
+    assert r.rows() == 1
+    assert row_str(r, 0) == "[1, 2, 3]|[1.5, 2.5]|[x, y]|[true, false]|[1, NULL]|[]"
+    assert r.schema.fields[0].ty == .ListInteger
+    assert r.schema.fields[1].ty == .ListDouble
+    assert r.schema.fields[2].ty == .ListVarchar
+    assert r.schema.fields[3].ty == .ListBoolean
+    assert r.schema.fields[4].ty == .ListInteger
+    let cast = q(mut s, "SELECT CAST([1, 2] AS DOUBLE[]) AS d, CAST([1, 2] AS VARCHAR[]) AS s")?
+    assert row_str(cast, 0) == "[1.0, 2.0]|[1, 2]"
+    let cmp = q(mut s, "SELECT [1, 2] = [1, 2] AS eq, [1, 2] = [2, 1] AS ne, [1, 2] < [1, 3] AS lt")?
+    assert row_str(cmp, 0) == "true|false|true"
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, tags VARCHAR[], nums INTEGER[]); INSERT INTO t VALUES (1, ['a', 'b'], [1, 2, 3]), (2, [], []), (3, NULL, NULL);")?
+    let all = q(mut s, "SELECT id, tags, nums FROM t ORDER BY id")?
+    assert all.rows() == 3
+    assert row_str(all, 0) == "1|[a, b]|[1, 2, 3]"
+    assert row_str(all, 1) == "2|[]|[]"
+    assert row_str(all, 2) == "3|NULL|NULL"
+    let _ = exec_script(mut s, "UPDATE t SET nums = [9, 8] WHERE id = 1; INSERT INTO t VALUES (4, ['z'], [42]);")?
+    let changed = q(mut s, "SELECT id, nums FROM t ORDER BY id")?
+    assert row_str(changed, 0) == "1|[9, 8]"
+    assert row_str(changed, 3) == "4|[42]"
+    let nested = q(mut s, "SELECT [[1, 2], [3]] AS n, [[1, 2], [3]][1] AS first, [[1, 2], [3]][1][2] AS v")?
+    assert row_str(nested, 0) == "[[1, 2], [3]]|[1, 2]|2"
+    // Explicit nested list type syntax is accepted.
+    let _ = exec_script(mut s, "CREATE TABLE nest (a INTEGER[][]); INSERT INTO nest VALUES ([[1, 2], [3, 4]]), ([]);")?
+    let nr = q(mut s, "SELECT a FROM nest ORDER BY a")?
+    assert nr.rows() == 2
+    assert row_str(nr, 0) == "[]"
+    assert row_str(nr, 1) == "[[1, 2], [3, 4]]"
+    assert expect_error(mut s, "SELECT [1, 'a']")
+}
+
+test "UNNEST table function forms and errors" {
+    let s = duckblood.executor.Session.new()
+    let lit = q(mut s, "SELECT x FROM UNNEST([10, 20, 30]) AS u(x) ORDER BY x")?
+    assert lit.rows() == 3
+    assert row_str(lit, 0) == "10" && row_str(lit, 2) == "30"
+    assert lit.schema.fields[0].name == "x" && lit.schema.fields[0].ty == .Integer
+    let strs = q(mut s, "SELECT s FROM UNNEST(ARRAY['a', 'b']) AS u(s)")?
+    assert strs.rows() == 2 && row_str(strs, 0) == "a" && row_str(strs, 1) == "b"
+    let none = q(mut s, "SELECT COUNT(*) FROM UNNEST([]) AS e(v)")?
+    assert row_str(none, 0) == "0"
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, items INTEGER[]); INSERT INTO t VALUES (1, [1, 2, 3]), (2, []), (3, NULL), (4, [7]);")?
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT t.id, x.v FROM t LEFT JOIN LATERAL UNNEST(t.items) AS x(v) ON true")?[0])?.message
+    assert plan.contains("UNNEST [OUTER#0.#1]")
+    let lat = q(mut s, "SELECT t.id, x.v FROM t LEFT JOIN LATERAL UNNEST(t.items) AS x(v) ON true ORDER BY t.id, x.v")?
+    assert lat.rows() == 6
+    assert row_str(lat, 0) == "1|1"
+    assert row_str(lat, 1) == "1|2"
+    assert row_str(lat, 2) == "1|3"
+    assert row_str(lat, 3) == "2|NULL"
+    assert row_str(lat, 4) == "3|NULL"
+    assert row_str(lat, 5) == "4|7"
+    let inner = q(mut s, "SELECT t.id, x.v FROM t CROSS JOIN LATERAL UNNEST(t.items) AS x(v) ORDER BY t.id, x.v")?
+    assert inner.rows() == 4
+    assert row_str(inner, 3) == "4|7"
+    assert expect_error(mut s, "SELECT * FROM UNNEST(5) AS u(x)")
+    assert expect_error(mut s, "SELECT * FROM UNNEST([1], [2]) AS u(x)")
+    let _ = exec_script(mut s, "CREATE TABLE untyped (a LIST); INSERT INTO untyped VALUES ([1, 2]);")?
+    assert expect_error(mut s, "SELECT * FROM UNNEST((SELECT a FROM untyped)) AS u(x)")
+}
+
+test "LIST cells persist through DBLD9 checkpoints and WAL" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE docs (id BIGINT PRIMARY KEY, tags VARCHAR[], nums INTEGER[]); INSERT INTO docs VALUES (1, ['a', 'b'], [1, 2]), (2, [], NULL), (3, NULL, [42]); CREATE TABLE nested (id BIGINT, m INTEGER[][]); INSERT INTO nested VALUES (1, [[1, 2], [3]]), (2, []);")?
+    provide { std.sys.MemFs } {
+        let path = "/lists.dbld"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let loaded = duckblood.persist.recover_database(path)?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let r = q(mut s2, "SELECT id, tags, nums FROM docs ORDER BY id")?
+        assert r.rows() == 3
+        assert row_str(r, 0) == "1|[a, b]|[1, 2]"
+        assert row_str(r, 1) == "2|[]|NULL"
+        assert row_str(r, 2) == "3|NULL|[42]"
+        let unn = q(mut s2, "SELECT d.id, x.v FROM docs AS d JOIN LATERAL UNNEST(d.nums) AS x(v) ON true ORDER BY d.id, x.v")?
+        assert unn.rows() == 3
+        assert row_str(unn, 2) == "3|42"
+        let nr = q(mut s2, "SELECT id, m FROM nested ORDER BY id")?
+        assert nr.rows() == 2
+        assert row_str(nr, 0) == "1|[[1, 2], [3]]"
+        assert row_str(nr, 1) == "2|[]"
+        let _ = exec_script(mut s2, "INSERT INTO docs VALUES (4, ['new'], [5, 6]); UPDATE docs SET tags = ['changed'] WHERE id = 2;")?
+        duckblood.persist.append_wal(s2.db, path)?
+        let recovered = duckblood.persist.recover_database(path)?
+        let s3 = duckblood.executor.Session.new()
+        s3.db = recovered
+        let r3 = q(mut s3, "SELECT id, tags, nums FROM docs ORDER BY id")?
+        assert r3.rows() == 4
+        assert row_str(r3, 1) == "2|[changed]|NULL"
+        assert row_str(r3, 3) == "4|[new]|[5, 6]"
+    }
+}
+
+
+test "list indexing slicing length concat and nested unnest" {
+    let s = duckblood.executor.Session.new()
+    let idx = q(mut s, "SELECT [10, 20, 30][2] AS a, [10, 20, 30][-1] AS b, [10, 20, 30][99] AS c, list_extract([7, 8], 1) AS d, array_extract([7, 8], 2) AS e")?
+    assert row_str(idx, 0) == "20|30|NULL|7|8"
+    let slices = q(mut s, "SELECT [1, 2, 3, 4][2:3] AS a, [1, 2, 3, 4][2:] AS b, [1, 2, 3, 4][:2] AS c, list_slice([1, 2, 3, 4], -2, -1) AS d, [1, 2][3:4] AS e")?
+    assert row_str(slices, 0) == "[2, 3]|[2, 3, 4]|[1, 2]|[3, 4]|[]"
+    let lens = q(mut s, "SELECT len([1, 2, 3]) AS a, list_length([]) AS b, array_length(['x']) AS c, len('abcd') AS d, list_length(NULL) AS e")?
+    assert row_str(lens, 0) == "3|0|1|4|NULL"
+    let cats = q(mut s, "SELECT list_concat([1], [2, 3]) AS a, list_concat([1], NULL, [2]) AS b, list_concat(NULL, NULL) AS c, concat([4], [5, 6]) AS d, list_reverse([1, 2, 3]) AS e")?
+    assert row_str(cats, 0) == "[1, 2, 3]|[1, 2]|NULL|[4, 5, 6]|[3, 2, 1]"
+    let nested_un = q(mut s, "SELECT v FROM UNNEST([[1, 2], [3], NULL]) AS u(v)")?
+    assert nested_un.rows() == 3
+    assert row_str(nested_un, 0) == "[1, 2]"
+    assert row_str(nested_un, 1) == "[3]"
+    assert row_str(nested_un, 2) == "NULL"
+}
+
+test "select-list scalar UNNEST expansion zips lists and pads NULL" {
+    let s = duckblood.executor.Session.new()
+    let single = q(mut s, "SELECT UNNEST([1, 2, 3]) AS n ORDER BY n")?
+    assert single.rows() == 3 && row_str(single, 2) == "3"
+    assert expect_error(mut s, "SELECT UNNEST(5)")
+    let _ = exec_script(mut s, "CREATE TABLE people (id INTEGER, name VARCHAR, address VARCHAR[]); INSERT INTO people VALUES (1, 'Zuckerberg', ARRAY['New York']), (2, 'Bezos', ARRAY['Washington', 'Space']), (3, 'Tim', NULL), (4, 'Elvis', ARRAY[NULL, NULL, NULL]), (5, 'Mark', ARRAY[]::VARCHAR[]);")?
+    let names = q(mut s, "SELECT name, UNNEST(address) FROM people")?
+    assert names.rows() == 6
+    assert row_str(names, 0) == "Zuckerberg|New York"
+    assert row_str(names, 1) == "Bezos|Washington"
+    assert row_str(names, 2) == "Bezos|Space"
+    assert row_str(names, 3) == "Elvis|NULL"
+    assert row_str(names, 4) == "Elvis|NULL"
+    assert row_str(names, 5) == "Elvis|NULL"
+    let zip = q(mut s, "SELECT name, UNNEST(address), UNNEST([1]) FROM people")?
+    assert zip.rows() == 8
+    assert row_str(zip, 0) == "Zuckerberg|New York|1"
+    assert row_str(zip, 1) == "Bezos|Washington|1"
+    assert row_str(zip, 2) == "Bezos|Space|NULL"
+    assert row_str(zip, 3) == "Tim|NULL|1"
+    assert row_str(zip, 4) == "Elvis|NULL|1"
+    assert row_str(zip, 5) == "Elvis|NULL|NULL"
+    assert row_str(zip, 6) == "Elvis|NULL|NULL"
+    assert row_str(zip, 7) == "Mark|NULL|1"
+    // Implicit lateral UNNEST in FROM comma join.
+    let _ = exec_script(mut s, "WITH t AS (SELECT 1 AS r, ARRAY[1, 2, 3] AS a UNION SELECT 2, ARRAY[4] UNION SELECT 3, NULL) SELECT r, x.v FROM t, UNNEST(a) AS x(v) ORDER BY r, x.v;")?
+    let un = q(mut s, "WITH t AS (SELECT 1 AS r, ARRAY[1, 2, 3] AS a UNION SELECT 2, ARRAY[4] UNION SELECT 3, NULL) SELECT r, x.v FROM t, UNNEST(a) AS x(v) ORDER BY r, x.v")?
+    assert un.rows() == 4
+    assert row_str(un, 0) == "1|1" && row_str(un, 3) == "2|4"
+}

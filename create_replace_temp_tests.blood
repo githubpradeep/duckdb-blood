@@ -1,0 +1,90 @@
+namespace duckblood.create_replace_temp_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+test "CREATE OR REPLACE TABLE and VIEW semantics" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);")?
+    let _ = exec_script(mut s, "CREATE OR REPLACE TABLE t (a INTEGER, b INTEGER);")?
+    let empty = q(mut s, "SELECT COUNT(*) FROM t")?
+    assert empty.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "INSERT INTO t VALUES (2, 3); CREATE INDEX tidx ON t(a);")?
+    let r = q(mut s, "SELECT a, b FROM t")?
+    assert r.cell(0, 0).to_sql() == "2" && r.cell(1, 0).to_sql() == "3"
+    let _ = exec_script(mut s, "CREATE OR REPLACE TABLE t (x VARCHAR);")?
+    assert s.db.indexes.len() == 0
+    let _ = exec_script(mut s, "INSERT INTO t VALUES ('ok'); CREATE VIEW v AS SELECT x FROM t;")?
+    let v1 = q(mut s, "SELECT x FROM v")?
+    assert v1.cell(0, 0).to_sql() == "ok"
+    let _ = exec_script(mut s, "CREATE OR REPLACE VIEW v AS SELECT 42 AS x;")?
+    let v2 = q(mut s, "SELECT x FROM v")?
+    assert v2.cell(0, 0).to_sql() == "42"
+    let bad_table = try {
+        let _ = exec_script(mut s, "CREATE OR REPLACE TABLE v (x INTEGER)")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad_table
+    let bad_view = try {
+        let _ = exec_script(mut s, "CREATE OR REPLACE VIEW t AS SELECT 1")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad_view
+    let both = try {
+        let _ = exec_script(mut s, "CREATE OR REPLACE TABLE IF NOT EXISTS t (x INTEGER)")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert both
+    let missing = try {
+        let _ = exec_script(mut s, "CREATE VIEW badv AS SELECT * FROM does_not_exist")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert missing
+}
+
+test "TEMP and TEMPORARY table view syntax" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TEMP TABLE tmp (a INTEGER); INSERT INTO tmp VALUES (7);")?
+    let t = q(mut s, "SELECT a FROM tmp")?
+    assert t.cell(0, 0).to_sql() == "7"
+    let _ = exec_script(mut s, "CREATE TEMPORARY VIEW tv AS SELECT a + 1 AS x FROM tmp;")?
+    let v = q(mut s, "SELECT x FROM tv")?
+    assert v.cell(0, 0).to_sql() == "8"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE tmp2 AS SELECT 9 AS k; CREATE OR REPLACE TEMPORARY VIEW tv AS SELECT 11 AS x;")?
+    assert q(mut s, "SELECT k FROM tmp2")?.cell(0, 0).to_sql() == "9"
+    assert q(mut s, "SELECT x FROM tv")?.cell(0, 0).to_sql() == "11"
+    let temp_idx = try {
+        let _ = exec_script(mut s, "CREATE TEMPORARY INDEX ti ON tmp(a)")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert temp_idx
+    let _ = exec_script(mut s, "DROP TABLE tmp; DROP VIEW tv;")?
+    assert !s.db.has_table("tmp") && !s.db.has_view("tv")
+}

@@ -1,0 +1,530 @@
+namespace duckblood.features_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("\t") }
+        out.push(r.chunk.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "UNION INTERSECT EXCEPT with ALL DISTINCT and outer ORDER BY" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE a (x BIGINT); CREATE TABLE b (x BIGINT); INSERT INTO a VALUES (1), (2), (2), (3); INSERT INTO b VALUES (2), (2), (4);")?
+    let u = q(mut s, "SELECT x FROM a UNION SELECT x FROM b ORDER BY x")?
+    assert u.rows() == 4
+    check(u, 0, 0, .Int(1))?
+    check(u, 0, 3, .Int(4))?
+    let ua = q(mut s, "SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x DESC LIMIT 5")?
+    assert ua.rows() == 5
+    check(ua, 0, 0, .Int(4))?
+    check(ua, 0, 2, .Int(2))?
+    let i = q(mut s, "SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x")?
+    assert i.rows() == 1
+    check(i, 0, 0, .Int(2))?
+    let ia = q(mut s, "SELECT x FROM a INTERSECT ALL SELECT x FROM b ORDER BY x")?
+    assert ia.rows() == 2
+    check(ia, 0, 1, .Int(2))?
+    let e = q(mut s, "SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x")?
+    assert e.rows() == 2
+    check(e, 0, 0, .Int(1))?
+    check(e, 0, 1, .Int(3))?
+    let ea = q(mut s, "SELECT x FROM a EXCEPT ALL SELECT x FROM b ORDER BY x")?
+    assert ea.rows() == 2
+    // Parenthesized branch keeps its own ORDER BY / LIMIT, outer ORDER BY applies to the union.
+    let p = q(mut s, "(SELECT x FROM a ORDER BY x DESC LIMIT 2) UNION ALL SELECT 100 AS x ORDER BY 1")?
+    assert p.rows() == 3
+    check(p, 0, 0, .Int(2))?
+    check(p, 0, 1, .Int(3))?
+    check(p, 0, 2, .Int(100))?
+    let multi = q(mut s, "SELECT 1 AS a, 'x' AS b UNION SELECT 1, 'y' ORDER BY b")?
+    assert multi.rows() == 2
+    check(multi, 1, 1, .Text("y"))?
+    assert expect_error(mut s, "SELECT 1 UNION SELECT 'oops'")
+}
+
+test "WITH chains column aliases and scoping" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 15);")?
+    let r = q(mut s, "WITH s AS (SELECT grp, SUM(v) AS total FROM t GROUP BY grp), big AS (SELECT grp, total FROM s WHERE total > 20) SELECT grp, total FROM big ORDER BY total DESC")?
+    assert r.rows() == 1
+    check(r, 0, 0, .Text("a"))?
+    check(r, 1, 0, .Int(30))?
+    let aliased = q(mut s, "WITH s(g, total) AS (SELECT grp, SUM(v) FROM t GROUP BY grp) SELECT s.g, s.total FROM s ORDER BY total DESC")?
+    assert aliased.rows() == 2
+    check(aliased, 0, 0, .Text("a"))?
+    check(aliased, 1, 1, .Int(20))?
+    let shadow = q(mut s, "WITH x AS (SELECT 1 AS n) SELECT n FROM x UNION ALL SELECT n + 1 FROM x ORDER BY n")?
+    assert shadow.rows() == 2
+    check(shadow, 0, 0, .Int(1))?
+    check(shadow, 0, 1, .Int(2))?
+    // CTEs are non-recursive and cannot see later definitions.
+    assert expect_error(mut s, "WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS n) SELECT * FROM a")
+    assert expect_error(mut s, "WITH a AS (SELECT * FROM a) SELECT * FROM a")
+}
+
+test "derived tables join with CTEs and set operations" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 15);")?
+    let r = q(mut s, "SELECT u.grp, u.total FROM (SELECT grp, SUM(v) AS total FROM t GROUP BY grp) AS u WHERE u.total > 10 ORDER BY u.total DESC")?
+    assert r.rows() == 2
+    check(r, 0, 0, .Text("a"))?
+    check(r, 1, 0, .Int(30))?
+    let j = q(mut s, "WITH sums AS (SELECT grp, SUM(v) AS total FROM t GROUP BY grp) SELECT t.id, d.total FROM t JOIN (SELECT grp, total FROM sums WHERE total > 20) AS d ON t.grp = d.grp ORDER BY t.id")?
+    assert j.rows() == 2
+    check(j, 0, 0, .Int(1))?
+    check(j, 0, 1, .Int(2))?
+    check(j, 1, 1, .Int(30))?
+    let u = q(mut s, "SELECT x FROM (SELECT v AS x FROM t UNION ALL SELECT id AS x FROM t) AS u ORDER BY x DESC LIMIT 4")?
+    assert u.rows() == 4
+    check(u, 0, 0, .Int(20))?
+    check(u, 0, 1, .Int(15))?
+}
+
+test "scalar IN and EXISTS subqueries" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 15);")?
+    let above = q(mut s, "SELECT id, v FROM t WHERE v > (SELECT AVG(v) FROM t) ORDER BY id")?
+    assert above.rows() == 2
+    check(above, 0, 0, .Int(2))?
+    check(above, 0, 1, .Int(4))?
+    let in_list = q(mut s, "SELECT id FROM t WHERE grp IN (SELECT grp FROM t WHERE v > 18) ORDER BY id")?
+    assert in_list.rows() == 2
+    check(in_list, 0, 1, .Int(2))?
+    let not_in = q(mut s, "SELECT id FROM t WHERE v NOT IN (SELECT v FROM t WHERE grp = 'a') ORDER BY id")?
+    assert not_in.rows() == 2
+    check(not_in, 0, 0, .Int(3))?
+    let having = q(mut s, "SELECT grp, COUNT(*) AS n FROM t GROUP BY grp HAVING COUNT(*) > (SELECT COUNT(*) FROM t WHERE v > 16) ORDER BY grp")?
+    assert having.rows() == 2
+    check(having, 0, 0, .Text("a"))?
+    let spread = q(mut s, "SELECT (SELECT MAX(v) FROM t) - (SELECT MIN(v) FROM t) AS spread, (SELECT v FROM t WHERE id = 99) IS NULL AS missing")?
+    check(spread, 0, 0, .Int(15))?
+    check(spread, 1, 0, .Bool(true))?
+    let nested = q(mut s, "SELECT (SELECT (SELECT MAX(v) FROM t)) AS nested")?
+    check(nested, 0, 0, .Int(20))?
+    let exists = q(mut s, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.v > 18) ORDER BY id")?
+    assert exists.rows() == 4
+    let not_exists = q(mut s, "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t AS u WHERE u.v > 100) ORDER BY id")?
+    assert not_exists.rows() == 4
+    let cte_sub = q(mut s, "WITH big AS (SELECT id, v FROM t WHERE v > 9) SELECT id FROM t WHERE id IN (SELECT id FROM big) ORDER BY id")?
+    assert cte_sub.rows() == 3
+    check(cte_sub, 0, 2, .Int(4))?
+    let sub_in_derived = q(mut s, "SELECT id FROM (SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE v > 14)) AS z ORDER BY id DESC")?
+    assert sub_in_derived.rows() == 2
+    check(sub_in_derived, 0, 1, .Int(2))?
+    let case_exists = q(mut s, "SELECT CASE WHEN EXISTS (SELECT 1 FROM t WHERE v > 15) THEN 'big' ELSE 'small' END AS flag FROM t WHERE id = 1")?
+    check(case_exists, 0, 0, .Text("big"))?
+    assert expect_error(mut s, "SELECT (SELECT v FROM t)")
+    assert expect_error(mut s, "SELECT (SELECT v, id FROM t WHERE id = 1)")
+    assert expect_error(mut s, "SELECT id FROM t WHERE id IN (SELECT v, id FROM t)")
+}
+
+test "multi-column PRIMARY KEY UNIQUE and atomicity" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (a BIGINT, b BIGINT, c VARCHAR, d BIGINT UNIQUE, CONSTRAINT pk_ab PRIMARY KEY (a, b), CONSTRAINT uq_c UNIQUE (c)); INSERT INTO t VALUES (1, 1, 'x', 10), (1, 2, 'y', 20), (2, 1, NULL, NULL), (2, 2, NULL, NULL);")?
+    let all = q(mut s, "SELECT COUNT(*) FROM t")?
+    check(all, 0, 0, .Int(4))?
+    // Composite primary key rejects a duplicate pair.
+    assert expect_error(mut s, "INSERT INTO t VALUES (1, 1, 'z', 30)")
+    // Primary key columns are implicitly NOT NULL.
+    assert expect_error(mut s, "INSERT INTO t VALUES (3, NULL, 'z', 30)")
+    // Table-level UNIQUE rejects duplicate non-null text, but multiple NULLs are allowed.
+    assert expect_error(mut s, "INSERT INTO t VALUES (3, 3, 'x', 30)")
+    // Column-level UNIQUE rejects a duplicate value, but multiple NULLs are allowed.
+    assert expect_error(mut s, "INSERT INTO t VALUES (3, 3, 'z', 10)")
+    // A failed multi-row INSERT leaves the table unchanged.
+    assert expect_error(mut s, "INSERT INTO t VALUES (3, 3, 'z', 30), (1, 1, 'w', 40)")
+    let after_bad = q(mut s, "SELECT COUNT(*) FROM t")?
+    check(after_bad, 0, 0, .Int(4))?
+    // UPDATE to a duplicate composite key fails atomically.
+    assert expect_error(mut s, "UPDATE t SET b = 1 WHERE a = 1 AND b = 2")
+    let unchanged = q(mut s, "SELECT COUNT(*) FROM t WHERE a = 1 AND b = 2 AND c = 'y'")?
+    check(unchanged, 0, 0, .Int(1))?
+    // DELETE rebuilds the table and must retain table-level constraints.
+    let _ = exec_script(mut s, "DELETE FROM t WHERE a = 1 AND b = 1")?
+    let _ = exec_script(mut s, "INSERT INTO t VALUES (1, 1, 'z', 30)")?
+    assert expect_error(mut s, "INSERT INTO t VALUES (1, 1, 'w', 40)")
+    let total = q(mut s, "SELECT COUNT(*), SUM(a * 10 + b) FROM t")?
+    check(total, 0, 0, .Int(4))?
+    // (1,2)=12, (2,1)=21, (2,2)=22, (1,1)=11 => 66
+    check(total, 1, 0, .Int(66))?
+}
+
+test "window ROW_NUMBER RANK DENSE_RANK and aggregate windows" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE emp (id BIGINT, dept VARCHAR, salary BIGINT); INSERT INTO emp VALUES (1, 'eng', 100), (2, 'eng', 120), (3, 'eng', 120), (4, 'sales', 80), (5, 'sales', 90), (6, 'hr', 70);")?
+    let r = q(mut s, "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS rn, RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS rk, DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS dr FROM emp ORDER BY dept, rn")?
+    assert r.rows() == 6
+    check(r, 0, 0, .Int(2))?
+    check(r, 1, 0, .Int(1))?
+    check(r, 2, 0, .Int(1))?
+    check(r, 3, 0, .Int(1))?
+    check(r, 0, 2, .Int(1))?
+    check(r, 2, 2, .Int(3))?
+    check(r, 3, 2, .Int(2))?
+    check(r, 0, 5, .Int(4))?
+    check(r, 1, 5, .Int(2))?
+    let agg = q(mut s, "SELECT id, SUM(salary) OVER (PARTITION BY dept) AS dept_total, AVG(salary) OVER (PARTITION BY dept) AS dept_avg, COUNT(*) OVER () AS total_rows, MIN(salary) OVER (PARTITION BY dept) AS lo, MAX(salary) OVER () AS hi FROM emp ORDER BY id")?
+    assert agg.rows() == 6
+    check(agg, 1, 0, .Int(340))?
+    check(agg, 2, 0, .Float(340.0 / 3.0))?
+    check(agg, 3, 0, .Int(6))?
+    check(agg, 4, 3, .Int(80))?
+    check(agg, 5, 5, .Int(120))?
+    check(agg, 1, 3, .Int(170))?
+    // Peer-aware running aggregate when ORDER BY is present; arithmetic on a window result.
+    let run = q(mut s, "SELECT id, SUM(salary) OVER (ORDER BY salary) AS running, ROW_NUMBER() OVER (ORDER BY salary DESC) + 10 AS rn_plus FROM emp ORDER BY id")?
+    assert run.rows() == 6
+    check(run, 1, 1, .Int(580))?
+    check(run, 1, 2, .Int(580))?
+    check(run, 1, 0, .Int(340))?
+    check(run, 2, 0, .Int(13))?
+    check(run, 2, 1, .Int(11))?
+    // WHERE runs before windows; ORDER BY can use a window alias; DISTINCT deduplicates results.
+    let filtered = q(mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY salary) AS rn FROM emp WHERE dept = 'eng' ORDER BY rn DESC")?
+    assert filtered.rows() == 3
+    check(filtered, 0, 0, .Int(3))?
+    check(filtered, 1, 0, .Int(3))?
+    let distinct = q(mut s, "SELECT DISTINCT dept, COUNT(*) OVER (PARTITION BY dept) AS n FROM emp ORDER BY dept")?
+    assert distinct.rows() == 3
+    check(distinct, 0, 0, .Text("eng"))?
+    check(distinct, 1, 0, .Int(3))?
+    check(distinct, 0, 2, .Text("sales"))?
+    check(distinct, 1, 2, .Int(2))?
+    let aggw = q(mut s, "SELECT dept, RANK() OVER (ORDER BY SUM(salary)) AS rk FROM emp GROUP BY dept ORDER BY dept")?
+    assert aggw.rows() == 3
+    check(aggw, 0, 0, .Text("eng"))?
+    check(aggw, 1, 0, .Int(3))?
+    check(aggw, 0, 1, .Text("hr"))?
+    check(aggw, 1, 1, .Int(1))?
+    check(aggw, 0, 2, .Text("sales"))?
+    check(aggw, 1, 2, .Int(2))?
+    assert expect_error(mut s, "SELECT dept FROM emp ORDER BY ROW_NUMBER() OVER (ORDER BY salary)")
+}
+
+test "DISTINCT aggregates ignore duplicates and NULLs" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (g VARCHAR, v BIGINT); INSERT INTO t VALUES ('a', 1), ('a', 1), ('a', 2), ('b', 2), ('b', NULL), ('b', NULL);")?
+    let r = q(mut s, "SELECT COUNT(*) AS rows, COUNT(v) AS nn, COUNT(DISTINCT v) AS dv, SUM(DISTINCT v) AS sd, AVG(DISTINCT v) AS ad, MIN(DISTINCT v) AS mn, MAX(DISTINCT v) AS mx FROM t")?
+    check(r, 0, 0, .Int(6))?
+    check(r, 1, 0, .Int(4))?
+    check(r, 2, 0, .Int(2))?
+    check(r, 3, 0, .Int(3))?
+    check(r, 4, 0, .Float(1.5))?
+    check(r, 5, 0, .Int(1))?
+    check(r, 6, 0, .Int(2))?
+    let g = q(mut s, "SELECT g, COUNT(DISTINCT v) AS dv, SUM(DISTINCT v) AS sv FROM t GROUP BY g ORDER BY g")?
+    assert g.rows() == 2
+    check(g, 0, 0, .Text("a"))?
+    check(g, 1, 0, .Int(2))?
+    check(g, 2, 0, .Int(3))?
+    check(g, 0, 1, .Text("b"))?
+    check(g, 1, 1, .Int(1))?
+    check(g, 2, 1, .Int(2))?
+    assert expect_error(mut s, "SELECT SUM(DISTINCT v, g) FROM t")
+}
+
+test "correlated subqueries in SELECT WHERE HAVING UPDATE and nested levels" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR, budget BIGINT); CREATE TABLE emp (id BIGINT, dept_id BIGINT, salary BIGINT); INSERT INTO dept VALUES (1, 'eng', 300), (2, 'sales', 150), (3, 'hr', 500), (4, 'empty', 100); INSERT INTO emp VALUES (1, 1, 100), (2, 1, 200), (3, 2, 80), (4, 2, 90), (5, 3, 250);")?
+    // Correlated scalar subquery in SELECT (one value per outer row).
+    let top = q(mut s, "SELECT d.name, (SELECT MAX(e.salary) FROM emp AS e WHERE e.dept_id = d.id) AS top_salary FROM dept AS d ORDER BY d.name")?
+    assert top.rows() == 4
+    check(top, 0, 0, .Text("empty"))?
+    check(top, 1, 0, .Null)?
+    check(top, 0, 1, .Text("eng"))?
+    check(top, 1, 1, .Int(200))?
+    check(top, 0, 2, .Text("hr"))?
+    check(top, 1, 2, .Int(250))?
+    check(top, 0, 3, .Text("sales"))?
+    check(top, 1, 3, .Int(90))?
+    // Correlated aggregate subquery in WHERE.
+    let above = q(mut s, "SELECT e.id, e.salary FROM emp AS e WHERE e.salary > (SELECT AVG(e2.salary) FROM emp AS e2 WHERE e2.dept_id = e.dept_id) ORDER BY e.id")?
+    assert above.rows() == 2
+    check(above, 0, 0, .Int(2))?
+    check(above, 0, 1, .Int(4))?
+    // Correlated EXISTS / NOT EXISTS.
+    let ex = q(mut s, "SELECT d.name FROM dept AS d WHERE EXISTS (SELECT 1 FROM emp AS e WHERE e.dept_id = d.id AND e.salary > 150) ORDER BY d.name")?
+    assert ex.rows() == 2
+    check(ex, 0, 0, .Text("eng"))?
+    check(ex, 0, 1, .Text("hr"))?
+    let nex = q(mut s, "SELECT d.name FROM dept AS d WHERE NOT EXISTS (SELECT 1 FROM emp AS e WHERE e.dept_id = d.id) ORDER BY d.name")?
+    assert nex.rows() == 1
+    check(nex, 0, 0, .Text("empty"))?
+    // Correlated IN subquery referencing the outer budget.
+    let inq = q(mut s, "SELECT d.name FROM dept AS d WHERE d.id IN (SELECT e.dept_id FROM emp AS e WHERE e.salary > d.budget / 2) ORDER BY d.name")?
+    assert inq.rows() == 2
+    check(inq, 0, 0, .Text("eng"))?
+    check(inq, 0, 1, .Text("sales"))?
+    // Correlated subquery in SELECT and HAVING of a grouped query (outer reference is a group key).
+    let grouped = q(mut s, "SELECT d.name, (SELECT COUNT(*) FROM emp AS e WHERE e.dept_id = d.id) AS n FROM dept AS d GROUP BY d.id, d.name HAVING (SELECT COUNT(*) FROM emp AS e WHERE e.dept_id = d.id) > 1 ORDER BY d.name")?
+    assert grouped.rows() == 2
+    check(grouped, 0, 0, .Text("eng"))?
+    check(grouped, 1, 0, .Int(2))?
+    check(grouped, 0, 1, .Text("sales"))?
+    // Two levels of correlation: inner subquery references both the middle and outer rows.
+    let nested = q(mut s, "SELECT d.name FROM dept AS d WHERE EXISTS (SELECT 1 FROM emp AS e WHERE e.dept_id = d.id AND EXISTS (SELECT 1 FROM emp AS x WHERE x.dept_id = e.dept_id AND x.salary > e.salary + 50)) ORDER BY d.name")?
+    assert nested.rows() == 1
+    check(nested, 0, 0, .Text("eng"))?
+    // Correlated scalar subquery in UPDATE (evaluated per target row).
+    let _ = exec_script(mut s, "UPDATE emp SET salary = salary + (SELECT d.budget / 10 FROM dept AS d WHERE d.id = emp.dept_id) WHERE dept_id <= 2")?
+    let upd = q(mut s, "SELECT id, salary FROM emp WHERE dept_id <= 2 ORDER BY id")?
+    check(upd, 1, 0, .Int(130))?
+    check(upd, 1, 1, .Int(230))?
+    check(upd, 1, 2, .Int(95))?
+    check(upd, 1, 3, .Int(105))?
+    // Correlated EXISTS in DELETE.
+    let _ = exec_script(mut s, "DELETE FROM emp WHERE EXISTS (SELECT 1 FROM dept AS d WHERE d.id = emp.dept_id AND d.name = 'sales')")?
+    let gone = q(mut s, "SELECT COUNT(*) FROM emp WHERE dept_id = 2")?
+    check(gone, 0, 0, .Int(0))?
+}
+
+test "WITH RECURSIVE counts graphs deduplicates and rejects bad types" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x FROM cnt ORDER BY x")?
+    assert r.rows() == 5
+    check(r, 0, 0, .Int(1))?
+    check(r, 0, 4, .Int(5))?
+    let sum = q(mut s, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION SELECT x + 1 FROM cnt WHERE x < 5) SELECT SUM(x) AS total, COUNT(*) AS n FROM cnt")?
+    check(sum, 0, 0, .Int(15))?
+    check(sum, 1, 0, .Int(5))?
+    // Graph reachability with a cycle; UNION (distinct) must terminate.
+    let _ = exec_script(mut s, "CREATE TABLE edges (src BIGINT, dst BIGINT); INSERT INTO edges VALUES (1, 2), (2, 3), (3, 4), (2, 5), (5, 2);")?
+    let reach = q(mut s, "WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM edges AS e JOIN reach AS r ON e.src = r.node) SELECT node FROM reach ORDER BY node")?
+    assert reach.rows() == 5
+    check(reach, 0, 0, .Int(1))?
+    check(reach, 0, 4, .Int(5))?
+    // A UNION under WITH RECURSIVE that does not reference itself is bound as a normal CTE.
+    let plain = q(mut s, "WITH RECURSIVE a AS (SELECT 1 AS x UNION ALL SELECT 2 AS x) SELECT x FROM a ORDER BY x")?
+    assert plain.rows() == 2
+    check(plain, 0, 0, .Int(1))?
+    check(plain, 0, 1, .Int(2))?
+    // Earlier non-recursive CTEs are visible to a recursive CTE in the same WITH list.
+    let seed = q(mut s, "WITH RECURSIVE seed AS (SELECT 2 AS x), cnt(x) AS (SELECT x FROM seed UNION ALL SELECT x + 1 FROM cnt WHERE x < 4) SELECT x FROM cnt ORDER BY x")?
+    assert seed.rows() == 3
+    check(seed, 0, 0, .Int(2))?
+    check(seed, 0, 2, .Int(4))?
+    assert expect_error(mut s, "WITH RECURSIVE bad(x) AS (SELECT 1 UNION ALL SELECT 'x' FROM bad) SELECT * FROM bad")
+    assert expect_error(mut s, "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x FROM inf) SELECT * FROM inf")
+}
+
+test "INSERT SELECT with columns CTEs set operations and constraints" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE src (a BIGINT, b VARCHAR, c DOUBLE); CREATE TABLE dst (a BIGINT PRIMARY KEY, b VARCHAR, c DOUBLE, d BIGINT); INSERT INTO src VALUES (1, 'x', 1.5), (2, 'y', 2.5), (3, 'z', NULL);")?
+    let _ = exec_script(mut s, "INSERT INTO dst (a, b, c) SELECT a, b, c FROM src WHERE a >= 2")?
+    let _ = exec_script(mut s, "INSERT INTO dst (a, b, c, d) SELECT a, b, c, a * 10 FROM src WHERE a = 1")?
+    let _ = exec_script(mut s, "INSERT INTO dst WITH extra AS (SELECT a + 10 AS a, b, c FROM src WHERE a = 3) SELECT a, b, c, 99 FROM extra")?
+    let r = q(mut s, "SELECT a, b, c, d FROM dst ORDER BY a")?
+    assert r.rows() == 4
+    check(r, 0, 0, .Int(1))?
+    check(r, 3, 0, .Int(10))?
+    check(r, 2, 1, .Float(2.5))?
+    check(r, 3, 1, .Null)?
+    check(r, 0, 3, .Int(13))?
+    check(r, 3, 3, .Int(99))?
+    // Aggregate query as source.
+    let _ = exec_script(mut s, "CREATE TABLE totals (n BIGINT, label VARCHAR); INSERT INTO totals SELECT COUNT(*), 'rows' FROM dst UNION ALL SELECT SUM(a), 'sum_a' FROM dst")?
+    let totals = q(mut s, "SELECT n, label FROM totals ORDER BY label")?
+    assert totals.rows() == 2
+    check(totals, 0, 0, .Int(4))?
+    check(totals, 0, 1, .Int(19))?
+    // A failing INSERT ... SELECT is atomic: no rows are partially inserted.
+    let before = q(mut s, "SELECT COUNT(*) FROM dst")?
+    check(before, 0, 0, .Int(4))?
+    assert expect_error(mut s, "INSERT INTO dst (a, b, c) SELECT a, b, c FROM (SELECT 20 AS a, 'ok' AS b, 1.0 AS c UNION ALL SELECT 1, 'dup', 2.0) AS u")
+    let after = q(mut s, "SELECT COUNT(*) FROM dst")?
+    check(after, 0, 0, .Int(4))?
+    // Column count mismatch is rejected cleanly.
+    assert expect_error(mut s, "INSERT INTO dst (a, b) SELECT a, b, c FROM src")
+    // Type errors during coercion are rejected and leave the table unchanged.
+    assert expect_error(mut s, "INSERT INTO dst (a, b, c) SELECT 'not-a-number', b, c FROM src")
+    let after2 = q(mut s, "SELECT COUNT(*) FROM dst")?
+    check(after2, 0, 0, .Int(4))?
+}
+
+test "ROWS and RANGE window frames including offsets peers and errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE emp (id BIGINT, salary BIGINT); INSERT INTO emp VALUES (1, 100), (2, 120), (3, 120), (4, 80), (5, 90), (6, 70);")?
+    let r = q(mut s, "SELECT id, SUM(salary) OVER (ORDER BY salary ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s1, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS peer_run, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS suffix, COUNT(*) OVER (ORDER BY salary ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c5 FROM emp ORDER BY id")?
+    assert r.rows() == 6
+    check(r, 1, 0, .Int(190))?
+    check(r, 1, 1, .Int(220))?
+    check(r, 1, 2, .Int(240))?
+    check(r, 1, 5, .Int(70))?
+    check(r, 2, 0, .Int(340))?
+    check(r, 2, 1, .Int(580))?
+    check(r, 2, 2, .Int(580))?
+    check(r, 2, 5, .Int(70))?
+    check(r, 3, 1, .Int(240))?
+    check(r, 3, 2, .Int(240))?
+    check(r, 3, 5, .Int(580))?
+    check(r, 4, 0, .Int(5))?
+    check(r, 4, 1, .Int(4))?
+    check(r, 4, 2, .Int(3))?
+    check(r, 4, 5, .Int(3))?
+    // Numeric RANGE offsets work for ascending and descending order; peers share a frame.
+    let off = q(mut s, "SELECT id, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS r10, SUM(salary) OVER (ORDER BY salary DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS rdesc FROM emp ORDER BY id")?
+    check(off, 1, 0, .Int(190))?
+    check(off, 1, 1, .Int(240))?
+    check(off, 1, 2, .Int(240))?
+    check(off, 1, 3, .Int(240))?
+    check(off, 1, 4, .Int(270))?
+    check(off, 1, 5, .Int(150))?
+    check(off, 2, 1, .Int(240))?
+    check(off, 2, 3, .Int(170))?
+    check(off, 2, 4, .Int(190))?
+    check(off, 2, 5, .Int(150))?
+    // A frame can be empty for edge rows: COUNT is 0 while SUM is NULL.
+    let empty = q(mut s, "SELECT id, SUM(salary) OVER (ORDER BY salary ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS fut, COUNT(*) OVER (ORDER BY salary ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS cnt FROM emp ORDER BY id")?
+    check(empty, 1, 0, .Int(240))?
+    check(empty, 2, 0, .Int(2))?
+    check(empty, 1, 2, .Null)?
+    check(empty, 2, 2, .Int(0))?
+    check(empty, 1, 1, .Int(120))?
+    check(empty, 2, 1, .Int(1))?
+    check(empty, 1, 3, .Int(190))?
+    check(empty, 2, 3, .Int(2))?
+    // Frame clauses combine with PARTITION BY.
+    let part = q(mut s, "SELECT id, SUM(salary) OVER (PARTITION BY salary >= 100 ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM emp ORDER BY id")?
+    check(part, 1, 5, .Int(70))?
+    check(part, 1, 3, .Int(150))?
+    check(part, 1, 4, .Int(240))?
+    check(part, 1, 0, .Int(100))?
+    check(part, 1, 1, .Int(220))?
+    check(part, 1, 2, .Int(340))?
+    assert expect_error(mut s, "SELECT SUM(salary) OVER (ORDER BY salary, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp")
+    assert expect_error(mut s, "SELECT SUM(salary) OVER (ORDER BY salary > 100 RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp")
+    assert expect_error(mut s, "SELECT SUM(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM emp")
+    assert expect_error(mut s, "SELECT SUM(salary) OVER (ORDER BY salary ROWS BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING) FROM emp")
+}
+
+test "window functions over aggregate queries with frames HAVING and hidden ORDER BY" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE emp (id BIGINT, dept VARCHAR, salary BIGINT); INSERT INTO emp VALUES (1, 'eng', 100), (2, 'eng', 200), (3, 'sales', 80), (4, 'sales', 120), (5, 'hr', 250), (6, 'hr', 250);")?
+    let r = q(mut s, "SELECT dept, SUM(salary) AS total, RANK() OVER (ORDER BY SUM(salary) DESC) AS rk, DENSE_RANK() OVER (ORDER BY SUM(salary) DESC) AS dr, SUM(SUM(salary)) OVER () AS grand FROM emp GROUP BY dept ORDER BY rk, dept")?
+    assert r.rows() == 3
+    check(r, 0, 0, .Text("hr"))?
+    check(r, 1, 0, .Int(500))?
+    check(r, 2, 0, .Int(1))?
+    check(r, 4, 0, .Int(1000))?
+    check(r, 0, 1, .Text("eng"))?
+    check(r, 2, 1, .Int(2))?
+    check(r, 0, 2, .Text("sales"))?
+    check(r, 2, 2, .Int(3))?
+    // A ROWS frame over group sums.
+    let run = q(mut s, "SELECT dept, SUM(salary) AS total, SUM(SUM(salary)) OVER (ORDER BY dept ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM emp GROUP BY dept ORDER BY dept")?
+    check(run, 1, 0, .Int(300))?
+    check(run, 2, 0, .Int(300))?
+    check(run, 1, 1, .Int(500))?
+    check(run, 2, 1, .Int(800))?
+    check(run, 1, 2, .Int(200))?
+    check(run, 2, 2, .Int(1000))?
+    // PARTITION BY an expression built from a group key.
+    let part = q(mut s, "SELECT dept, ROW_NUMBER() OVER (PARTITION BY dept IN ('eng', 'hr') ORDER BY SUM(salary) DESC) AS rn FROM emp GROUP BY dept ORDER BY dept")?
+    check(part, 0, 0, .Text("eng"))?
+    check(part, 1, 0, .Int(2))?
+    check(part, 0, 1, .Text("hr"))?
+    check(part, 1, 1, .Int(1))?
+    check(part, 0, 2, .Text("sales"))?
+    check(part, 1, 2, .Int(1))?
+    // HAVING filters groups before window execution.
+    let having = q(mut s, "SELECT dept, SUM(salary) AS total, ROW_NUMBER() OVER (ORDER BY SUM(salary) DESC) AS rn FROM emp GROUP BY dept HAVING SUM(salary) > 250 ORDER BY rn")?
+    assert having.rows() == 2
+    check(having, 0, 0, .Text("hr"))?
+    check(having, 2, 0, .Int(1))?
+    check(having, 0, 1, .Text("eng"))?
+    check(having, 2, 1, .Int(2))?
+    // Window not present in SELECT, used only for ORDER BY of a grouped query.
+    let hidden = q(mut s, "SELECT dept FROM emp GROUP BY dept ORDER BY ROW_NUMBER() OVER (ORDER BY SUM(salary) DESC, dept)")?
+    check(hidden, 0, 0, .Text("hr"))?
+    check(hidden, 0, 1, .Text("eng"))?
+    check(hidden, 0, 2, .Text("sales"))?
+    // Multiple aggregate arguments inside window aggregates.
+    let multi = q(mut s, "SELECT dept, COUNT(*) AS n, SUM(COUNT(*)) OVER () AS sum_n, AVG(SUM(salary)) OVER () AS avg_total FROM emp GROUP BY dept ORDER BY dept")?
+    check(multi, 1, 0, .Int(2))?
+    check(multi, 2, 0, .Int(6))?
+    check(multi, 3, 0, .Float(1000.0 / 3.0))?
+    assert expect_error(mut s, "SELECT DISTINCT dept FROM emp GROUP BY dept ORDER BY ROW_NUMBER() OVER (ORDER BY SUM(salary))")
+}
+
+
+test "window value offset and distribution functions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE wt (g VARCHAR, v INTEGER); INSERT INTO wt VALUES ('a', 1), ('a', 2), ('a', 2), ('b', 5), ('b', 3);")?
+    let r = q(mut s, "SELECT g, v, cume_dist() OVER (PARTITION BY g ORDER BY v) cd, percent_rank() OVER (PARTITION BY g ORDER BY v) pr, first_value(v) OVER (PARTITION BY g ORDER BY v) fv, last_value(v) OVER (PARTITION BY g ORDER BY v) lv, nth_value(v, 2) OVER (PARTITION BY g ORDER BY v) nv, lag(v) OVER (PARTITION BY g ORDER BY v) lg, lead(v, 1, -1) OVER (PARTITION BY g ORDER BY v) ld FROM wt ORDER BY g, v")?
+    assert r.rows() == 5
+    assert row_str(r, 0) == "a\t1\t0.3333333333333333\t0.0\t1\t1\tNULL\tNULL\t2"
+    assert row_str(r, 1) == "a\t2\t1.0\t0.5\t1\t2\t2\t1\t2"
+    assert row_str(r, 2) == "a\t2\t1.0\t0.5\t1\t2\t2\t2\t-1"
+    assert row_str(r, 3) == "b\t3\t0.5\t0.0\t3\t3\tNULL\tNULL\t5"
+    assert row_str(r, 4) == "b\t5\t1.0\t1.0\t3\t5\t5\t3\t-1"
+    let r2 = q(mut s, "SELECT g, v, lag(v, 2, 99) OVER (ORDER BY v) a, lead(v) OVER (ORDER BY v) b, sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) c FROM wt ORDER BY v, g")?
+    assert row_str(r2, 0) == "a\t1\t99\t2\t1"
+    assert row_str(r2, 1) == "a\t2\t99\t2\t3"
+    assert row_str(r2, 2) == "a\t2\t1\t3\t5"
+    assert row_str(r2, 3) == "b\t3\t2\t5\t8"
+    assert row_str(r2, 4) == "b\t5\t2\tNULL\t13"
+    let r3 = q(mut s, "SELECT g, v FROM wt QUALIFY first_value(v) OVER (PARTITION BY g ORDER BY v) >= 3 ORDER BY g, v")?
+    assert r3.rows() == 2 && row_str(r3, 0) == "b\t3" && row_str(r3, 1) == "b\t5"
+}
+
+
+test "GROUP BY ALL and ORDER BY ALL" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ga (a INTEGER, b INTEGER, c INTEGER); INSERT INTO ga VALUES (1, 2, 3), (1, 2, 4), (1, 5, 6), (2, 2, 7);")?
+    let r = q(mut s, "SELECT a, b, SUM(c) FROM ga GROUP BY ALL ORDER BY ALL")?
+    assert r.rows() == 3
+    assert row_str(r, 0) == "1\t2\t7"
+    assert row_str(r, 1) == "1\t5\t6"
+    assert row_str(r, 2) == "2\t2\t7"
+    let r2 = q(mut s, "SELECT a + b, COUNT(*) FROM ga GROUP BY ALL ORDER BY ALL")?
+    assert r2.rows() == 3
+    assert row_str(r2, 0) == "3\t2"
+    assert row_str(r2, 1) == "4\t1"
+    assert row_str(r2, 2) == "6\t1"
+    let r3 = q(mut s, "SELECT a FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 1, 3) x GROUP BY ALL HAVING b > 1 ORDER BY ALL")?
+    assert r3.rows() == 2
+    let r4 = q(mut s, "SELECT * FROM (SELECT 1) t0(c0) GROUP BY c0 HAVING c0 > 0")?
+    assert r4.rows() == 1 && row_str(r4, 0) == "1"
+}

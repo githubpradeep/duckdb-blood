@@ -1,0 +1,173 @@
+namespace duckblood.json_pipeline_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+priv fn add_text(mut s: duckblood.executor.Session, path: str, text: str) {
+    s.db.add_file(path, std.bytes.of_str(text))
+}
+
+test "COPY FORMAT JSON and read_json roundtrip arrays ndjson and nested values" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE people (id BIGINT, name VARCHAR, score DOUBLE); INSERT INTO people VALUES (1, 'ann', 1.5), (2, 'bob', NULL), (3, NULL, 2.25);")?
+    let _ = exec_script(mut s, "COPY people TO '/people.json' (FORMAT JSON);")?
+    let bytes = s.db.output_bytes("/people.json") ?? []
+    let text = std.text.from_utf8_slice(bytes.view_of())?
+    assert text == "{\"id\":1,\"name\":\"ann\",\"score\":1.5}\n{\"id\":2,\"name\":\"bob\",\"score\":null}\n{\"id\":3,\"name\":null,\"score\":2.25}\n"
+    // COPY a query with nested struct/list values as JSON and read it back.
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS id, {'a': 1, 'b': 'x'} AS info, [10, 20] AS nums) TO '/nested.json' (FORMAT JSON);")?
+    let nested = q(mut s, "SELECT id, info, nums FROM read_json('/nested.json')")?
+    assert nested.rows() == 1
+    assert row_str(nested, 0) == "1|{'a': 1, 'b': x}|[10, 20]"
+    // JSON array file and newline-delimited files.
+    add_text(mut s, "/arr.json", "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\",\"ok\":true}]")
+    add_text(mut s, "/lines.ndjson", "{\"id\":3,\"tags\":[\"x\",\"y\"],\"meta\":{\"n\":7}}\n\n{\"id\":4,\"tags\":[],\"meta\":{\"n\":8}}\n")
+    let arr = q(mut s, "SELECT id, name, ok FROM read_json('/arr.json') ORDER BY id")?
+    assert arr.rows() == 2
+    assert row_str(arr, 0) == "1|a|NULL"
+    assert row_str(arr, 1) == "2|b|true"
+    let lines = q(mut s, "SELECT id, tags, meta FROM read_json_auto('/lines.ndjson') ORDER BY id")?
+    assert lines.rows() == 2
+    assert row_str(lines, 0) == "3|[x, y]|{'n': 7}"
+    assert row_str(lines, 1) == "4|[]|{'n': 8}"
+    // Column aliases and projection/filtering compose with read_json.
+    let aliased = q(mut s, "SELECT p.n FROM read_json('/arr.json') AS p(id, n, flag) WHERE id = 1")?
+    assert aliased.rows() == 1 && row_str(aliased, 0) == "a"
+    let clean = q(mut s, "SELECT id FROM read_json('/lines.ndjson') ORDER BY id")?
+    assert clean.rows() == 2 && row_str(clean, 0) == "3"
+}
+
+test "read_json globs dynamic lateral paths malformed input and COPY validation" {
+    let s = duckblood.executor.Session.new()
+    add_text(mut s, "/data/a.json", "[{\"id\":1,\"name\":\"a\"}]")
+    add_text(mut s, "/data/b.ndjson", "{\"id\":2,\"name\":\"b\"}\n")
+    add_text(mut s, "/bad.json", "{\"id\":1,\"name\":\n")
+    let glob = q(mut s, "SELECT id, name FROM read_json('/data/*.json') ORDER BY id")?
+    assert glob.rows() == 1 && row_str(glob, 0) == "1|a"
+    let glob2 = q(mut s, "SELECT id, name FROM read_json('/data/*') ORDER BY id")?
+    assert glob2.rows() == 2
+    assert row_str(glob2, 0) == "1|a"
+    assert row_str(glob2, 1) == "2|b"
+    let _ = exec_script(mut s, "CREATE TABLE files (id BIGINT, path VARCHAR); INSERT INTO files VALUES (1, '/data/a.json'), (2, '/data/b.ndjson');")?
+    let lat = q(mut s, "SELECT f.id, j.name FROM files AS f CROSS JOIN LATERAL read_json(f.path) AS j(id, name) ORDER BY f.id")?
+    assert lat.rows() == 2
+    assert row_str(lat, 0) == "1|a"
+    assert row_str(lat, 1) == "2|b"
+    let exp = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT f.id, j.name FROM files AS f CROSS JOIN LATERAL read_json(f.path) AS j(id, name)")?[0])?.message
+    assert exp.contains("DYNAMIC read_json")
+    assert expect_error(mut s, "SELECT * FROM read_json('/bad.json')")
+    assert expect_error(mut s, "SELECT * FROM read_json()")
+    assert expect_error(mut s, "SELECT * FROM read_json('/data/a.json', true)")
+    // JSON COPY accepts tables/queries and rejects PARQUET-only compression.
+    assert expect_error(mut s, "COPY files TO '/bad.json' (FORMAT JSON, COMPRESSION SNAPPY)")
+    let _ = exec_script(mut s, "COPY (SELECT 7 AS x WHERE false) TO '/zero.json' (FORMAT JSON);")?
+    let zb = s.db.output_bytes("/zero.json") ?? []
+    assert zb.len() == 0
+    // Reading JSON outputs created in the same session via a glob.
+    let _ = exec_script(mut s, "COPY (SELECT 10 AS id, 'ten' AS name) TO '/out/ten.json' (FORMAT JSON);")?
+    let out = q(mut s, "SELECT id, name FROM read_json('/out/*.json')")?
+    assert out.rows() == 1 && row_str(out, 0) == "10|ten"
+}
+
+test "JSON reader option parity and COPY ARRAY wrapper" {
+    let s = duckblood.executor.Session.new()
+    add_text(mut s, "/opts.ndjson", "{\"id\":1,\"name\":\"a\"}\n{\"id\": bad\n{\"id\":\"oops\",\"name\":\"skip\"}\n{\"id\":2,\"name\":\"b\"}\n{\"id\":3}\n")
+    add_text(mut s, "/opt_arr.json", "[{\"id\":1,\"name\":\"a\",\"score\":1.5},{\"id\":2,\"name\":\"b\",\"score\":2}]")
+    add_text(mut s, "/typed.ndjson", "{\"id\":1,\"tags\":[\"x\",\"y\"],\"info\":{\"a\":1}}\n")
+    // ignore_errors skips malformed NDJSON lines and cast failures; missing fields become NULL.
+    let tolerant = q(mut s, "SELECT id, name FROM read_json('/opts.ndjson', format='newline_delimited', ignore_errors=true, columns={id:'BIGINT', name:'VARCHAR'}) ORDER BY id")?
+    assert tolerant.rows() == 3
+    assert row_str(tolerant, 0) == "1|a"
+    assert row_str(tolerant, 1) == "2|b"
+    assert row_str(tolerant, 2) == "3|NULL"
+    assert expect_error(mut s, "SELECT * FROM read_json('/opts.ndjson', format='newline_delimited', columns={id:'BIGINT', name:'VARCHAR'})")
+    // Explicit columns control order/selection and cast JSON values to declared types.
+    let arr = q(mut s, "SELECT score, id FROM read_json('/opt_arr.json', format='array', columns={score:'DOUBLE', id:'BIGINT'}) ORDER BY id")?
+    assert arr.rows() == 2
+    assert row_str(arr, 0) == "1.5|1"
+    assert row_str(arr, 1) == "2.0|2"
+    let nested = q(mut s, "SELECT id, tags, info FROM read_json('/typed.ndjson', columns={id:'BIGINT', tags:'VARCHAR[]', info:'STRUCT(a INTEGER)'})")?
+    assert nested.rows() == 1
+    assert row_str(nested, 0) == "1|[x, y]|{'a': 1}"
+    // records option accepts boolean/string forms and format selects parsing mode.
+    let rec_true = q(mut s, "SELECT id FROM read_json('/opts.ndjson', records := true, ignore_errors=true, columns={id:'BIGINT'}) ORDER BY id")?
+    assert rec_true.rows() == 3
+    let rec_auto = q(mut s, "SELECT id FROM read_json('/opts.ndjson', records := 'auto', ignore_errors=true, columns={id:'BIGINT'}) ORDER BY id")?
+    assert rec_auto.rows() == 3
+    let rec_false = q(mut s, "SELECT id FROM read_json('/opt_arr.json', records='false', columns={id:'BIGINT'}) ORDER BY id")?
+    assert rec_false.rows() == 2 && row_str(rec_false, 0) == "1"
+    let rec_bool_false = q(mut s, "SELECT id FROM read_json('/opt_arr.json', records=false, columns={id:'BIGINT'}) ORDER BY id")?
+    assert rec_bool_false.rows() == 2
+    // auto_detect=false requires columns; maximum_object_size validates positive integers.
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', auto_detect=false)")
+    let ad = q(mut s, "SELECT id FROM read_json('/opt_arr.json', auto_detect=false, columns={id:'BIGINT'}) ORDER BY id")?
+    assert ad.rows() == 2
+    let mx = q(mut s, "SELECT id FROM read_json('/opt_arr.json', maximum_object_size=128, columns={id:'BIGINT'}) ORDER BY id")?
+    assert mx.rows() == 2
+    // Validation errors for bad option values/shapes and format mismatch.
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', format='bogus')")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', records=1)")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', columns='id')")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', columns={id:'NOT_A_TYPE'})")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', unknown_option=true)")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opt_arr.json', maximum_object_size=0)")
+    assert expect_error(mut s, "SELECT * FROM read_json('/opts.ndjson', format='array', columns={id:'BIGINT'})")
+    // COPY FORMAT JSON ARRAY wraps objects in a top-level JSON array; ARRAY FALSE keeps NDJSON.
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS id, 'x' AS name UNION ALL SELECT 2, 'y') TO '/arr_out.json' (FORMAT JSON, ARRAY TRUE);")?
+    let ab = s.db.output_bytes("/arr_out.json") ?? []
+    let atext = std.text.from_utf8_slice(ab.view_of())?
+    assert atext == "[{\"id\":1,\"name\":\"x\"},{\"id\":2,\"name\":\"y\"}]\n"
+    let back = q(mut s, "SELECT id, name FROM read_json('/arr_out.json', format='array') ORDER BY id")?
+    assert back.rows() == 2 && row_str(back, 1) == "2|y"
+    let back2 = q(mut s, "SELECT id FROM read_json('/arr_out.json', records=false, columns={id:'BIGINT'}) ORDER BY id")?
+    assert back2.rows() == 2
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS id) TO '/arr_out_false.json' (FORMAT JSON, ARRAY FALSE);")?
+    let fb = s.db.output_bytes("/arr_out_false.json") ?? []
+    let ftext = std.text.from_utf8_slice(fb.view_of())?
+    assert ftext == "{\"id\":1}\n"
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS x WHERE false) TO '/empty_arr.json' (FORMAT JSON, ARRAY);")?
+    let eb = s.db.output_bytes("/empty_arr.json") ?? []
+    assert std.text.from_utf8_slice(eb.view_of())? == "[]\n"
+    assert expect_error(mut s, "COPY (SELECT 1 AS x) TO '/bad_arr.csv' (FORMAT CSV, ARRAY TRUE)")
+    assert expect_error(mut s, "SELECT * FROM read_json('/arr_out.json', columns={id:'BIGINT', name:'VARCHAR'}, unknown_arg=1)")
+}

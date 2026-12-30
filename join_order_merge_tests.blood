@@ -1,0 +1,118 @@
+namespace duckblood.join_order_merge_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "statistics-driven join order reorders multi-table joins and restores schema" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE big (id BIGINT, v BIGINT); INSERT INTO big SELECT range + 1, range * 10 FROM range(100); CREATE TABLE medium (id BIGINT, w BIGINT); INSERT INTO medium SELECT range + 1, range * 5 FROM range(20); CREATE TABLE small (id BIGINT, z BIGINT); INSERT INTO small SELECT range + 1, range * 2 FROM range(2);")?
+    let sql = "SELECT * FROM big JOIN medium ON big.id = medium.id JOIN small ON medium.id = small.id ORDER BY big.id"
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $sql")?[0])?.message
+    // Smallest table is joined first, then medium, then big, with a final permutation Project
+    // restoring the original FROM column order.
+    assert plan.contains("PROJECT [#4, #5, #2, #3, #0, #1]")
+    assert plan.contains("SCAN small AS small")
+    assert plan.contains("SCAN big AS big")
+    let r = q(mut s, sql)?
+    assert r.rows() == 2
+    assert row_str(r, 0) == "1|0|1|0|1|0"
+    assert row_str(r, 1) == "2|10|2|5|2|2"
+    // Column projection and WHERE binding remain correct after the permutation wrapper.
+    let proj = q(mut s, "SELECT small.z, big.v, medium.id FROM big JOIN medium ON big.id = medium.id JOIN small ON medium.id = small.id WHERE big.id >= 2 ORDER BY big.id")?
+    assert proj.rows() == 1 && row_str(proj, 0) == "2|10|2"
+    // Disconnected cross joins are also ordered by row-count statistics.
+    let cross_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT COUNT(*) FROM big CROSS JOIN medium CROSS JOIN small")?[0])?.message
+    assert cross_plan.contains("SCAN small AS small")
+    let cross = q(mut s, "SELECT COUNT(*) FROM big CROSS JOIN medium CROSS JOIN small")?
+    assert row_str(cross, 0) == "4000"
+    // A sequence already in ascending cardinality order still executes correctly.
+    let nat = q(mut s, "SELECT big.id, small.z FROM small JOIN medium ON small.id = medium.id JOIN big ON medium.id = big.id ORDER BY big.id")?
+    assert nat.rows() == 2 && row_str(nat, 0) == "1|0"
+}
+
+test "merge join executes placed equals for inner left right full joins and residuals" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE a (id BIGINT, x BIGINT); CREATE TABLE b (id BIGINT, v VARCHAR); INSERT INTO a VALUES (1, 10), (2, 20), (2, 21), (3, 30), (NULL, 99); INSERT INTO b VALUES (2, 'b20'), (3, 'b30'), (4, 'b40'), (NULL, 'bn');")?
+    // Unsorted inputs still use the hash join.
+    let hash_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT a.id FROM a JOIN b ON a.id = b.id")?[0])?.message
+    assert hash_plan.contains("HASH INNER JOIN")
+    assert !hash_plan.contains("MERGE")
+    // Sorted derived inputs are converted to merge joins.
+    let inner_sql = "SELECT a.id, a.x, b.v FROM (SELECT id, x FROM a ORDER BY id) AS a JOIN (SELECT id, v FROM b ORDER BY id) AS b ON a.id = b.id ORDER BY a.id, a.x"
+    let inner_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $inner_sql")?[0])?.message
+    assert inner_plan.contains("MERGE INNER JOIN")
+    let inner = q(mut s, inner_sql)?
+    assert inner.rows() == 3
+    assert row_str(inner, 0) == "2|20|b20"
+    assert row_str(inner, 1) == "2|21|b20"
+    assert row_str(inner, 2) == "3|30|b30"
+    let left_sql = "SELECT a.id, a.x, b.v FROM (SELECT id, x FROM a ORDER BY id) AS a LEFT JOIN (SELECT id, v FROM b ORDER BY id) AS b ON a.id = b.id ORDER BY a.id, a.x"
+    let left_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $left_sql")?[0])?.message
+    assert left_plan.contains("MERGE LEFT JOIN")
+    let left = q(mut s, left_sql)?
+    assert left.rows() == 5
+    assert row_str(left, 0) == "1|10|NULL"
+    assert row_str(left, 1) == "2|20|b20"
+    assert row_str(left, 2) == "2|21|b20"
+    assert row_str(left, 3) == "3|30|b30"
+    assert row_str(left, 4) == "NULL|99|NULL"
+    let right_sql = "SELECT a.id, a.x, b.id FROM (SELECT id, x FROM a ORDER BY id) AS a RIGHT JOIN (SELECT id, v FROM b ORDER BY id) AS b ON a.id = b.id ORDER BY a.id, a.x, b.id"
+    let right_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $right_sql")?[0])?.message
+    assert right_plan.contains("MERGE RIGHT JOIN")
+    let right = q(mut s, right_sql)?
+    assert right.rows() == 5
+    assert row_str(right, 0) == "2|20|2"
+    assert row_str(right, 2) == "3|30|3"
+    assert row_str(right, 3) == "NULL|NULL|4"
+    assert row_str(right, 4) == "NULL|NULL|NULL"
+    let full_sql = "SELECT a.id, a.x, b.id FROM (SELECT id, x FROM a ORDER BY id) AS a FULL JOIN (SELECT id, v FROM b ORDER BY id) AS b ON a.id = b.id ORDER BY a.id, a.x, b.id"
+    let full_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $full_sql")?[0])?.message
+    assert full_plan.contains("MERGE FULL JOIN")
+    let full = q(mut s, full_sql)?
+    assert full.rows() == 7
+    assert row_str(full, 0) == "1|10|NULL"
+    assert row_str(full, 4) == "NULL|99|NULL"
+    assert row_str(full, 5) == "NULL|NULL|4"
+    assert row_str(full, 6) == "NULL|NULL|NULL"
+    // Residual ON predicates are evaluated over merged key groups.
+    let res_sql = "SELECT a.id, a.x, b.v FROM (SELECT id, x FROM a ORDER BY id) AS a LEFT JOIN (SELECT id, v FROM b ORDER BY id) AS b ON a.id = b.id AND a.x > 20 ORDER BY a.id, a.x, b.v"
+    let res_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN $res_sql")?[0])?.message
+    assert res_plan.contains("MERGE LEFT JOIN")
+    let res = q(mut s, res_sql)?
+    assert res.rows() == 5
+    assert row_str(res, 0) == "1|10|NULL"
+    assert row_str(res, 1) == "2|20|NULL"
+    assert row_str(res, 2) == "2|21|b20"
+    assert row_str(res, 3) == "3|30|b30"
+    assert row_str(res, 4) == "NULL|99|NULL"
+}

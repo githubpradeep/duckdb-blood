@@ -1,0 +1,824 @@
+namespace duckblood.sqllogictest
+
+// A small executable subset of DuckDB's sqllogictest format:
+//   - `statement ok` / `statement error` followed by SQL until a blank line
+//   - `query <types>` followed by SQL, a `----` separator and tab-separated expected rows
+//   - comments (`#`), `require`/`mode`/`skipif`/`onlyif` directives, and `halt`
+// It executes against an in-memory Session and reports pass/fail/skip counts plus diagnostics.
+
+pub struct Report {
+    pub passed: u64
+    pub failed: u64
+    pub skipped: u64
+    pub failures: Vec<str>
+}
+
+struct BlockResult {
+    ok: bool
+    message: str
+    result: Option<duckblood.types.ResultSet>
+}
+
+fn dml_message_result(message: str) -> Option<duckblood.types.ResultSet> {
+    let t = message.trim()
+    if !(t.starts_with("INSERT ") || t.starts_with("UPDATE ") || t.starts_with("DELETE ")) {
+        return .None
+    }
+    let idx = 0u64
+    while idx < t.len() && t.byte(idx) != ' ' { idx += 1u64 }
+    if idx >= t.len() { return .None }
+    let tail = t[idx + 1u64..t.len()].trim()
+    let n: u64 = std.num.parse_u64(tail.clone()) catch {
+        std.Overflow { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "Count", table: "", ty: .Integer })
+    let chunk = duckblood.types.DataChunk.with_capacity(schema.clone_schema(), 1)
+    chunk.columns[0].push(.Int(n.to_i64()))
+    chunk.row_count = 1
+    .Some(duckblood.types.ResultSet { schema: schema, chunk: chunk.clone() })
+}
+
+fn execute_block(mut s: duckblood.executor.Session, sql: str) -> BlockResult {
+    let last: Option<duckblood.types.ResultSet> = .None
+    try {
+        let stmts = duckblood.parser.parse_sql(sql)?
+        for st in stmts {
+            let outcome = s.execute(st)?
+            match outcome.result {
+                .Some(r) => {
+                    last = .Some(r)
+                },
+                .None => match dml_message_result(outcome.message.clone()) {
+                    .Some(r) => last = .Some(r),
+                    .None => (),
+                },
+            }
+        }
+        BlockResult { ok: true, message: "", result: last }
+    } catch {
+        duckblood.types.SqlError { message } => BlockResult { ok: false, message: message.clone(), result: .None },
+    }
+}
+
+fn render_rows(r: duckblood.types.ResultSet) -> Vec<str> {
+    let out: Vec<str> = []
+    let ncols = r.schema.fields.len()
+    for row in 0..r.chunk.row_count {
+        let line = ""
+        for c in 0..ncols {
+            if c > 0 {
+                line.push("\t")
+            }
+            let v = r.chunk.cell(c, row)
+            match v {
+                .Text(t) => if t.len() == 0u64 { line.push("(empty)") } else { line.push(t) },
+                _ => line.push(v.to_sql()),
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+fn join_lines(lines: Vec<str>) -> str {
+    let s = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            s.push("\n")
+        }
+        s.push(lines[i].clone())
+    }
+    s
+}
+
+fn cells_equal_normalized(a: str, b: str) -> bool {
+    if a == b { return true }
+    let la = duckblood.types.ascii_lower(a.clone())
+    let lb = duckblood.types.ascii_lower(b.clone())
+    if (la == "true" && lb == "true") || (la == "false" && lb == "false") || ((la == "true" || la == "1") && (lb == "true" || lb == "1")) || ((la == "false" || la == "0") && (lb == "false" || lb == "0")) {
+        return true
+    }
+    let fa: Option<f64> = try { .Some(std.num.parse_f64(a.clone())?) } catch { std.Malformed { .. } => .None }
+    let fb: Option<f64> = try { .Some(std.num.parse_f64(b.clone())?) } catch { std.Malformed { .. } => .None }
+    match (fa, fb) {
+        (.Some(x), .Some(y)) => {
+            let diff = std.f64.abs(x - y)
+            let scale = std.f64.max(1.0, std.f64.max(std.f64.abs(x), std.f64.abs(y)))
+            diff <= 1e-9 * scale
+        },
+        _ => false,
+    }
+}
+
+fn split_tab_cells(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '\t' {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn rows_equal_normalized(a: str, b: str) -> bool {
+    if a == b { return true }
+    let ca = split_tab_cells(a)
+    let cb = split_tab_cells(b)
+    if ca.len() != cb.len() { return false }
+    for i in 0..ca.len() {
+        if !cells_equal_normalized(ca[i].clone(), cb[i].clone()) { return false }
+    }
+    true
+}
+
+fn first_line(sql: str) -> str {
+    for line in sql.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+fn restart_session(mut s: duckblood.executor.Session) {
+    let old = s.db.clone()
+    let next = duckblood.storage.Database.empty()
+    next.current_catalog = old.current_catalog.clone()
+    next.search_path = old.search_path.clone()
+    next.schemas = old.schemas.clone()
+    next.attached = old.attached.clone()
+    next.default_null_order_first = old.default_null_order_first
+    next.time_zone = old.time_zone.clone()
+    next.files = old.files.clone()
+    next.outputs = old.outputs.clone()
+    for t in old.tables {
+        if !duckblood.storage.is_temp_object_name(t.name.clone()) {
+            next.tables.push(t.clone())
+        }
+    }
+    for v in old.views {
+        if !duckblood.storage.is_temp_object_name(v.name.clone()) {
+            next.views.push(v.clone())
+        }
+    }
+    for idx in old.indexes {
+        if !duckblood.storage.is_temp_object_name(idx.name.clone()) && !duckblood.storage.is_temp_object_name(idx.table.clone()) {
+            next.indexes.push(idx.clone())
+        }
+    }
+    for m in old.macros {
+        if !duckblood.storage.is_temp_object_name(m.name.clone()) {
+            next.macros.push(m.clone())
+        }
+    }
+    for sq in old.sequences {
+        if !duckblood.storage.is_temp_object_name(sq.name.clone()) {
+            next.sequences.push(sq.clone())
+        }
+    }
+    for tr in old.triggers {
+        if !duckblood.storage.is_temp_object_name(tr.table.clone()) {
+            next.triggers.push(tr.clone())
+        }
+    }
+    s.db = next
+    s.snapshot = .None
+    s.in_tx = false
+    s.prepared = []
+}
+
+fn split_ws_cells(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+        if i >= n { break }
+        let j = i
+        while j < n && s.byte(j) != ' ' && s.byte(j) != '\t' { j += 1u64 }
+        out.push(s[i..j].clone())
+        i = j
+    }
+    out
+}
+
+pub fn run_text(mut s: duckblood.executor.Session, text: str) -> Report {
+    let lines = text.lines()
+    let report = Report { passed: 0, failed: 0, skipped: 0, failures: [] }
+    let i: u64 = 0
+    let n = lines.len()
+    let skip_mode = false
+    while i < n {
+        let raw = lines[i].clone()
+        let line = raw.trim()
+        if skip_mode {
+            if line == "mode unskip" {
+                skip_mode = false
+            }
+            i += 1
+            continue
+        }
+        if line.starts_with("mode skip") {
+            skip_mode = true
+            i += 1
+            continue
+        }
+        if line.is_empty() || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        if line == "halt" {
+            break
+        }
+        if line.starts_with("require ") || line.starts_with("mode ") || line.starts_with("skipif ") || line.starts_with("onlyif ") {
+            i += 1
+            continue
+        }
+        if line == "restart" {
+            restart_session(mut s)
+            i += 1
+            continue
+        }
+        if line.starts_with("loop ") {
+            let parts = split_ws_cells(line.clone())
+            if parts.len() < 4u64 {
+                report.skipped += 1
+                i += 1
+                continue
+            }
+            let start_i: i64 = std.num.parse_i64(parts[2].clone()) catch {
+                std.Malformed { .. } => { report.skipped += 1; i += 1; continue },
+                std.Overflow { .. } => { report.skipped += 1; i += 1; continue },
+            }
+            let stop_i: i64 = std.num.parse_i64(parts[3].clone()) catch {
+                std.Malformed { .. } => { report.skipped += 1; i += 1; continue },
+                std.Overflow { .. } => { report.skipped += 1; i += 1; continue },
+            }
+            let depth = 1u64
+            let j = i + 1u64
+            while j < n && depth > 0u64 {
+                let l = lines[j].trim()
+                if l.starts_with("loop ") || l.starts_with("foreach ") {
+                    depth += 1u64
+                } else if l == "endloop" {
+                    depth -= 1u64
+                }
+                j += 1u64
+            }
+            if depth > 0u64 {
+                report.skipped += 1
+                i = j
+                continue
+            }
+            let body = ""
+            let bstart = i + 1u64
+            let bend = j - 1u64
+            for k in bstart..bend {
+                if k > bstart { body.push("\n") }
+                body.push(lines[k].clone())
+            }
+            let count = stop_i - start_i
+            let it = 0i64
+            while it < count {
+                let sub = run_text(mut s, body.clone())
+                report.passed += sub.passed
+                report.failed += sub.failed
+                report.skipped += sub.skipped
+                for f in sub.failures { report.failures.push(f.clone()) }
+                it += 1i64
+            }
+            i = j
+            continue
+        }
+        if line.starts_with("statement ") {
+            let kind = line["statement ".len()..].trim()
+            let expect_ok = kind == "ok"
+            let expect_error = kind.starts_with("error")
+            let maybe = kind == "maybe"
+            let sql_lines: Vec<str> = []
+            i += 1
+            while i < n && !lines[i].trim().is_empty() && lines[i].trim() != "----" {
+                sql_lines.push(lines[i].clone())
+                i += 1
+            }
+            let sql = join_lines(sql_lines)
+            let title = first_line(sql.clone())
+            // Optional expected-error text after ---- is consumed and ignored (no regex engine).
+            let j = i
+            while j < n && lines[j].trim().is_empty() {
+                j += 1
+            }
+            if j < n && lines[j].trim() == "----" {
+                j += 1
+                while j < n && !lines[j].trim().is_empty() {
+                    j += 1
+                }
+                i = j
+            }
+            if maybe || (!expect_ok && !expect_error) {
+                report.skipped += 1
+                continue
+            }
+            let res = execute_block(mut s, sql)
+            if expect_ok {
+                if res.ok {
+                    report.passed += 1
+                } else {
+                    report.failed += 1
+                    report.failures.push("statement failed [$title]: ${res.message}")
+                }
+            } else {
+                if res.ok {
+                    report.failed += 1
+                    report.failures.push("statement unexpectedly succeeded [$title]")
+                } else {
+                    report.passed += 1
+                }
+            }
+            continue
+        }
+        if line.starts_with("query ") {
+            let rest = line["query ".len()..].trim()
+            let sep: Option<u64> = .None
+            for ci in 0..rest.len() {
+                if (rest.byte(ci) == ' ' || rest.byte(ci) == '\t') && sep is .None {
+                    sep = .Some(ci)
+                }
+            }
+            let types = match sep {
+                .Some(idx) => rest[0..idx].clone(),
+                .None => rest.clone(),
+            }
+            let sort_mode = match sep {
+                .Some(idx) => rest[idx + 1..].trim().clone(),
+                .None => "",
+            }
+            let sql_lines: Vec<str> = []
+            i += 1
+            while i < n && lines[i].trim() != "----" && !lines[i].trim().is_empty() {
+                sql_lines.push(lines[i].clone())
+                i += 1
+            }
+            let has_expected = false
+            if i < n && lines[i].trim() == "----" {
+                has_expected = true
+                i += 1
+            }
+            let expected: Vec<str> = []
+            while i < n && !lines[i].trim().is_empty() {
+                expected.push(lines[i].trim_end().clone())
+                i += 1
+            }
+            let sql = join_lines(sql_lines)
+            let title = first_line(sql.clone())
+            let res = execute_block(mut s, sql)
+            if !res.ok {
+                report.failed += 1
+                report.failures.push("query failed [$title]: ${res.message}")
+                continue
+            }
+            let result = match res.result {
+                .Some(r) => r,
+                .None => {
+                    report.failed += 1
+                    report.failures.push("query returned no result set [$title]")
+                    continue
+                },
+            }
+            if !has_expected {
+                report.passed += 1
+                continue
+            }
+            if types.len() != result.schema.fields.len() {
+                report.failed += 1
+                report.failures.push("column count mismatch [$title]: expected ${types.len()} types, got ${result.schema.fields.len()} columns")
+                continue
+            }
+            let got = render_rows(result)
+            let flat_expected: Vec<str> = []
+            if types.len() > 1u64 && expected.len() == result.chunk.row_count * result.schema.fields.len() && expected.len() != result.chunk.row_count {
+                let has_tabs = false
+                for ei in 0..expected.len() {
+                    if expected[ei].contains("\t") {
+                        has_tabs = true
+                    }
+                }
+                if !has_tabs {
+                    let ncols = result.schema.fields.len()
+                    for r in 0..result.chunk.row_count {
+                        let row = ""
+                        for c in 0..ncols {
+                            if c > 0u64 { row.push("\t") }
+                            row.push(expected[r * ncols + c].clone())
+                        }
+                        flat_expected.push(row)
+                    }
+                }
+            }
+            if flat_expected.len() > 0u64 {
+                expected.clear()
+                for fi in 0..flat_expected.len() {
+                    expected.push(flat_expected[fi].clone())
+                }
+            }
+            if sort_mode.contains("rowsort") || sort_mode.contains("valuesort") {
+                got.sort()
+                expected.sort()
+            }
+            if got.len() != expected.len() {
+                report.failed += 1
+                report.failures.push("row count mismatch [$title]: expected ${expected.len()}, got ${got.len()}")
+                continue
+            }
+            let same = true
+            for r in 0..got.len() {
+                if got[r] != expected[r] && !rows_equal_normalized(got[r].clone(), expected[r].clone()) {
+                    same = false
+                }
+            }
+            if same {
+                report.passed += 1
+            } else {
+                report.failed += 1
+                report.failures.push("result mismatch [$title]: expected '${join_lines(expected)}', got '${join_lines(got)}'")
+            }
+            continue
+        }
+        // Unknown unparsed line: skip one line.
+        report.skipped += 1
+        i += 1
+    }
+    report
+}
+
+/// Convenience formatter for CLI output.
+pub fn format_report(r: Report) -> str {
+    let out = "sqllogictest: ${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped\n"
+    for f in r.failures {
+        out.push("FAIL: $f\n")
+    }
+    out
+}
+
+test "runner reports passes failures and statement errors" {
+    let s = duckblood.executor.Session.new()
+    let text = "# comment\nstatement ok\nCREATE TABLE t (x BIGINT, s VARCHAR);\nINSERT INTO t VALUES (1, 'a'), (2, 'b');\n\nquery IT\nSELECT x, s FROM t ORDER BY x;\n----\n1\ta\n2\tb\n\nstatement error\nINSERT INTO t VALUES ('bad', 'x');\n----\n<REGEX>:.*\n\nquery I\nSELECT 99;\n----\n99\n\nstatement error\nSELECT 1;\n"
+    let rep = run_text(mut s, text)
+    assert rep.passed == 4
+    assert rep.failed == 1
+    assert rep.skipped == 0
+    assert rep.failures.len() == 1
+    assert format_report(rep).contains("4 passed, 1 failed")
+}
+
+test "runs the curated DuckDB sqllogictest subset file" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/duckdb_subset.test")?
+        let s = duckblood.executor.Session.new()
+        let rep = run_text(mut s, text)
+        assert rep.failed == 0
+        assert rep.failures.len() == 0
+        assert rep.passed == 984
+    }
+}
+
+test "runner supports rowsort and ignores maybe statements" {
+    let s = duckblood.executor.Session.new()
+    let text = "statement ok\nCREATE TABLE t (x BIGINT);\nINSERT INTO t VALUES (3), (1), (2);\n\nquery I rowsort\nSELECT x FROM t;\n----\n2\n3\n1\n\nstatement maybe\nSELECT * FROM missing;\n\nquery I nosort label\nSELECT 7;\n----\n7\n"
+    let rep = run_text(mut s, text)
+    assert rep.passed == 3
+    assert rep.failed == 0
+    assert rep.skipped == 1
+}
+
+test "runs upstream DuckDB sqllogictest files directly" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "../duckdb/test/sql/setops/test_nested_except.test",
+            "../duckdb/test/sql/setops/test_union_except_empty.test",
+            "../duckdb/test/sql/setops/test_union_subquery.test",
+            "../duckdb/test/sql/conjunction/or_between.test",
+            "../duckdb/test/sql/conjunction/or_comparison.test",
+            "../duckdb/test/sql/delete/test_delete.test",
+            "../duckdb/test/sql/join/inner/test_unequal_join.test",
+            "../duckdb/test/sql/join/inner/not_between_is_null.test",
+            "../duckdb/test/sql/join/inner/empty_tinyint_column.test",
+            "../duckdb/test/sql/cte/test_moderate_union_all.test",
+            "../duckdb/test/sql/cte/test_cte_overflow.test",
+            "../duckdb/test/sql/insert/insert_rollback.test",
+            "../duckdb/test/sql/select/test_select_empty_table.test",
+            "../duckdb/test/sql/index/art/constraints/test_art_eager_batch_insert.test",
+            "../duckdb/test/sql/index/art/types/test_art_boolean.test",
+            "../duckdb/test/sql/order/limit_union.test",
+            "../duckdb/test/sql/index/art/create_drop/test_art_create_unique.test",
+            "../duckdb/test/sql/join/cross_product/test_cross_product.test",
+            "../duckdb/test/sql/join/inner/test_lt_join.test",
+            "../duckdb/test/sql/limit/limit_exceeds_child_cardinality.test",
+            "../duckdb/test/sql/setops/union_all_projection_pushdown.test",
+            "../duckdb/test/sql/index/art/create_drop/test_art_create_index_duplicate_deletes.test",
+            "../duckdb/test/sql/index/art/create_drop/test_art_single_value.test",
+            "../duckdb/test/sql/index/art/multi_column/test_art_multi_column.test",
+            "../duckdb/test/sql/index/art/multi_column/test_art_multi_predicate.test",
+            "../duckdb/test/sql/types/list/list_case.test",
+            "../duckdb/test/sql/types/list/list_index.test",
+            "../duckdb/test/sql/types/list/list_index_abort_small.test",
+            "../duckdb/test/sql/types/list/list_index_abort_small_nested.test",
+            "../duckdb/test/sql/types/list/list_indexing.test",
+            "../duckdb/test/sql/types/list/list_storage.test",
+            "../duckdb/test/sql/types/list/list_test_many_deletes.test",
+            "../duckdb/test/sql/types/list/unnest_null_empty.test",
+            "../duckdb/test/sql/types/map/map_empty.test",
+            "../duckdb/test/sql/types/nested/map/map_storage.test",
+            "../duckdb/test/sql/types/nested/map/test_map_constant.test",
+            "../duckdb/test/sql/types/nested/map/test_map_nested_keys.test",
+            "../duckdb/test/sql/types/nested/struct/struct_dict.test",
+            "../duckdb/test/sql/types/struct/struct_operations.test",
+            "../duckdb/test/sql/types/struct/struct_subquery.test",
+            "../duckdb/test/sql/types/nested/struct/struct_subquery.test",
+            "../duckdb/test/sql/types/struct/update_empty_row.test",
+            "../duckdb/test/sql/json/test_json_bool.test",
+            "../duckdb/test/sql/json/test_json_path_long_index.test",
+            "../duckdb/test/sql/json/scalar/test_json_array_length.test",
+            "../duckdb/test/sql/json/scalar/test_json_exists.test",
+            "../duckdb/test/sql/transactions/test_index_local_update.test",
+            "../duckdb/test/sql/transactions/test_stacked_schema_change.test",
+            "../duckdb/test/sql/transactions/test_transaction_local_data.test",
+            "../duckdb/test/sql/transactions/test_transaction_local_unique.test",
+            "../duckdb/test/sql/transactions/test_transaction_local_unique_ops.test",
+            "../duckdb/test/sql/transactions/transaction_errors.test",
+            "../duckdb/test/sql/alter/add_col/test_add_col.test",
+            "../duckdb/test/sql/alter/add_col/test_add_col_default.test",
+            "../duckdb/test/sql/alter/add_col/test_add_col_if_not_exists_default.test",
+            "../duckdb/test/sql/alter/add_col/test_add_col_not_null.test",
+            "../duckdb/test/sql/alter/drop_col/test_drop_col.test",
+            "../duckdb/test/sql/alter/drop_col/test_drop_col_pk.test",
+            "../duckdb/test/sql/alter/rename_col/test_rename_col.test",
+            "../duckdb/test/sql/alter/rename_col/test_rename_col_unique.test",
+            "../duckdb/test/sql/alter/rename_table/test_rename_table_case.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_local_null.test",
+            "../duckdb/test/sql/alter/alter_col/test_drop_not_null_primary_key.test",
+            "../duckdb/test/sql/alter/drop_constraint.test",
+            "../duckdb/test/sql/alter/add_col/test_add_col_unique.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_multi_column_pk.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_alter_in_tx.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_commit.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_gaps_in_rowids.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_invalid_data.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_invalid_type.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_pk_rollback.test",
+            "../duckdb/test/sql/alter/add_pk/test_add_same_pk_twice.test",
+            "../duckdb/test/sql/alter/alter_col/test_not_null_in_tran.test",
+            "../duckdb/test/sql/alter/alter_col/test_set_not_null_after_delete.test",
+            "../duckdb/test/sql/alter/alter_type/alter_type_failed_cast_keeps_table_usable.test",
+            "../duckdb/test/sql/alter/alter_type/alter_type_struct.test",
+            "../duckdb/test/sql/alter/alter_type/test_alter_type_local.test",
+            "../duckdb/test/sql/alter/alter_type/test_alter_type_using_not_null.test",
+            "../duckdb/test/sql/alter/drop_col/test_drop_col_operations.test",
+            "../duckdb/test/sql/alter/rename_col/test_rename_col_not_null.test",
+            "../duckdb/test/sql/alter/struct/add_col_struct_list_default.test",
+            "../duckdb/test/sql/setops/test_union_order.test",
+            "../duckdb/test/sql/insert/test_insert_query.test",
+            "../duckdb/test/sql/join/left_outer/left_join_issue_24540.test",
+            "../duckdb/test/sql/catalog/view/view_if_not_exists.test",
+            "../duckdb/test/sql/catalog/case_insensitive_cte.test",
+            "../duckdb/test/sql/types/test_typeof.test",
+            "../duckdb/test/sql/types/list/list_to_varchar_cast.test",
+            "../duckdb/test/sql/function/list/list_slice_min_step.test",
+            "../duckdb/test/sql/types/nested/list/test_list_slice_numeric_limits.test",
+            "../duckdb/test/sql/peg_parser/unterminated_literals.test",
+            "../duckdb/test/sql/types/date/test_date_2411.test",
+            "../duckdb/test/sql/types/timestamp/test_timestamp_ms.test",
+            "../duckdb/test/sql/types/timestamp/test_timestamp_2411.test",
+            "../duckdb/test/sql/types/timestamp/test_incorrect_timestamp.test",
+            "../duckdb/test/sql/join/left_outer/left_join_issue_6341.test",
+            "../duckdb/test/sql/optimizer/expression/test_in_clause_simplification.test",
+            "../duckdb/test/sql/index/art/scan/test_art_scan_normal_to_nested.test",
+            "../duckdb/test/sql/insert/test_insert.test",
+            "../duckdb/test/sql/function/time/epoch.test",
+            "../duckdb/test/sql/function/time/make_time_nan.test",
+            "../duckdb/test/sql/types/timestamp/timestamp_time_of_day_overflow.test",
+            "../duckdb/test/sql/function/date/date_trunc_4202.test",
+            "../duckdb/test/sql/function/date/date_trunc_stats_out_of_range.test",
+            "../duckdb/test/sql/function/timestamp/test_extract_ms.test",
+            "../duckdb/test/sql/function/timestamp/test_extract.test",
+            "../duckdb/test/sql/types/time/test_time_2411.test",
+            "../duckdb/test/sql/types/unsigned/test_unsigned_arithmetic.test",
+            "../duckdb/test/sql/types/unsigned/test_unsigned_verify.test",
+            "../duckdb/test/sql/types/interval/frac_interval.test",
+            "../duckdb/test/sql/types/interval/interval_try_cast.test",
+            "../duckdb/test/sql/types/interval/interval_epoch_overflow.test",
+            "../duckdb/test/sql/types/interval/test_interval_no_normalize_dedup.test",
+            "../duckdb/test/sql/types/unsigned/test_unsigned_auto_cast.test",
+            "../duckdb/test/sql/types/decimal/decimal_exception.test",
+            "../duckdb/test/sql/types/decimal/decimal_overflow_table.test",
+            "../duckdb/test/sql/types/decimal/test_decimal_2411.test",
+            "../duckdb/test/sql/types/decimal/test_decimal_2975.test",
+            "../duckdb/test/sql/types/decimal/test_decimal_small_precision_behavior.test",
+            "../duckdb/test/sql/types/decimal/test_empty_decimal.test",
+            "../duckdb/test/sql/types/decimal/test_empty_dec.test",
+            "../duckdb/test/sql/types/numeric/test_empty_numeric.test",
+            "../duckdb/test/sql/types/decimal/decimal_try_cast.test",
+            "../duckdb/test/sql/types/decimal/decimal_aggregates.test",
+            "../duckdb/test/sql/types/decimal/decimal_decimal_overflow_cast.test",
+            "../duckdb/test/sql/types/hugeint/hugeint_try_cast.test",
+            "../duckdb/test/sql/types/hugeint/test_hugeint_auto_cast.test",
+            "../duckdb/test/sql/types/hugeint/test_hugeint_functions.test",
+            "../duckdb/test/sql/types/uhugeint/uhugeint_try_cast.test",
+            "../duckdb/test/sql/types/uhugeint/test_uhugeint_auto_cast.test",
+            "../duckdb/test/sql/types/uhugeint/test_uhugeint_functions.test",
+            "../duckdb/test/sql/types/interval/test_interval_ops.test",
+            "../duckdb/test/sql/types/hugeint/test_hugeint_ops.test",
+            "../duckdb/test/sql/types/uhugeint/test_uhugeint_ops.test",
+            "../duckdb/test/sql/types/timestamp/test_timestamp_tz.test",
+            "../duckdb/test/sql/types/timestamp/utc_offset.test",
+            "../duckdb/test/sql/types/timestamp/timestamp_offset_trailing_colon.test",
+            "../duckdb/test/sql/types/timestamp/timestamp_offset_boundaries.test",
+            "../duckdb/test/sql/aggregate/aggregates/test_decimal_aggregate_named_argument.test",
+            "../duckdb/test/sql/cast/decimal_hugeint_zero_to_double.test",
+            "../duckdb/test/sql/window/test_dense_rank_empty_union_branch.test",
+            "../duckdb/test/sql/window/test_window_binding.test",
+            "../duckdb/test/sql/subquery/scalar/nested_subquery_window.test",
+            "../duckdb/test/sql/aggregate/group/group_by_all_order.test",
+            "../duckdb/test/sql/aggregate/group/group_by_all_having.test",
+            "../duckdb/test/sql/returning/no_crash_when_no_returning_columns.test",
+            "../duckdb/test/sql/returning/returning_delete_same_transaction.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/rollup.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/cube.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/grouping.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/grouping_sets.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/grouping_sets_filter.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/duplicate_empty_grouping_sets_distinct.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/grouping_sets_many_sets.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/issue_3730.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/multiple_empty_grouping_sets.test",
+            "../duckdb/test/sql/aggregate/grouping_sets/many_duplicate_grouping_sets.test",
+            "../duckdb/test/sql/pivot/pivot_aggregate_filter.test",
+            "../duckdb/test/sql/pivot/pivot_in_boolean.test",
+            "../duckdb/test/sql/pivot/unpivot_no_columns.test",
+            "../duckdb/test/sql/pivot/optional_pivots.test",
+            "../duckdb/test/sql/pivot/pivot_15141.test",
+            "../duckdb/test/sql/copy/parquet/parquet_deeply_nested_list.test",
+            "../duckdb/test/sql/create/create_or_replace.test",
+            "../duckdb/test/sql/catalog/view/test_view.test",
+            "../duckdb/test/sql/constraints/unique/test_unique_temp.test",
+            "../duckdb/test/sql/transactions/delete_and_drop_in_same_transaction.test",
+            "../duckdb/test/sql/catalog/view/test_view_drop_concurrent.test",
+            "../duckdb/test/sql/window/test_window_interval.test",
+            "../duckdb/test/sql/window/test_range_optimisation.test",
+            "../duckdb/test/sql/catalog/nested_schema_ctas_temp.test",
+            "../duckdb/test/sql/window/test_negative_range.test",
+            "../duckdb/test/sql/types/timestamp/timestamp_timezone_cast.test",
+            "../duckdb/test/sql/window/test_leadlag_orderby_ignore_nulls.test",
+            "../duckdb/test/sql/window/test_leadlag_orderby_default.test",
+            "../duckdb/test/sql/window/window_expression_comparison.test",
+            "../duckdb/test/sql/window/test_list_window.test",
+            "../duckdb/test/sql/window/test_window_string_agg.test",
+            "../duckdb/test/sql/window/window_sorted_aggregate_rebind.test",
+            "../duckdb/test/sql/table_function/duckdb_schemas.test",
+            "../duckdb/test/sql/table_function/database_oid.test",
+            "../duckdb/test/sql/settings/setting_alias.test",
+            "../duckdb/test/sql/table_function/information_schema_types.test",
+            "../duckdb/test/sql/table_function/information_schema_issue12867.test",
+            "../duckdb/test/sql/catalog/information_schema_read_only.test",
+            "../duckdb/test/sql/table_function/duckdb_constraints_issue12863.test",
+            "../duckdb/test/sql/table_function/information_schema_fkey_constraint_names.test",
+            "../duckdb/test/sql/attach/attach_macros.test",
+            "../duckdb/test/sql/catalog/function/test_cross_catalog_macros.test",
+            "../duckdb/test/sql/parser/drop_qualified_names.test",
+            "../duckdb/test/sql/catalog/sequence/test_duckdb_sequences.test",
+            "../duckdb/test/sql/catalog/sequence/sequence_cycle.test",
+            "../duckdb/test/sql/catalog/sequence/sequence_offset_increment.test",
+            "../duckdb/test/sql/catalog/sequence/sequence_empty_name.test",
+            "../duckdb/test/sql/trigger/drop_trigger_parse.test",
+            "../duckdb/test/sql/trigger/trigger_before_after_mixed.test",
+            "../duckdb/test/sql/pg_catalog/pg_enum.test",
+            "../duckdb/test/sql/pg_catalog/pg_database.test",
+            "../duckdb/test/sql/pg_catalog/pg_tablespace.test",
+            "../duckdb/test/sql/pg_catalog/pg_depend.test",
+            "../duckdb/test/sql/pg_catalog/pg_views.test",
+            "../duckdb/test/sql/pg_catalog/pg_namespace.test",
+            "../duckdb/test/sql/pg_catalog/pg_settings.test",
+            "../duckdb/test/sql/catalog/function/struct_extract_macro.test",
+            "../duckdb/test/sql/catalog/function/test_subquery_macro.test",
+            "../duckdb/test/sql/generated_columns/virtual/from_generated_column.test",
+            "../duckdb/test/sql/trigger/trigger_after_update_old_new.test",
+            "../duckdb/test/sql/constraints/check/test_check.test",
+            "../duckdb/test/sql/constraints/test_constraint_with_updates.test",
+            "../duckdb/test/sql/update/test_update_from.test",
+            "../duckdb/test/sql/update/update_query_node.test",
+            "../duckdb/test/sql/cte/insert_cte_bug_3417.test",
+            "../duckdb/test/sql/attach/attach_null.test",
+            "../duckdb/test/sql/attach/attach_conflicting_options.test",
+            "../duckdb/test/sql/parser/recovery_rules/fallback.test",
+            "../duckdb/test/sql/trigger/create_trigger_parse.test",
+            "../duckdb/test/sql/trigger/temporary_trigger.test",
+            "../duckdb/test/sql/trigger/create_trigger_wal.test",
+            "../duckdb/test/sql/trigger/trigger_after_update_old_new_wal.test",
+            "../duckdb/test/sql/trigger/drop_trigger_wal.test",
+            "../duckdb/test/sql/trigger/trigger_referencing_validation.test",
+            "../duckdb/test/sql/trigger/trigger_multiple_per_event.test",
+            "../duckdb/test/sql/trigger/trigger_before_insert.test",
+            "../duckdb/test/sql/trigger/trigger_before_update.test",
+            "../duckdb/test/sql/trigger/trigger_before_delete.test",
+            "../duckdb/test/sql/trigger/trigger_after_insert.test",
+            "../duckdb/test/sql/trigger/trigger_after_insert_referencing.test",
+            "../duckdb/test/sql/upsert/minimal_reproducable_example.test",
+            "../duckdb/test/sql/upsert/no_complex_default.test",
+            "../duckdb/test/sql/upsert/test_big_insert_no_vector_verification.test",
+            "../duckdb/test/sql/upsert/test_generated_column.test",
+            "../duckdb/test/sql/upsert/upsert_basic.test",
+            "../duckdb/test/sql/upsert/upsert_conflict_target_index.test",
+            "../duckdb/test/sql/upsert/upsert_conflict_target.test",
+            "../duckdb/test/sql/upsert/upsert_coverage.test",
+            "../duckdb/test/sql/upsert/upsert_default_expressions.test",
+            "../duckdb/test/sql/upsert/upsert_default_value_causes_conflict.test",
+            "../duckdb/test/sql/upsert/upsert_default_values.test",
+            "../duckdb/test/sql/upsert/upsert_default.test",
+            "../duckdb/test/sql/upsert/upsert_distinct_bug.test",
+            "../duckdb/test/sql/upsert/upsert_excluded_references.test",
+            "../duckdb/test/sql/upsert/upsert_inner_conflict_do_nothing.test",
+            "../duckdb/test/sql/upsert/upsert_order_coverage.test",
+            "../duckdb/test/sql/upsert/upsert_partial_update.test",
+            "../duckdb/test/sql/upsert/upsert_returning.test",
+            "../duckdb/test/sql/upsert/upsert_set_expressions.test",
+            "../duckdb/test/sql/upsert/upsert_unique_null.test",
+            "../duckdb/test/sql/upsert/upsert_aliased.test",
+            "../duckdb/test/sql/upsert/upsert_shorthand.test",
+            "../duckdb/test/sql/upsert/upsert_multiple_constraints.test",
+            "../duckdb/test/sql/upsert/upsert_global_mixed_conflicts.test",
+            "../duckdb/test/sql/upsert/upsert_transaction.test",
+            "../duckdb/test/sql/upsert/upsert_local_no_tuples.test",
+            "../duckdb/test/sql/upsert/test_problematic_conditional_do_update.test",
+            "../duckdb/test/sql/upsert/upsert_conflict_key_type_json.test",
+            "../duckdb/test/sql/prepared/prepare_mixed_types.test",
+            "../duckdb/test/sql/prepared/test_issue_2079.test",
+            "../duckdb/test/sql/prepared/test_prepare_issue_8500.test",
+            "../duckdb/test/sql/prepared/test_prepare_types.test",
+            "../duckdb/test/sql/prepared/prepare_nested_unresolved_parameter.test",
+            "../duckdb/test/sql/prepared/test_issue_21077.test",
+            "../duckdb/test/sql/prepared/prepare_offset_first.test",
+            "../duckdb/test/sql/prepared/prepare_summarize.test",
+            "../duckdb/test/sql/delete/test_truncate.test",
+            "../duckdb/test/sql/prepared/test_prepare_null.test",
+            "../duckdb/test/sql/prepared/parameter_variants.test",
+            "../duckdb/test/sql/prepared/prepared_update.test",
+            "../duckdb/test/sql/prepared/prepared_named_param.test",
+            "../duckdb/test/sql/prepared/test_prepare_subquery.test",
+            "../duckdb/test/sql/prepared/test_prepare_unused_cte.test",
+            "../duckdb/test/sql/prepared/test_prepare_error.test",
+            "../duckdb/test/sql/prepared/invalid_prepare.test",
+            "../duckdb/test/sql/prepared/test_prepare_delete.test",
+            "../duckdb/test/sql/prepared/test_prepare_delete_update.test",
+            "../duckdb/test/sql/prepared/test_basic_prepare.test",
+            "../duckdb/test/sql/prepared/prepared_null_binding.test",
+            "../duckdb/test/sql/prepared/prepare_window_functions.test",
+            "../duckdb/test/sql/prepared/test_issue_4010.test",
+            "../duckdb/test/sql/prepared/test_issue_4042.test",
+            "../duckdb/test/sql/prepared/test_issue_6276.test",
+            "../duckdb/test/sql/prepared/test_prepare_issue_5132.test",
+            "../duckdb/test/sql/prepared/prepared_select.test",
+            "../duckdb/test/sql/prepared/prepare_in.test",
+            "../duckdb/test/sql/prepared/test_prepare_select.test",
+            "../duckdb/test/sql/prepared/prepare_list_functions.test",
+            "../duckdb/test/sql/merge/merge_into.test",
+            "../duckdb/test/sql/merge/trigger_merge_into.test",
+            "../duckdb/test/sql/merge/merge_into_returning.test",
+            "../duckdb/test/sql/merge/merge_into_subquery_action.test",
+            "../duckdb/test/sql/merge/merge_into_parenthesis_bug.test",
+            "../duckdb/test/sql/merge/merge_into_invalid_action.test",
+            "../duckdb/test/sql/merge/merge_into_constraint.test",
+            "../duckdb/test/sql/merge/merge_into_subquery_condition.test",
+            "../duckdb/test/sql/merge/merge_into_multiple_updates.test",
+            "../duckdb/test/sql/merge/merge_into_error.test",
+            "../duckdb/test/sql/merge/merge_into_delete_then_update_row.test",
+            "../duckdb/test/sql/merge/merge_into_by_source.test",
+            "../duckdb/test/sql/merge/merge_into_default.test",
+            "../duckdb/test/sql/update/update_default.test",
+            "../duckdb/test/sql/insert/test_big_insert.test",
+            "../duckdb/test/sql/insert/insert_from_many_grouping_sets.test",
+            "../duckdb/test/sql/insert/insert_query_node.test",
+            "../duckdb/test/sql/insert/test_insert_invalid.test",
+            "../duckdb/test/sql/insert/test_insert_type.test",
+            "../duckdb/test/sql/insert/test_insert_ignored_syntax.test",
+            "../duckdb/test/sql/insert/insert_values_long_list.test",
+            "../duckdb/test/sql/insert/null_values.test",
+        ]
+        assert files.len() == 308
+        let total: u64 = 0
+        for f in files {
+            let text = std.sys.Fs.read_text(f)?
+            let s = duckblood.executor.Session.new()
+            let rep = run_text(mut s, text)
+            assert rep.failed == 0
+            assert rep.failures.len() == 0
+            total += rep.passed
+        }
+        assert total == 3380
+    }
+}

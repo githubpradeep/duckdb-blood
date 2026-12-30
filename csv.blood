@@ -1,0 +1,389 @@
+namespace duckblood.csv
+
+// CSV ingestion for the Blood engine: a small RFC 4180-style parser (quoted fields,
+// doubled quotes, embedded commas/newlines, CRLF), header handling, leading-column type
+// inference (BIGINT, DOUBLE, BOOLEAN, fallback VARCHAR) and insertion into a catalog table.
+// Exposed through the CLI as `--csv TABLE=FILE` and usable from Blood with `import_csv`.
+
+struct CsvField {
+    text: str
+    quoted: bool
+}
+
+fn finish_field(cur: std.bytes.Bytes, quoted: bool) -> CsvField fails { duckblood.types.SqlError } {
+    let text = cur.to_str() catch {
+        std.Malformed { .. } => fail duckblood.types.SqlError { message: "CSV file is not valid UTF-8" },
+    }
+    CsvField { text: text, quoted: quoted }
+}
+
+fn parse_csv_text(text: str) -> Vec<Vec<CsvField>> fails { duckblood.types.SqlError } {
+    let rows: Vec<Vec<CsvField>> = []
+    let fields: Vec<CsvField> = []
+    let cur = std.bytes.Bytes.with_capacity(32)
+    let in_quotes = false
+    let field_quoted = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if in_quotes {
+            if b == '"' {
+                if i + 1 < n && text.byte(i + 1) == '"' {
+                    cur.push_byte('"')
+                    i += 2
+                } else {
+                    in_quotes = false
+                    i += 1
+                }
+            } else {
+                cur.push_byte(b)
+                i += 1
+            }
+        } else if b == '"' && cur.len() == 0 && !field_quoted {
+            field_quoted = true
+            in_quotes = true
+            i += 1
+        } else if b == ',' {
+            fields.push(finish_field(cur, field_quoted)?)
+            cur = std.bytes.Bytes.with_capacity(32)
+            field_quoted = false
+            i += 1
+        } else if b == '\n' || b == '\r' {
+            if b == '\r' && i + 1 < n && text.byte(i + 1) == '\n' {
+                i += 1
+            }
+            fields.push(finish_field(cur, field_quoted)?)
+            cur = std.bytes.Bytes.with_capacity(32)
+            field_quoted = false
+            let blank = fields.len() == 1 && fields[0].text.is_empty() && !fields[0].quoted
+            if !blank {
+                rows.push(fields)
+                fields = []
+            } else {
+                fields.clear()
+            }
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    if in_quotes {
+        fail duckblood.types.SqlError { message: "CSV field has an unterminated quoted value" }
+    }
+    if cur.len() > 0 || field_quoted || fields.len() > 0 {
+        fields.push(finish_field(cur, field_quoted)?)
+        let blank = fields.len() == 1 && fields[0].text.is_empty() && !fields[0].quoted
+        if !blank {
+            rows.push(fields)
+        }
+    }
+    rows
+}
+
+fn is_null_field(f: CsvField) -> bool {
+    f.text.is_empty() && !f.quoted
+}
+
+fn is_bool_text(t: str) -> bool {
+    let l = duckblood.types.ascii_lower(t)
+    l == "true" || l == "false" || l == "t" || l == "f"
+}
+
+fn infer_type(rows: Vec<Vec<CsvField>>, col: u64, from_row: u64) -> duckblood.types.DataType {
+    let all_int = true
+    let all_double = true
+    let all_bool = true
+    let any = false
+    for r in from_row..rows.len() {
+        let f = rows[r][col].clone()
+        if is_null_field(f.clone()) {
+            continue
+        }
+        any = true
+        let text = f.text.clone()
+        if all_int {
+            let ok = try {
+                let _ = std.num.parse_i64(text.clone())?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+                std.Overflow {} => false,
+            }
+            if !ok {
+                all_int = false
+            }
+        }
+        if all_double {
+            let ok = try {
+                let _ = std.num.parse_f64(text.clone())?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            if !ok {
+                all_double = false
+            }
+        }
+        if all_bool {
+            if !is_bool_text(text.clone()) {
+                all_bool = false
+            }
+        }
+    }
+    if !any {
+        .Varchar
+    } else if all_int {
+        .Integer
+    } else if all_double {
+        .Double
+    } else if all_bool {
+        .Boolean
+    } else {
+        .Varchar
+    }
+}
+
+fn clean_header(raw: str, index: u64, seen: Vec<str>) -> str {
+    let base = raw.trim()
+    let name = if base.is_empty() { "column_${index + 1}" } else { base.clone() }
+    let lower0 = duckblood.types.ascii_lower(name)
+    if !seen.contains(lower0) {
+        return name
+    }
+    let candidate = "${name}_${index + 1}"
+    candidate
+}
+
+pub struct CsvData {
+    pub defs: Vec<duckblood.storage.ColumnDef>
+    pub rows: Vec<Vec<duckblood.types.Value>>
+}
+
+/// Pure CSV-to-table data conversion (no filesystem access); used by `import_csv` and by the
+/// SQL `read_csv(...)` table function through the binder's registered-file bytes.
+pub fn parse_csv_data(text: str, has_header: bool) -> CsvData fails { duckblood.types.SqlError } {
+    let rows = parse_csv_text(text)?
+    if rows.len() == 0 {
+        fail duckblood.types.SqlError { message: "CSV input is empty" }
+    }
+    let ncols = rows[0].len()
+    let data_start: u64 = if has_header { 1 } else { 0 }
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    for c in 0..ncols {
+        let raw = if has_header { rows[0][c].text.clone() } else { "column_${c + 1}" }
+        let name = clean_header(raw, c, seen)
+        names.push(name.clone())
+        seen.push(duckblood.types.ascii_lower(name))
+    }
+    for r in data_start..rows.len() {
+        if rows[r].len() != ncols {
+            fail duckblood.types.SqlError { message: "CSV row ${r + 1} has ${rows[r].len()} fields, expected $ncols" }
+        }
+    }
+    let defs: Vec<duckblood.storage.ColumnDef> = []
+    for c in 0..ncols {
+        let ty = infer_type(rows, c, data_start)
+        defs.push(duckblood.storage.ColumnDef { name: names[c].clone(), ty: ty, not_null: false, primary_key: false, generated_sql: "", default_sql: "" })
+    }
+    let data: Vec<Vec<duckblood.types.Value>> = []
+    for r in data_start..rows.len() {
+        let vals: Vec<duckblood.types.Value> = []
+        for c in 0..ncols {
+            let f = rows[r][c].clone()
+            if is_null_field(f.clone()) {
+                vals.push(duckblood.types.Value.Null)
+            } else {
+                let target_ty = defs[c].ty
+                let v = duckblood.types.cast_value(.Text(f.text.clone()), target_ty)?
+                vals.push(v)
+            }
+        }
+        data.push(vals)
+    }
+    CsvData { defs: defs, rows: data }
+}
+
+/// Read `path` as CSV, create `table` in `db` with inferred column types, and append all rows.
+/// Returns the number of data rows imported. The first record is treated as the header when
+/// `has_header` is true; duplicate/empty header names are sanitized. Unquoted empty fields are
+/// loaded as NULL, quoted empty fields as empty strings.
+pub fn import_csv(mut db: duckblood.storage.Database, table: str, path: str, has_header: bool) -> u64 needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let data = parse_csv_data(text, has_header)?
+    db.create_table(table, data.defs, false, [], [])?
+    let t = db.table(table)?
+    let imported: u64 = 0
+    for r in 0..data.rows.len() {
+        t.append_row(data.rows[r].clone())?
+        imported += 1
+    }
+    db.put_table(t)
+    imported
+}
+
+test "CSV quoted fields header type inference and persistence" {
+    provide { std.sys.MemFs } {
+        let csv = "name,age,score,active\nann,30,9.5,true\nbob,25,,false\n\"cy, jr\",40,7.0,TRUE\n\"\",,,\n"
+        std.sys.write_text("/people.csv", csv)?
+        let db = duckblood.storage.Database.empty()
+        let n = import_csv(mut db, "people", "/people.csv", true)?
+        assert n == 4
+        let t = db.table("people")?
+        assert t.columns.len() == 4
+        assert t.columns[0].ty == .Varchar
+        assert t.columns[1].ty == .Integer
+        assert t.columns[2].ty == .Double
+        assert t.columns[3].ty == .Boolean
+        let r = t.read_all()?
+        assert r.chunk.row_count == 4
+        assert duckblood.types.value_identical(r.chunk.cell(0, 0), .Text("ann"))
+        assert duckblood.types.value_identical(r.chunk.cell(1, 0), .Int(30))
+        assert duckblood.types.value_identical(r.chunk.cell(2, 0), .Float(9.5))
+        assert duckblood.types.value_identical(r.chunk.cell(3, 0), .Bool(true))
+        assert duckblood.types.value_identical(r.chunk.cell(0, 1), .Text("bob"))
+        assert duckblood.types.value_identical(r.chunk.cell(2, 1), .Null)
+        assert duckblood.types.value_identical(r.chunk.cell(0, 2), .Text("cy, jr"))
+        assert duckblood.types.value_identical(r.chunk.cell(1, 3), .Null)
+        assert duckblood.types.value_identical(r.chunk.cell(0, 3), .Text(""))
+        // Imported tables participate in persistence just like SQL-created tables.
+        duckblood.persist.save_database(db, "/people.dbld")?
+        let loaded = duckblood.persist.load_database("/people.dbld")?
+        let lt = loaded.table("people")?
+        assert lt.total_rows == 4
+        let lr = lt.read_all()?
+        assert duckblood.types.value_identical(lr.chunk.cell(0, 2), .Text("cy, jr"))
+        assert duckblood.types.value_identical(lr.chunk.cell(3, 2), .Bool(true))
+    }
+}
+
+test "CSV headerless files duplicate headers nulls and errors" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/nums.csv", "1,2.5,x\n2,3.5,y\n")?
+        let db = duckblood.storage.Database.empty()
+        let n = import_csv(mut db, "nums", "/nums.csv", false)?
+        assert n == 2
+        let t = db.table("nums")?
+        assert t.columns[0].name == "column_1"
+        assert t.columns[0].ty == .Integer
+        assert t.columns[1].ty == .Double
+        assert t.columns[2].ty == .Varchar
+        std.sys.write_text("/dup.csv", "a,a,,a\n1,2,3,4\n")?
+        let _ = import_csv(mut db, "dup", "/dup.csv", true)?
+        let d = db.table("dup")?
+        assert d.columns[0].name == "a"
+        assert d.columns[1].name == "a_2"
+        assert d.columns[2].name == "column_3"
+        assert d.columns[3].name == "a_4"
+        let tmp = db.table("dup")?
+        let rr = tmp.read_all()?
+        assert duckblood.types.value_identical(rr.chunk.cell(3, 0), .Int(4))
+        // Unquoted NULLs in an all-null column stay VARCHAR.
+        std.sys.write_text("/nulls.csv", "v\n\n\n")?
+        let _ = import_csv(mut db, "nulls", "/nulls.csv", true)?
+        let nt = db.table("nulls")?
+        assert nt.columns[0].ty == .Varchar
+        assert nt.total_rows == 0
+        // Malformed quoted field and ragged rows are rejected without creating the table.
+        std.sys.write_text("/bad.csv", "a,b\n\"oops,1\n")?
+        let quote_failed = try {
+            let _ = import_csv(mut db, "bad", "/bad.csv", true)?
+            false
+        } catch {
+            duckblood.types.SqlError { .. } => true,
+            _ => ?,
+        }
+        assert quote_failed
+        assert !db.has_table("bad")
+        std.sys.write_text("/ragged.csv", "a,b\n1,2\n3\n")?
+        let ragged_failed = try {
+            let _ = import_csv(mut db, "ragged", "/ragged.csv", true)?
+            false
+        } catch {
+            duckblood.types.SqlError { .. } => true,
+            _ => ?,
+        }
+        assert ragged_failed
+        assert !db.has_table("ragged")
+    }
+}
+
+fn write_csv_field(mut out: std.bytes.Bytes, s: str) {
+    let quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !quote {
+        for i in 0..s.len() {
+            out.push_byte(s.byte(i))
+        }
+        return
+    }
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_byte('"')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+/// Serialize a query result as RFC 4180-style CSV with header row; NULLs are empty unquoted
+/// fields; texts containing comma/quote/CR/LF are quoted with doubled quotes.
+pub fn write_csv_result(result: duckblood.types.ResultSet, header: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let ncols = result.schema.fields.len()
+    let nrows = result.chunk.row_count
+    if header {
+        for c in 0..ncols {
+            if c > 0 {
+                out.push_byte(',')
+            }
+            let name = result.schema.fields[c].name.clone()
+            write_csv_field(mut out, name)
+        }
+        out.push_byte('\n')
+    }
+    for r in 0..nrows {
+        for c in 0..ncols {
+            if c > 0 {
+                out.push_byte(',')
+            }
+            let v = result.chunk.cell(c, r)
+            if !v.is_null() {
+                let text = v.to_sql()
+                write_csv_field(mut out, text)
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "CSV writer quotes separators quotes and newlines and round trips" {
+    provide { std.sys.MemFs } {
+        let schema = duckblood.types.Schema.empty()
+        schema.fields.push(duckblood.types.Field { name: "name", table: "", ty: .Varchar })
+        schema.fields.push(duckblood.types.Field { name: "age", table: "", ty: .Integer })
+        schema.fields.push(duckblood.types.Field { name: "note", table: "", ty: .Varchar })
+        let rs = duckblood.types.ResultSet.empty(schema)
+        rs.chunk.push_row([duckblood.types.Value.Text("ann"), duckblood.types.Value.Int(30), duckblood.types.Value.Text("a,b")])?
+        rs.chunk.push_row([duckblood.types.Value.Text("bo\"b"), duckblood.types.Value.Null, duckblood.types.Value.Text("two\nlines")])?
+        let bytes = write_csv_result(rs, true)
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        assert text == "name,age,note\nann,30,\"a,b\"\n\"bo\"\"b\",,\"two\nlines\"\n"
+        std.sys.write_text("/roundtrip.csv", text)?
+        let db = duckblood.storage.Database.empty()
+        let n = import_csv(mut db, "t", "/roundtrip.csv", true)?
+        assert n == 2
+        let t = db.table("t")?
+        let back = t.read_all()?
+        assert back.chunk.row_count == 2
+        assert duckblood.types.value_identical(back.chunk.cell(0, 0), .Text("ann"))
+        assert duckblood.types.value_identical(back.chunk.cell(2, 0), .Text("a,b"))
+        assert duckblood.types.value_identical(back.chunk.cell(0, 1), .Text("bo\"b"))
+        assert duckblood.types.value_identical(back.chunk.cell(1, 1), .Null)
+        assert duckblood.types.value_identical(back.chunk.cell(2, 1), .Text("two\nlines"))
+    }
+}

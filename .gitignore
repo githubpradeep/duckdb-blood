@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# local install/demo artifacts
+/duckblood
+/dist/
+examples/olap_arena/.venv/
+examples/olap_arena/data/
+examples/olap_arena/out/
+.DS_Store

@@ -1,0 +1,81 @@
+namespace duckblood.qualify_tests
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let st = stmts[0]
+    let out = s.execute(st)?
+    match out.result {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn run(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let out = s.execute(st)?
+        match out.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let s = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { s.push("\t") }
+        s.push(r.chunk.cell(c, row).to_sql())
+    }
+    s
+}
+
+test "QUALIFY filters rows using window expressions and select aliases" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE qt (a INTEGER, b VARCHAR, c INTEGER); INSERT INTO qt VALUES (1, 'A', 1), (2, 'A', 2), (3, 'B', 1), (4, 'B', 2);")?
+    let r = q(mut s, "SELECT * FROM qt QUALIFY row_number() OVER (PARTITION BY b ORDER BY c) = 1 ORDER BY b")?
+    assert r.rows() == 2
+    assert row_str(r, 0) == "1\tA\t1"
+    assert row_str(r, 1) == "3\tB\t1"
+    let r2 = q(mut s, "SELECT a, b, c, row_number() OVER (PARTITION BY b ORDER BY c) AS row_num FROM qt QUALIFY row_num = 1 ORDER BY b")?
+    assert r2.rows() == 2
+    assert row_str(r2, 0) == "1\tA\t1\t1"
+    assert row_str(r2, 1) == "3\tB\t1\t1"
+    let r3 = q(mut s, "SELECT a, row_number() OVER (PARTITION BY b ORDER BY c DESC) AS rn FROM qt QUALIFY rn = 1 AND b = 'A' ORDER BY a")?
+    assert r3.rows() == 1
+    assert row_str(r3, 0) == "2\t1"
+    let bad = try {
+        let _ = q(mut s, "SELECT a FROM qt QUALIFY a")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}
+
+test "QUALIFY after GROUP BY and over views" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE sales (region VARCHAR, amount INTEGER); INSERT INTO sales VALUES ('e', 10), ('e', 5), ('w', 7), ('w', 3), ('n', 1);")?
+    let r = q(mut s, "SELECT region, SUM(amount) AS total FROM sales GROUP BY region QUALIFY row_number() OVER (ORDER BY SUM(amount) DESC) <= 2 ORDER BY region")?
+    assert r.rows() == 2
+    assert row_str(r, 0) == "e\t15"
+    assert row_str(r, 1) == "w\t10"
+    let r2 = q(mut s, "SELECT region, SUM(amount) FROM sales GROUP BY region HAVING SUM(amount) > 1 QUALIFY rank() OVER (ORDER BY SUM(amount) DESC) = 1")?
+    assert r2.rows() == 1
+    assert row_str(r2, 0) == "e\t15"
+    let _ = run(mut s, "CREATE VIEW top_sales AS SELECT region, amount FROM sales QUALIFY row_number() OVER (PARTITION BY region ORDER BY amount DESC) = 1;")?
+    let v = q(mut s, "SELECT region, amount FROM top_sales ORDER BY region")?
+    assert v.rows() == 3
+    assert row_str(v, 0) == "e\t10"
+    assert row_str(v, 1) == "n\t1"
+    assert row_str(v, 2) == "w\t7"
+    let d = q(mut s, "SELECT DISTINCT region FROM sales QUALIFY SUM(amount) OVER (PARTITION BY region) > 5 ORDER BY region")?
+    assert d.rows() == 2
+    let nw = q(mut s, "SELECT region, amount FROM sales WINDOW w AS (PARTITION BY region ORDER BY amount DESC) QUALIFY row_number() OVER w = 1 ORDER BY region")?
+    assert nw.rows() == 3
+    assert row_str(nw, 0) == "e\t10"
+    assert row_str(nw, 1) == "n\t1"
+    assert row_str(nw, 2) == "w\t7"
+}

@@ -1,0 +1,98 @@
+namespace duckblood.range_dynamic_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "dynamic ROWS and GROUPS frame offsets from columns and expressions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(id INTEGER, off INTEGER, v INTEGER); INSERT INTO t VALUES (1,1,10),(2,1,20),(3,2,30),(4,1,40);")?
+    let rr = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN off PRECEDING AND off FOLLOWING) FROM t ORDER BY id")?
+    assert rr.rows() == 4
+    assert row_str(rr, 0) == "1|30" && row_str(rr, 1) == "2|60" && row_str(rr, 2) == "3|100" && row_str(rr, 3) == "4|70"
+    let rc = q(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 - 1 PRECEDING AND 1 + 1 FOLLOWING) FROM t ORDER BY id")?
+    assert rc.rows() == 4
+    assert row_str(rc, 0) == "60" && row_str(rc, 1) == "100" && row_str(rc, 2) == "90" && row_str(rc, 3) == "70"
+    let rk = q(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 1::INTEGER PRECEDING AND 1::BIGINT FOLLOWING) FROM t ORDER BY id")?
+    assert rk.rows() == 4
+    assert row_str(rk, 0) == "30" && row_str(rk, 1) == "60" && row_str(rk, 2) == "90" && row_str(rk, 3) == "70"
+    let _ = exec_script(mut s, "CREATE TABLE g(k INTEGER, off INTEGER, v INTEGER); INSERT INTO g VALUES (1,1,10),(1,1,20),(2,1,30),(3,2,40);")?
+    let rg = q(mut s, "SELECT k, SUM(v) OVER (ORDER BY k GROUPS BETWEEN off PRECEDING AND CURRENT ROW) FROM g ORDER BY k, v")?
+    assert rg.rows() == 4
+    assert row_str(rg, 0) == "1|30" && row_str(rg, 1) == "1|30" && row_str(rg, 2) == "2|60" && row_str(rg, 3) == "3|100"
+    let rf = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN off PRECEDING AND CURRENT ROW) FROM t ORDER BY id")?
+    assert rf.rows() == 4
+    assert row_str(rf, 0) == "1|10" && row_str(rf, 1) == "2|30" && row_str(rf, 2) == "3|60" && row_str(rf, 3) == "4|70"
+}
+
+test "dynamic RANGE offsets for numeric and INTERVAL frames" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE rk(id INTEGER, k INTEGER, d DOUBLE); INSERT INTO rk VALUES (1,1,1.0),(2,2,1.0),(3,3,1.0),(4,5,1.0),(5,6,1.0);")?
+    let rn = q(mut s, "SELECT id, SUM(id) OVER (ORDER BY k RANGE BETWEEN d PRECEDING AND d + d FOLLOWING) FROM rk ORDER BY id")?
+    assert rn.rows() == 5
+    let en = ["1|6", "2|6", "3|9", "4|9", "5|9"]
+    for i in 0..5 { assert row_str(rn, i) == en[i] }
+    let rd = q(mut s, "SELECT id, SUM(id) OVER (ORDER BY k DESC RANGE BETWEEN d + d PRECEDING AND d FOLLOWING) FROM rk ORDER BY id")?
+    assert rd.rows() == 5
+    for i in 0..5 { assert row_str(rd, i) == en[i] }
+    let _ = exec_script(mut s, "CREATE TABLE z(id INTEGER, iv INTERVAL, t TIMESTAMP, v INTEGER); INSERT INTO z VALUES (1, INTERVAL '1' DAY, TIMESTAMP '2024-01-01 00:00:00', 10), (2, INTERVAL '1' DAY, TIMESTAMP '2024-01-02 00:00:00', 20), (3, INTERVAL '2' DAY, TIMESTAMP '2024-01-04 00:00:00', 30);")?
+    let ri = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY t RANGE BETWEEN iv PRECEDING AND iv FOLLOWING) FROM z ORDER BY id")?
+    assert ri.rows() == 3
+    assert row_str(ri, 0) == "1|30" && row_str(ri, 1) == "2|30" && row_str(ri, 2) == "3|50"
+    let rm = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY t RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND iv FOLLOWING) FROM z ORDER BY id")?
+    assert rm.rows() == 3
+    assert row_str(rm, 0) == "1|30" && row_str(rm, 1) == "2|30" && row_str(rm, 2) == "3|30"
+    let rz = q(mut s, "SELECT id, SUM(v) OVER (ORDER BY t RANGE BETWEEN INTERVAL 0 DAY PRECEDING AND iv FOLLOWING) FROM z ORDER BY id")?
+    assert rz.rows() == 3 && row_str(rz, 0) == "1|30" && row_str(rz, 1) == "2|20" && row_str(rz, 2) == "3|30"
+}
+
+test "dynamic frame offset validation errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(id INTEGER, off INTEGER, d DOUBLE, k INTEGER, ts TIMESTAMP, iv INTERVAL, v INTEGER); INSERT INTO t VALUES (1, 1, 1.5, 1, TIMESTAMP '2024-01-01 00:00:00', INTERVAL '1' DAY, 10);")?
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN off PRECEDING AND CURRENT ROW) FROM (VALUES (1, CAST(NULL AS INTEGER))) AS src(id, off)")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN CAST(NULL AS INTEGER) FOLLOWING AND UNBOUNDED FOLLOWING) FROM (VALUES (1, 2)) AS src(id, off)")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN off PRECEDING AND CURRENT ROW) FROM (VALUES (1, -1)) AS src(id, off)")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CAST(-2 AS INTEGER) FOLLOWING) FROM (VALUES (1)) AS src(id)")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN d PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id RANGE BETWEEN 'a' PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY ts RANGE BETWEEN off PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY k RANGE BETWEEN iv PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY k, id RANGE BETWEEN off PRECEDING AND CURRENT ROW) FROM t")
+    assert expect_error(mut s, "SELECT SUM(v) OVER (ORDER BY id RANGE BETWEEN off PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM t")
+}

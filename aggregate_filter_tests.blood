@@ -1,0 +1,93 @@
+namespace duckblood.aggregate_filter_tests
+
+priv fn run(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let out = s.execute(st)?
+        match out.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("\t") }
+        out.push(r.chunk.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "aggregate FILTER WHERE and shorthand over groups" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE f (g VARCHAR, x INTEGER); INSERT INTO f VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4), ('b', 5);")?
+    let r = match run(mut s, "SELECT g, COUNT(*) FILTER (WHERE x <= 2) c1, SUM(x) FILTER (WHERE x > 1) s2, AVG(x) FILTER (WHERE x % 2 = 1) av, MIN(x) FILTER (WHERE x > 3) mn, MAX(x) FILTER (WHERE x < 5) mx FROM f GROUP BY g ORDER BY g")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert r.rows() == 2
+    assert row_str(r, 0) == "a\t2\t2\t1.0\tNULL\t2"
+    assert row_str(r, 1) == "b\t0\t12\t4.0\t4\t4"
+    let r2 = match run(mut s, "SELECT g, COUNT(DISTINCT x) FILTER (x > 1) cd FROM f GROUP BY g ORDER BY g")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert r2.rows() == 2
+    assert row_str(r2, 0) == "a\t1"
+    assert row_str(r2, 1) == "b\t3"
+    let r3 = match run(mut s, "SELECT SUM(x) FILTER (WHERE x > 100), COUNT(*) FILTER (WHERE false) FROM f")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert r3.rows() == 1 && row_str(r3, 0) == "NULL\t0"
+    let bad = try {
+        let _ = run(mut s, "SELECT ABS(x) FILTER (WHERE true) FROM f")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}
+
+test "filtered aggregates in HAVING ORDER BY and QUALIFY" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE f2 (g VARCHAR, x INTEGER); INSERT INTO f2 VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4), ('c', 5);")?
+    let r = match run(mut s, "SELECT g FROM f2 GROUP BY g HAVING COUNT(*) FILTER (WHERE x % 2 = 0) > 0 ORDER BY COUNT(*) FILTER (WHERE x > 100), g")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert r.rows() == 2
+    assert row_str(r, 0) == "a"
+    assert row_str(r, 1) == "b"
+    let q = match run(mut s, "SELECT g, SUM(x) FILTER (WHERE x > 1) AS sx FROM f2 GROUP BY g QUALIFY row_number() OVER (ORDER BY SUM(x) FILTER (WHERE x > 1) DESC) = 1")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert q.rows() == 1 && row_str(q, 0) == "b\t7"
+}
+
+test "window aggregate FILTER with partitions and frames" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE fw (g VARCHAR, x INTEGER); INSERT INTO fw VALUES ('a', 1), ('a', 2), ('a', 3), ('b', 4), ('b', 5);")?
+    let r = match run(mut s, "SELECT g, x, COUNT(*) FILTER (WHERE x % 2 = 1) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) c, SUM(x) FILTER (WHERE x > 2) OVER (PARTITION BY g) s, AVG(x) FILTER (WHERE x <= 2) OVER (PARTITION BY g) av FROM fw ORDER BY g, x")? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+    assert r.rows() == 5
+    assert row_str(r, 0) == "a\t1\t1\t3\t1.5"
+    assert row_str(r, 1) == "a\t2\t1\t3\t1.5"
+    assert row_str(r, 2) == "a\t3\t2\t3\t1.5"
+    assert row_str(r, 3) == "b\t4\t0\t9\tNULL"
+    assert row_str(r, 4) == "b\t5\t1\t9\tNULL"
+    let bad = try {
+        let _ = run(mut s, "SELECT row_number() FILTER (WHERE true) OVER () FROM fw")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}

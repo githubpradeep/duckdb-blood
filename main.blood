@@ -1,0 +1,309 @@
+namespace duckblood
+
+/// Execute a SQL script through a session, returning all rendered output (result tables,
+/// command tags and EXPLAIN plans). Fails on the first SQL error.
+pub fn execute_text(mut s: duckblood.executor.Session, sql: str) -> str fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let out = ""
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => out.push(duckblood.types.format_result(r)),
+            .None => {
+                out.push(outcome.message)
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+pub fn usage() -> str {
+    "duckblood — a DuckDB-style columnar SQL engine written in Blood\n\nUSAGE:\n  duckblood                     read SQL from standard input\n  duckblood FILE.sql            execute a SQL script\n  duckblood -c 'SQL'            execute one SQL string\n  duckblood --db FILE.data      open/create a persistent database file\n  duckblood --db FILE.data -c 'SQL'\n  duckblood --db FILE.data --wal -c 'SQL'  append to FILE.data.wal (replayed on open)\n  duckblood --sqllogictest FILE.test  run a DuckDB sqllogictest-format subset\n  duckblood -h | --help         show this help\n\nSQL:\n  CREATE TABLE [IF NOT EXISTS] t (col TYPE [NOT NULL] [PRIMARY KEY], ...)\n  INSERT INTO t [(cols)] VALUES (...), ...\n  SELECT [DISTINCT] expr [AS alias], ... [FROM t [alias] [JOIN ... ON ...]]\n         [WHERE expr] [GROUP BY expr, ...] [HAVING expr]\n         [ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n] [OFFSET n]\n  UPDATE t SET col = expr, ... [WHERE expr]\n  DELETE FROM t [WHERE expr]\n  DROP TABLE [IF EXISTS] t\n  BEGIN | COMMIT | ROLLBACK\n  SHOW TABLES\n  EXPLAIN SELECT ...\n\nTypes: BOOLEAN, BIGINT/INTEGER, DOUBLE/FLOAT, VARCHAR/TEXT, DATE, TIMESTAMP, TIME\n"
+}
+
+fn preload_file(mut db: duckblood.storage.Database, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if db.has_file(path) {
+        return
+    }
+    let data: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match data {
+        .Some(b) => db.add_file(path, b),
+        .None => (),
+    }
+}
+
+fn expand_ref_paths(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.contains("*") && !path.contains("?") {
+        let one: Vec<str> = [path.clone()]
+        return one
+    }
+    let slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = .Some(i)
+        }
+    }
+    let dir = match slash {
+        .Some(idx) => if idx == 0 { "/" } else { path[0..idx].clone() },
+        .None => ".",
+    }
+    let pat = match slash {
+        .Some(idx) => path[idx + 1..].clone(),
+        .None => path.clone(),
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && duckblood.storage.glob_match(pat, e.name) {
+            let full = if dir == "." {
+                e.name.clone()
+            } else if dir == "/" {
+                "/${e.name}"
+            } else {
+                "${dir}/${e.name}"
+            }
+            out.push(full)
+        }
+    }
+    out.sort()
+    out
+}
+
+fn reload_attached_catalogs(mut db: duckblood.storage.Database) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    let cats = db.attached.clone()
+    for cat in cats {
+        if cat.path.len() > 0u64 && cat.path != ":memory:" {
+            let base: Vec<u8> = if std.sys.Fs.exists(cat.path.clone())? {
+                std.sys.Fs.read(cat.path.clone())?
+            } else {
+                []
+            }
+            let wp = duckblood.persist.wal_path_for(cat.path.clone())
+            let wal: Vec<u8> = if std.sys.Fs.exists(wp)? {
+                std.sys.Fs.read(wp)?
+            } else {
+                []
+            }
+            if base.len() > 0u64 || wal.len() > 0u64 {
+                let sub = duckblood.persist.decode_database_with_wal_bytes(base, wal)?
+                db.reload_attached_catalog(cat.name.clone(), cat.path.clone(), sub)
+            }
+        }
+    }
+}
+
+fn save_attached_catalogs(db: duckblood.storage.Database, wal_mode: bool) needs { std.sys.Fs } fails { duckblood.types.SqlError, std.sys.IoError } {
+    for cat in db.attached {
+        if !cat.readonly && duckblood.types.eq_name(cat.db_type, "duckdb") && cat.path.len() > 0u64 && cat.path != ":memory:" {
+            let sub = db.extract_attached_catalog(cat.name.clone())
+            if wal_mode && std.sys.Fs.exists(cat.path.clone())? {
+                duckblood.persist.append_wal(sub, cat.path.clone())?
+            } else {
+                duckblood.persist.checkpoint_database(sub, cat.path.clone())?
+            }
+        }
+    }
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { duckblood.types.SqlError, std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let db_path: Option<str> = .None
+    let mvcc_db_path: Option<str> = .None
+    let mvcc_conn: u64 = 0
+    let csv_imports: Vec<str> = []
+    let sqllogic_path: Option<str> = .None
+    let wal_mode = false
+    let ai: u64 = 0
+    while ai < args.len() {
+        if args[ai] == "--db" {
+            if ai + 1 >= args.len() {
+                fail duckblood.types.SqlError { message: "option --db requires a file path" }
+            }
+            db_path = .Some(args[ai + 1].clone())
+            ai += 2
+        } else if args[ai].starts_with("--db=") {
+            db_path = .Some(args[ai][5..].clone())
+            ai += 1
+        } else if args[ai] == "--mvcc-db" {
+            if ai + 1 >= args.len() {
+                fail duckblood.types.SqlError { message: "option --mvcc-db requires a file path" }
+            }
+            mvcc_db_path = .Some(args[ai + 1].clone())
+            ai += 2
+        } else if args[ai].starts_with("--mvcc-db=") {
+            mvcc_db_path = .Some(args[ai][10..].clone())
+            ai += 1
+        } else if args[ai] == "--mvcc-conn" {
+            if ai + 1 >= args.len() {
+                fail duckblood.types.SqlError { message: "option --mvcc-conn requires a connection id" }
+            }
+            let tok = args[ai + 1].clone()
+            mvcc_conn = std.num.parse_u64(tok) catch { _ => fail duckblood.types.SqlError { message: "invalid --mvcc-conn id '$tok'" } }
+            ai += 2
+        } else if args[ai].starts_with("--mvcc-conn=") {
+            let tok = args[ai][12..].clone()
+            mvcc_conn = std.num.parse_u64(tok) catch { _ => fail duckblood.types.SqlError { message: "invalid --mvcc-conn id '$tok'" } }
+            ai += 1
+        } else if args[ai] == "--csv" {
+            if ai + 1 >= args.len() {
+                fail duckblood.types.SqlError { message: "option --csv requires TABLE=FILE" }
+            }
+            csv_imports.push(args[ai + 1].clone())
+            ai += 2
+        } else if args[ai].starts_with("--csv=") {
+            csv_imports.push(args[ai][6..].clone())
+            ai += 1
+        } else if args[ai] == "--wal" {
+            wal_mode = true
+            ai += 1
+        } else if args[ai] == "--sqllogictest" {
+            if ai + 1 >= args.len() {
+                fail duckblood.types.SqlError { message: "option --sqllogictest requires a file path" }
+            }
+            sqllogic_path = .Some(args[ai + 1].clone())
+            ai += 2
+        } else if args[ai].starts_with("--sqllogictest=") {
+            sqllogic_path = .Some(args[ai][15..].clone())
+            ai += 1
+        } else {
+            break
+        }
+    }
+    if args.len() > ai && (args[ai] == "-h" || args[ai] == "--help") {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if sqllogic_path is .Some(tpath) {
+        let text = std.sys.Fs.read_text(tpath)?
+        let sq = duckblood.executor.Session.new()
+        let report = duckblood.sqllogictest.run_text(mut sq, text)
+        std.sys.Stdio.write_out(duckblood.sqllogictest.format_report(report.clone()))?
+        if report.failed > 0 {
+            return 1
+        }
+        return 0
+    }
+    let sql = if args.len() <= ai {
+        read_stdin()?
+    } else if args[ai] == "-c" {
+        if args.len() <= ai + 1 {
+            fail duckblood.types.SqlError { message: "option -c requires a SQL argument" }
+        }
+        args[ai + 1].clone()
+    } else if args[ai] == "-" {
+        read_stdin()?
+    } else {
+        std.sys.Fs.read_text(args[ai])?
+    }
+    if mvcc_db_path is .Some(mpath) {
+        if db_path is .Some(_) {
+            fail duckblood.types.SqlError { message: "cannot combine --db and --mvcc-db" }
+        }
+        let rendered = duckblood.mvcc.run_mvcc_script(mpath, mvcc_conn, sql, wal_mode)?
+        std.sys.Stdio.write_out(rendered)?
+        return 0
+    }
+    let session = duckblood.executor.Session.new()
+    if db_path is .Some(path) {
+        let opened: Option<duckblood.storage.Database> = try {
+            .Some(duckblood.persist.recover_database(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            _ => ?,
+        }
+        match opened {
+            .Some(d) => {
+                session.db = d
+                reload_attached_catalogs(mut session.db)?
+            },
+            .None => (),
+        }
+    }
+    // Register bytes for SQL read_csv()/read_parquet() table refs referenced by this script
+    // or by persisted views, using the CLI's Fs capability (the engine itself stays pure).
+    let file_stmts = duckblood.parser.parse_sql(sql.clone())?
+    let needed = duckblood.binder.collect_file_refs(file_stmts)
+    for path in needed {
+        for actual in expand_ref_paths(path.clone())? {
+            preload_file(mut session.db, actual)?
+        }
+    }
+    for v in session.db.views.clone() {
+        let view_stmts: Vec<duckblood.ast.ParsedStatement> = try {
+            duckblood.parser.parse_sql(v.sql.clone())?
+        } catch {
+            duckblood.types.SqlError { .. } => [],
+        }
+        let vpaths = duckblood.binder.collect_file_refs(view_stmts)
+        for path in vpaths {
+            for actual in expand_ref_paths(path.clone())? {
+                preload_file(mut session.db, actual)?
+            }
+        }
+    }
+    for spec in csv_imports {
+        let kv = spec.split_once("=") catch {
+            std.NotFound {} => fail duckblood.types.SqlError { message: "option --csv expects TABLE=FILE, got '$spec'" },
+        }
+        let _ = duckblood.csv.import_csv(mut session.db, kv.before.trim(), kv.after.trim(), true)?
+    }
+    let rendered = execute_text(mut session, sql)?
+    std.sys.Stdio.write_out(rendered)?
+    save_attached_catalogs(session.db, wal_mode)?
+    for o in session.db.outputs.clone() {
+        std.sys.Fs.write_atomic(o.path.clone(), o.data.view_of())?
+    }
+    for d in session.db.deleted_files.clone() {
+        if std.sys.Fs.exists(d.clone())? {
+            std.sys.Fs.remove(d.clone())?
+        }
+    }
+    if db_path is .Some(path) && !session.in_tx {
+        if wal_mode {
+            duckblood.persist.append_wal(session.db, path)?
+        } else {
+            duckblood.persist.checkpoint_database(session.db, path)?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_main()?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            std.sys.Stdio.eprintln("Error: $message")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $path")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Error: input is not valid UTF-8")
+            1
+        },
+    }
+}
+
+test "execute_text renders tables and command tags" {
+    let s = duckblood.executor.Session.new()
+    let rendered = execute_text(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR); INSERT INTO t VALUES (1, 'ann'), (2, 'bob'); SELECT id, name FROM t ORDER BY id;")?
+    assert rendered.contains("CREATE TABLE\nINSERT 2\n")
+    assert rendered.contains("┌────┬──────┐")
+    assert rendered.contains("│ id │ name │")
+    assert rendered.contains("│  1 │ ann  │")
+    assert rendered.contains("(2 rows)")
+}

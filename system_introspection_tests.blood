@@ -1,0 +1,156 @@
+namespace duckblood.system_introspection_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "duckdb_functions sequences and triggers expose engine catalog metadata" {
+    let s = duckblood.executor.Session.new()
+    let c = q(mut s, "SELECT function_type, COUNT(*) FROM duckdb_functions GROUP BY function_type ORDER BY function_type")?
+    assert c.rows() == 4
+    assert row_str(c, 0) == "AGGREGATE|30"
+    assert row_str(c, 1) == "SCALAR|91"
+    assert row_str(c, 2) == "TABLE|12"
+    assert row_str(c, 3) == "WINDOW|10"
+    let total = q(mut s, "SELECT COUNT(*), COUNT(DISTINCT function_oid), COUNT(DISTINCT function_name) FROM duckdb_functions()")?
+    assert row_str(total, 0) == "143|143|143"
+    let some = q(mut s, "SELECT function_name, function_type, return_type, database_name, schema_name, internal FROM duckdb_functions WHERE function_name IN ('abs','count','row_number','read_parquet') ORDER BY function_name")?
+    assert some.rows() == 4
+    assert row_str(some, 0) == "abs|SCALAR|ANY|memory|main|false"
+    assert row_str(some, 1) == "count|AGGREGATE|BIGINT|memory|main|false"
+    assert row_str(some, 2) == "read_parquet|TABLE|TABLE|memory|main|false"
+    assert row_str(some, 3) == "row_number|WINDOW|BIGINT|memory|main|false"
+    let aliased = q(mut s, "SELECT f.function_name FROM duckdb_functions AS f WHERE f.function_type = 'AGGREGATE' AND f.function_name = 'median'")?
+    assert row_str(aliased, 0) == "median"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_sequences")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_sequences() WHERE database_name = 'memory'")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers() WHERE action_timing = 'BEFORE'")?.cell(0, 0).to_sql() == "0"
+    assert expect_error(mut s, "SELECT * FROM duckdb_functions(1)")
+    assert expect_error(mut s, "SELECT * FROM duckdb_sequences(1)")
+    assert expect_error(mut s, "SELECT * FROM duckdb_triggers(1)")
+}
+
+test "information_schema tables columns views and constraints" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA is_s; CREATE TABLE is_s.parent(id INTEGER PRIMARY KEY); CREATE TABLE is_s.child(a INTEGER NOT NULL, b INTEGER, c INTEGER, PRIMARY KEY(a,b), UNIQUE(c), FOREIGN KEY (b) REFERENCES is_s.parent(id)); CREATE TEMP TABLE is_tmp(x INTEGER); CREATE VIEW is_s.v AS SELECT a, b FROM is_s.child;")?
+    let schemata = q(mut s, "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE catalog_name = 'memory' AND schema_name = 'is_s'")?
+    assert row_str(schemata, 0) == "memory|is_s"
+    let tab = q(mut s, "SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, temporary FROM information_schema.tables WHERE table_schema = 'is_s' ORDER BY table_name")?
+    assert tab.rows() == 3
+    assert row_str(tab, 0) == "memory|is_s|child|BASE TABLE|YES|NO"
+    assert row_str(tab, 1) == "memory|is_s|parent|BASE TABLE|YES|NO"
+    assert row_str(tab, 2) == "memory|is_s|v|VIEW|NO|NO"
+    let tmp = q(mut s, "SELECT table_catalog, table_schema, table_name, table_type, temporary FROM information_schema.tables WHERE table_name = 'is_tmp'")?
+    assert row_str(tmp, 0) == "temp|main|is_tmp|BASE TABLE|YES"
+    let cols = q(mut s, "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, is_nullable, data_type FROM information_schema.columns WHERE table_schema = 'is_s' AND table_name = 'child' ORDER BY ordinal_position")?
+    assert cols.rows() == 3
+    assert row_str(cols, 0) == "memory|is_s|child|a|1|NO|BIGINT"
+    assert row_str(cols, 1) == "memory|is_s|child|b|2|NO|BIGINT"
+    assert row_str(cols, 2) == "memory|is_s|child|c|3|YES|BIGINT"
+    let views = q(mut s, "SELECT table_catalog, table_schema, table_name, view_definition, is_updatable FROM information_schema.views WHERE table_schema = 'is_s'")?
+    assert row_str(views, 0) == "memory|is_s|v|SELECT a, b FROM is_s.child|NO"
+    let tc = q(mut s, "SELECT constraint_catalog, constraint_schema, constr_name_x FROM (SELECT constraint_catalog, constraint_schema, constraint_name AS constr_name_x, constraint_type, table_name FROM information_schema.table_constraints WHERE table_schema = 'is_s' AND table_name = 'child' ORDER BY constraint_name)")?
+    assert tc.rows() == 5
+    assert row_str(tc, 0) == "memory|is_s|child_a_b_pkey"
+    assert row_str(tc, 1) == "memory|is_s|child_a_not_null"
+    assert row_str(tc, 2) == "memory|is_s|child_b_id_fkey"
+    assert row_str(tc, 3) == "memory|is_s|child_b_not_null"
+    assert row_str(tc, 4) == "memory|is_s|child_c_key"
+    let kcu = q(mut s, "SELECT constraint_name, table_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE table_schema = 'is_s' AND table_name = 'child' AND constraint_name IN ('child_a_b_pkey','child_b_id_fkey') ORDER BY constraint_name, ordinal_position")?
+    assert kcu.rows() == 3
+    assert row_str(kcu, 0) == "child_a_b_pkey|child|a|1"
+    assert row_str(kcu, 1) == "child_a_b_pkey|child|b|2"
+    assert row_str(kcu, 2) == "child_b_id_fkey|child|b|1"
+    assert expect_error(mut s, "SELECT * FROM information_schema.tables(1)")
+}
+
+test "information_schema includes attached catalogs and persists metadata" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS iscat; CREATE SCHEMA iscat.is_a; CREATE TABLE iscat.is_a.t(x INTEGER NOT NULL, y INTEGER UNIQUE, PRIMARY KEY(x)); SET TimeZone='Europe/Berlin';")?
+    let tab = q(mut s, "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'iscat'")?
+    assert row_str(tab, 0) == "iscat|is_a|t|BASE TABLE"
+    let schemata = q(mut s, "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE catalog_name = 'iscat' ORDER BY schema_name")?
+    assert row_str(schemata, 0) == "iscat|is_a"
+    let tc = q(mut s, "SELECT constraint_catalog, constraint_schema, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_catalog = 'iscat' ORDER BY constraint_name")?
+    assert tc.rows() == 3
+    assert row_str(tc, 0) == "iscat|is_a|t_x_not_null|NOT NULL"
+    assert row_str(tc, 1) == "iscat|is_a|t_x_pkey|PRIMARY KEY"
+    assert row_str(tc, 2) == "iscat|is_a|t_y_key|UNIQUE"
+    let qc = q(mut s, "SELECT COUNT(*) FROM duckdb_functions WHERE function_name = 'quantile_cont' AND function_type = 'AGGREGATE'")?
+    assert row_str(qc, 0) == "1"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/is.dbld")?
+        let loaded = duckblood.persist.load_database("/is.dbld")?
+        assert loaded.time_zone == "Europe/Berlin"
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT table_catalog, table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'iscat'")?, 0) == "iscat|is_a|t"
+        assert row_str(q(mut s2, "SELECT value FROM duckdb_settings WHERE name = 'TimeZone'")?, 0) == "Europe/Berlin"
+    }
+}
+
+test "referential constraints and constraint column usage map foreign keys" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE rp(a INTEGER PRIMARY KEY, b INTEGER UNIQUE); CREATE TABLE rc(x INTEGER, y INTEGER, z INTEGER NOT NULL, FOREIGN KEY (x) REFERENCES rp(a) ON DELETE CASCADE, FOREIGN KEY (y) REFERENCES rp(b) ON UPDATE SET NULL, FOREIGN KEY (z) REFERENCES rp(a)); CREATE TABLE rpc(a INTEGER, b INTEGER, PRIMARY KEY(a,b)); CREATE TABLE rcc(x INTEGER, y INTEGER, FOREIGN KEY (x,y) REFERENCES rpc(a,b) ON DELETE SET NULL); CREATE TABLE RP2(ID INTEGER PRIMARY KEY); CREATE TABLE RC2(id INTEGER REFERENCES RP2(ID));")?
+    let rc = q(mut s, "SELECT constraint_name, unique_constraint_name, update_rule, delete_rule, match_option FROM information_schema.referential_constraints WHERE constraint_name LIKE 'rc%' AND constraint_name NOT LIKE 'rcc%' AND constraint_name NOT LIKE 'rc2%' ORDER BY constraint_name")?
+    assert rc.rows() == 3
+    assert row_str(rc, 0) == "rc_x_a_fkey|rp_a_pkey|NO ACTION|CASCADE|NONE"
+    assert row_str(rc, 1) == "rc_y_b_fkey|rp_b_key|SET NULL|NO ACTION|NONE"
+    assert row_str(rc, 2) == "rc_z_a_fkey|rp_a_pkey|NO ACTION|NO ACTION|NONE"
+    let comp = q(mut s, "SELECT constraint_name, unique_constraint_name, delete_rule FROM information_schema.referential_constraints WHERE constraint_name LIKE 'rcc_%'")?
+    assert row_str(comp, 0) == "rcc_x_y_a_b_fkey|rpc_a_b_pkey|SET NULL"
+    let shifted = q(mut s, "SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints WHERE constraint_name LIKE 'rc2_%'")?
+    assert row_str(shifted, 0) == "rc2_id_id_fkey|rp2_id_pkey"
+    let ccu = q(mut s, "SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'rc' ORDER BY constraint_name, column_name")?
+    assert ccu.rows() == 3
+    assert row_str(ccu, 0) == "rc|x|rc_x_a_fkey"
+    assert row_str(ccu, 1) == "rc|y|rc_y_b_fkey"
+    assert row_str(ccu, 2) == "rc|z|rc_z_a_fkey"
+    let ccu2 = q(mut s, "SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'rcc' ORDER BY constraint_name, column_name")?
+    assert ccu2.rows() == 2
+    assert row_str(ccu2, 0) == "rcc|x|rcc_x_y_a_b_fkey"
+    assert row_str(ccu2, 1) == "rcc|y|rcc_x_y_a_b_fkey"
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM information_schema.constraint_column_usage WHERE constraint_name = 'rp2_id_pkey'")?, 0) == "1"
+    let kcu = q(mut s, "SELECT column_name, constraint_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE constraint_name IN ('rcc_x_y_a_b_fkey','rc2_id_id_fkey','rc_z_a_fkey') ORDER BY constraint_name, ordinal_position")?
+    assert kcu.rows() == 4
+    assert row_str(kcu, 0) == "id|rc2_id_id_fkey|1|1"
+    assert row_str(kcu, 1) == "z|rc_z_a_fkey|1|1"
+    assert row_str(kcu, 2) == "x|rcc_x_y_a_b_fkey|1|1"
+    assert row_str(kcu, 3) == "y|rcc_x_y_a_b_fkey|2|2"
+}

@@ -1,0 +1,69 @@
+namespace duckblood.scalar_function_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "scalar typeof concat_ws string_split and regexp_split_to_array" {
+    let s = duckblood.executor.Session.new()
+    let t = q(mut s, "SELECT typeof(1), typeof(1.5), typeof('x'), typeof(true), typeof([1,2]), typeof({'a': 1})")?
+    assert t.rows() == 1
+    assert row_str(t, 0) == "INTEGER|DOUBLE|VARCHAR|BOOLEAN|INTEGER[]|STRUCT"
+    let split = q(mut s, "SELECT concat_ws('.', list_reverse(string_split('1.2..3', '.'))), len(str_split('', '')), len(str_split('foo', '')), len(regexp_split_to_array('', ',')), len(string_split('', ','))")?
+    assert split.rows() == 1
+    assert row_str(split, 0) == "3..2.1|0|3|1|1"
+    let chars = q(mut s, "SELECT str_split('foo', '')[2], regexp_split_to_array('ab', '')[2]")?
+    assert chars.rows() == 1 && row_str(chars, 0) == "o|b"
+    let ws = q(mut s, "SELECT concat_ws('-', 'a', NULL, 'b'), concat_ws(NULL, 'a', 'b'), concat_ws('.', ['x', NULL, '', 'y'])")?
+    assert ws.rows() == 1 && row_str(ws, 0) == "a-b|NULL|x..y"
+    assert expect_error(mut s, "SELECT string_split('a', 1)")
+}
+
+test "list_slice step support with numeric limits and defaults" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT list_slice([1,2,3,4,5], 5, 1, -9223372036854775808), [1,2,3,4,5][5:1:-9223372036854775808], list_slice([1,2,3,4,5], 1, 5, 9223372036854775807), list_slice([1,2,3,4,5], 5, 1, -2)")?
+    assert r.rows() == 1 && row_str(r, 0) == "[5]|[5]|[1]|[5, 3, 1]"
+    let r2 = q(mut s, "SELECT list_slice([1,2,3,4,5], 1, 5, 2), [1,2,3,4,5][1:5:2], list_slice([1,2,3,4,5], NULL, NULL, -2), list_slice([1,2,3], NULL, NULL), list_slice([1,2,3,4,5], -3, -1, 1)")?
+    assert r2.rows() == 1 && row_str(r2, 0) == "[1, 3, 5]|[1, 3, 5]|[5, 3, 1]|[1, 2, 3]|[3, 4, 5]"
+    let r3 = q(mut s, "SELECT list_slice([1,2,3], 3, 3, 1), list_slice([1,2,3], 1, 1, -2), list_slice([1,2,3], 3, 1, 1)")?
+    assert r3.rows() == 1 && row_str(r3, 0) == "[3]|[1]|[]"
+    assert expect_error(mut s, "SELECT list_slice(NULL, 1, 2, 1)")
+    assert expect_error(mut s, "SELECT list_slice([1,2,3], 1, 3, 0)")
+    let rs = q(mut s, "SELECT list_slice('abc', 1, 2, 1), array_slice('123', 1, 2)")?
+    assert row_str(rs, 0) == "ab|12"
+}

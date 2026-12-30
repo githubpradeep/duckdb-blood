@@ -1,0 +1,62 @@
+namespace duckblood.row_distinct_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "null-safe distinct comparisons and whole-row MERGE aliases" {
+    let s = duckblood.executor.Session.new()
+    let scalar = q(mut s, "SELECT NULL IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, 1 IS DISTINCT FROM 1, 1 IS DISTINCT FROM 2, NULL IS DISTINCT FROM 1, 1 IS NOT DISTINCT FROM NULL")?
+    assert row_str(scalar, 0) == "false|true|false|true|true|false"
+    let _ = exec_script(mut s, "CREATE TABLE rd_t(id INTEGER, v VARCHAR, n INTEGER); CREATE TABLE rd_s(id INTEGER, v VARCHAR, n INTEGER); INSERT INTO rd_t VALUES (1, 'a', 10), (2, NULL, 20), (3, 'c', NULL); INSERT INTO rd_s VALUES (1, 'a', 10), (2, NULL, 99), (3, 'c', NULL), (4, 'd', 40);")?
+    let cmp = q(mut s, "SELECT t.id, t IS DISTINCT FROM s, t IS NOT DISTINCT FROM s FROM rd_t AS t JOIN rd_s AS s ON t.id = s.id ORDER BY t.id")?
+    assert cmp.rows() == 3
+    assert row_str(cmp, 0) == "1|false|true" && row_str(cmp, 1) == "2|true|false" && row_str(cmp, 2) == "3|false|true"
+    let m = q(mut s, "MERGE INTO rd_t AS t USING rd_s AS s ON t.id = s.id WHEN MATCHED AND t IS DISTINCT FROM s THEN UPDATE SET v = s.v, n = s.n WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v, s.n)")?
+    assert row_str(m, 0) == "2"
+    let rows = q(mut s, "SELECT id, v, n FROM rd_t ORDER BY id")?
+    assert rows.rows() == 4
+    assert row_str(rows, 0) == "1|a|10" && row_str(rows, 1) == "2|NULL|99" && row_str(rows, 2) == "3|c|NULL" && row_str(rows, 3) == "4|d|40"
+    let agg = q(mut s, "SELECT SUM(n) IS DISTINCT FROM SUM(id), MAX(id) IS NOT DISTINCT FROM MIN(v) FROM rd_t")?
+    assert row_str(agg, 0) == "true|false"
+    assert error_message(mut s, "CREATE TABLE rd_one(a INTEGER); SELECT rd_t IS DISTINCT FROM rd_one FROM rd_t, rd_one").contains("different lengths")
+}

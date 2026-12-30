@@ -1,0 +1,80 @@
+namespace duckblood.list_string_agg_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "LIST ARRAY_AGG STRING_AGG GROUP_CONCAT aggregate and window forms" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ag(g INTEGER, v INTEGER, s VARCHAR); INSERT INTO ag VALUES (1,1,'a'),(1,2,'b'),(1,NULL,NULL),(2,5,'x');")?
+    let l = q(mut s, "SELECT g, list(v), array_agg(s) FROM ag GROUP BY g ORDER BY g")?
+    assert l.rows() == 2
+    assert row_str(l, 0) == "1|[1, 2, NULL]|[a, b, NULL]"
+    assert row_str(l, 1) == "2|[5]|[x]"
+    let sg = q(mut s, "SELECT g, string_agg(s), string_agg(s, '|'), group_concat(s, '/') FROM ag GROUP BY g ORDER BY g")?
+    assert row_str(sg, 0) == "1|a,b|a|b|a/b"
+    assert row_str(sg, 1) == "2|x|x|x"
+    let dist = q(mut s, "SELECT string_agg(DISTINCT s, '|'), list(DISTINCT v) FROM (VALUES ('a',1),('a',1),('b',2)) AS t(s,v)")?
+    assert row_str(dist, 0) == "a|b|[1, 2]"
+    let empty = q(mut s, "SELECT list(v), string_agg(s) FROM ag WHERE false")?
+    assert row_str(empty, 0) == "NULL|NULL"
+    let only_null = q(mut s, "SELECT list(v), string_agg(s) FROM (VALUES (CAST(NULL AS INTEGER), CAST(NULL AS VARCHAR)), (CAST(NULL AS INTEGER), CAST(NULL AS VARCHAR))) AS t(v,s)")?
+    assert row_str(only_null, 0) == "[NULL, NULL]|NULL"
+    let wl = q(mut s, "SELECT g, v, list(v) OVER (PARTITION BY g ORDER BY v NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), string_agg(s, '|') OVER (PARTITION BY g ORDER BY v NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ag WHERE g = 1 ORDER BY v NULLS LAST")?
+    assert wl.rows() == 3
+    assert row_str(wl, 0) == "1|1|[1]|a"
+    assert row_str(wl, 1) == "1|2|[1, 2]|a|b"
+    assert row_str(wl, 2) == "1|NULL|[1, 2, NULL]|a|b"
+    let wo = q(mut s, "SELECT v, list(v ORDER BY v DESC) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), string_agg(s ORDER BY v DESC) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM ag WHERE g = 1 ORDER BY v NULLS LAST")?
+    assert row_str(wo, 0) == "1|[2, 1, NULL]|b,a"
+    assert row_str(wo, 2) == "NULL|[2, 1, NULL]|b,a"
+}
+
+test "string_agg separator validation and lpad rpad helpers" {
+    let s = duckblood.executor.Session.new()
+    let pad = q(mut s, "SELECT lpad('7', 3, '0'), lpad('abcdef', 4, 'x'), rpad('7', 3, '0'), lpad('x', 3), rpad('ab', 5, 'xy')")?
+    assert row_str(pad, 0) == "007|abcd|700|  x|abxyx"
+    let _ = exec_script(mut s, "CREATE TABLE ag(s VARCHAR, sep VARCHAR); INSERT INTO ag VALUES ('a','|'),('b','|');")?
+    assert expect_error(mut s, "SELECT string_agg(s, sep) FROM ag")
+    assert expect_error(mut s, "SELECT string_agg(s, sep) OVER () FROM ag")
+    assert expect_error(mut s, "SELECT string_agg() FROM ag")
+    assert expect_error(mut s, "SELECT string_agg(s, '|', 'x') FROM ag")
+    assert expect_error(mut s, "SELECT list() FROM ag")
+    assert expect_error(mut s, "SELECT list(s, 'x') FROM ag")
+    assert row_str(q(mut s, "SELECT string_agg(s, '|') FROM ag")?, 0) == "a|b"
+}

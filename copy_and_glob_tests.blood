@@ -1,0 +1,200 @@
+namespace duckblood.copy_and_glob_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "COPY TO CSV and Parquet round trips globs and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR, score DOUBLE); INSERT INTO t VALUES (1, 'ann', 9.5), (2, 'bob', NULL), (3, 'cy, \"jr\"', -2.25), (4, 'multi\nline', 0.0);")?
+    let _ = exec_script(mut s, "COPY t TO '/out/all.csv' (FORMAT CSV, HEADER TRUE); COPY t TO '/out/noheader.csv' (FORMAT CSV, HEADER FALSE); COPY (SELECT id, name, score FROM t ORDER BY id DESC) TO '/out/all.parquet' (FORMAT PARQUET);")?
+    assert s.db.output_bytes("/out/all.csv") is .Some(_)
+    assert s.db.output_bytes("/out/all.parquet") is .Some(_)
+    assert s.db.output_bytes("/out/noheader.csv") is .Some(_)
+    let csv_back = q(mut s, "SELECT id, name, score FROM read_csv('/out/all.csv') ORDER BY id")?
+    assert csv_back.rows() == 4
+    check(csv_back, 0, 0, .Int(1))?
+    check(csv_back, 1, 0, .Text("ann"))?
+    check(csv_back, 2, 0, .Float(9.5))?
+    check(csv_back, 1, 1, .Text("bob"))?
+    check(csv_back, 2, 1, .Null)?
+    check(csv_back, 1, 2, .Text("cy, \"jr\"") )?
+    check(csv_back, 2, 2, .Float(-2.25))?
+    check(csv_back, 1, 3, .Text("multi\nline"))?
+    let noheader = q(mut s, "SELECT column_1, column_2, column_3 FROM read_csv('/out/noheader.csv', false) ORDER BY column_1")?
+    assert noheader.rows() == 4
+    check(noheader, 0, 0, .Int(1))?
+    check(noheader, 1, 2, .Text("cy, \"jr\""))?
+    check(noheader, 2, 2, .Float(-2.25))?
+    let pq_back = q(mut s, "SELECT id, name, score FROM read_parquet('/out/all.parquet') ORDER BY id")?
+    assert pq_back.rows() == 4
+    check(pq_back, 0, 0, .Int(1))?
+    check(pq_back, 1, 0, .Text("ann"))?
+    check(pq_back, 2, 0, .Float(9.5))?
+    check(pq_back, 1, 1, .Text("bob"))?
+    check(pq_back, 2, 1, .Null)?
+    check(pq_back, 1, 2, .Text("cy, \"jr\""))?
+    check(pq_back, 2, 2, .Float(-2.25))?
+    check(pq_back, 1, 3, .Text("multi\nline"))?
+    let pq_order = q(mut s, "SELECT id FROM read_parquet('/out/all.parquet') ORDER BY id DESC")?
+    check(pq_order, 0, 0, .Int(4))?
+    check(pq_order, 0, 3, .Int(1))?
+    // Multiple COPY outputs can be glob-scanned in the same session before CLI flush.
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS x, 'a' AS s) TO '/v/one.parquet' (FORMAT PARQUET); COPY (SELECT 2 AS x, 'b' AS s) TO '/v/two.parquet' (FORMAT PARQUET); COPY (SELECT 10 AS x) TO '/v/one.csv'; COPY (SELECT 20 AS x) TO '/v/two.csv';")?
+    let pg = q(mut s, "SELECT COUNT(*), SUM(x), MIN(s), MAX(s) FROM read_parquet('/v/*.parquet')")?
+    check(pg, 0, 0, .Int(2))?
+    check(pg, 1, 0, .Int(3))?
+    check(pg, 2, 0, .Text("a"))?
+    check(pg, 3, 0, .Text("b"))?
+    let cg = q(mut s, "SELECT COUNT(*), SUM(x) FROM read_csv('/v/*.csv', true)")?
+    check(cg, 0, 0, .Int(2))?
+    check(cg, 1, 0, .Int(30))?
+    assert expect_error(mut s, "COPY t TO '/bad.json' (FORMAT JSON, COMPRESSION SNAPPY)")
+    assert expect_error(mut s, "COPY t TO '/bad.xyz' (FORMAT XYZ)")
+    assert expect_error(mut s, "COPY missing_table TO '/x.csv'")
+    let _ = exec_script(mut s, "CREATE TABLE flags (b BOOLEAN); INSERT INTO flags VALUES (true), (false), (NULL); COPY flags TO '/flags.parquet' (FORMAT PARQUET);")?
+    let fp = q(mut s, "SELECT COUNT(*), COUNT(b), SUM(CASE WHEN b THEN 1 ELSE 0 END) FROM read_parquet('/flags.parquet')")?
+    check(fp, 0, 0, .Int(3))?
+    check(fp, 1, 0, .Int(2))?
+    check(fp, 2, 0, .Int(1))?
+    let fty = q(mut s, "SELECT typeof(b) FROM read_parquet('/flags.parquet') LIMIT 1")?
+    check(fty, 0, 0, .Text("BOOLEAN"))?
+    // Persist a CTAS built from the Parquet output; reload and query without the external file.
+    let parquet_bytes = s.db.output_bytes("/out/all.parquet") ?? []
+    assert parquet_bytes.len() > 20
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/saved.parquet", parquet_bytes.view_of())?
+        let s2 = duckblood.executor.Session.new()
+        s2.db.add_file("/saved.parquet", std.sys.Fs.read("/saved.parquet")?)
+        let _ = exec_script(mut s2, "CREATE TABLE archive AS SELECT id, name, score FROM read_parquet('/saved.parquet');")?
+        duckblood.persist.save_database(s2.db, "/archive.dbld")?
+        let loaded = duckblood.persist.load_database("/archive.dbld")?
+        let s3 = duckblood.executor.Session.new()
+        s3.db = loaded
+        let r = q(mut s3, "SELECT COUNT(*), SUM(id), MAX(name) FROM archive")?
+        check(r, 0, 0, .Int(4))?
+        check(r, 1, 0, .Int(10))?
+    }
+}
+
+test "multi-file globs projection and row-group pushdown" {
+    let s = duckblood.executor.Session.new()
+    s.db.add_file("/csv/a.csv", std.bytes.of_str("id,name\n1,alpha\n2,beta\n"))
+    s.db.add_file("/csv/b.csv", std.bytes.of_str("id,name\n3,gamma\n4,delta\n"))
+    let csv_glob = q(mut s, "SELECT id, name FROM read_csv('/csv/*.csv') ORDER BY id")?
+    assert csv_glob.rows() == 4
+    check(csv_glob, 0, 0, .Int(1))?
+    check(csv_glob, 1, 3, .Text("delta"))?
+    // A file with a different header/schema makes the glob fail instead of misbinding columns.
+    s.db.add_file("/csv/bad.csv", std.bytes.of_str("other,cols\n9,9\n"))
+    assert expect_error(mut s, "SELECT * FROM read_csv('/csv/*.csv')")
+    // Headerless multi-file scan generates the same column_N names for every file.
+    s.db.add_file("/nums/a.csv", std.bytes.of_str("1,2.5\n"))
+    s.db.add_file("/nums/b.csv", std.bytes.of_str("2,3.5\n"))
+    let nums = q(mut s, "SELECT column_1, column_2 FROM read_csv('/nums/*.csv', false) ORDER BY column_1")?
+    assert nums.rows() == 2
+    check(nums, 0, 1, .Int(2))?
+    check(nums, 1, 1, .Float(3.5))?
+    provide { std.sys.Host } {
+        let base = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/data/parquet-testing"
+        let m1 = "${base}/manyrowgroups.parquet"
+        let m2 = "${base}/manyrowgroups2.parquet"
+        let frn = "${base}/file_row_number.parquet"
+        let li = "${base}/lineitem-top10000.gzip.parquet"
+        s.db.add_file(m1.clone(), std.sys.Fs.read(m1.clone())?)
+        s.db.add_file(m2.clone(), std.sys.Fs.read(m2.clone())?)
+        s.db.add_file(frn.clone(), std.sys.Fs.read(frn.clone())?)
+        s.db.add_file(li.clone(), std.sys.Fs.read(li.clone())?)
+        // Mirrors duckdb/test/sql/copy/parquet/test_parallel_many_row_groups.test.
+        let agg = q(mut s, "SELECT COUNT(*), MIN(\"42\"), MAX(\"42\"), SUM(\"42\") FROM read_parquet('${base}/manyrowgroups*.parquet')")?
+        check(agg, 0, 0, .Int(2002))?
+        check(agg, 1, 0, .Int(42))?
+        check(agg, 2, 0, .Int(1041))?
+        check(agg, 3, 0, .Int(1083084))?
+        // Row-group statistics pushdown on a 10-row-group file: EXPLAIN shows only surviving rows.
+        let ex = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT seq FROM read_parquet('$frn') WHERE seq < 1000")?[0])?.message
+        assert ex.contains("INLINE TABLE [1000 rows]")
+        let pruned = q(mut s, "SELECT COUNT(*), MIN(seq), MAX(seq) FROM read_parquet('$frn') WHERE seq < 1000")?
+        check(pruned, 0, 0, .Int(1000))?
+        check(pruned, 1, 0, .Int(0))?
+        check(pruned, 2, 0, .Int(999))?
+        let all_frn = q(mut s, "SELECT COUNT(*) FROM read_parquet('$frn') WHERE seq >= 0")?
+        check(all_frn, 0, 0, .Int(10000))?
+        // Projection pushdown: only l_orderkey (filter) and l_partkey (projection) are materialized.
+        let stmts = duckblood.parser.parse_sql("SELECT l_partkey FROM read_parquet('$li') WHERE l_orderkey < 100")?
+        let rid = match stmts[0].kind {
+            .Query(id) => id,
+            _ => 0,
+        }
+        let bound = duckblood.binder.bind_query(s.db, stmts[0].queries, rid, stmts[0].exprs)?
+        let opt = duckblood.optimizer.optimize_with_db(s.db, bound)?
+        let found = false
+        let ncols = 0u64
+        for ni in 0..opt.nodes.len() {
+            match opt.nodes[ni].kind {
+                .InlineTable { data } => {
+                    found = true
+                    ncols = data.names.len()
+                    assert data.names[0] == "l_orderkey"
+                    assert data.names[1] == "l_partkey"
+                },
+                _ => (),
+            }
+        }
+        assert found && ncols == 2
+        // COUNT(*) with no column references projects zero columns while retaining row count.
+        let stmts2 = duckblood.parser.parse_sql("SELECT COUNT(*) FROM read_parquet('$li')")?
+        let rid2 = match stmts2[0].kind {
+            .Query(id) => id,
+            _ => 0,
+        }
+        let bound2 = duckblood.binder.bind_query(s.db, stmts2[0].queries, rid2, stmts2[0].exprs)?
+        let opt2 = duckblood.optimizer.optimize_with_db(s.db, bound2)?
+        let zero_cols = false
+        for ni in 0..opt2.nodes.len() {
+            match opt2.nodes[ni].kind {
+                .InlineTable { data } => {
+                    zero_cols = data.names.len() == 0 && data.rows.len() == 10000
+                },
+                _ => (),
+            }
+        }
+        assert zero_cols
+    }
+}

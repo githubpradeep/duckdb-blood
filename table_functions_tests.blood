@@ -1,0 +1,240 @@
+namespace duckblood.table_functions_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+priv fn check_float(r: duckblood.types.ResultSet, col: u64, row: u64, expected: f64) -> () fails { duckblood.types.SqlError } {
+    let got = r.cell(col, row).as_f64()?
+    let diff = got - expected
+    if diff > 1.0e-6 || diff < -1.0e-6 {
+        fail duckblood.types.SqlError { message: "unexpected float at column $col row $row: got $got, want $expected" }
+    }
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "SQL read_csv table function views CTAS persistence and errors" {
+    provide { std.sys.MemFs } {
+        let s = duckblood.executor.Session.new()
+        let csv: Vec<u8> = b"name,age,score,active\nann,30,9.5,true\nbob,25,,false\n\"cy, jr\",40,7.0,TRUE\n"
+        s.db.add_file("people.csv", csv)
+        let nums: Vec<u8> = b"1,2.5,x\n2,3.5,y\n"
+        s.db.add_file("nums.csv", nums)
+        let r = q(mut s, "SELECT name, age, score, active FROM read_csv('people.csv') ORDER BY age DESC")?
+        assert r.rows() == 3
+        check(r, 0, 0, .Text("cy, jr"))?
+        check(r, 1, 0, .Int(40))?
+        check(r, 2, 0, .Float(7.0))?
+        check(r, 3, 0, .Bool(true))?
+        check(r, 2, 1, .Float(9.5))?
+        check(r, 2, 2, .Null)?
+        let alias = q(mut s, "SELECT p.name FROM read_csv('people.csv') AS p WHERE p.age >= 30 ORDER BY p.name")?
+        assert alias.rows() == 2
+        check(alias, 0, 0, .Text("ann"))?
+        check(alias, 0, 1, .Text("cy, jr"))?
+        let headerless = q(mut s, "SELECT n.column_1, n.column_2, n.column_3 FROM read_csv('nums.csv', false) AS n ORDER BY n.column_1")?
+        assert headerless.rows() == 2
+        check(headerless, 0, 0, .Int(1))?
+        check(headerless, 1, 0, .Float(2.5))?
+        check(headerless, 2, 1, .Text("y"))?
+        // Table functions compose with joins, views, CTEs and CTAS.
+        let joined = q(mut s, "SELECT p.name, x.v FROM read_csv('people.csv') AS p JOIN (SELECT 30 AS age, 'thirty' AS v) AS x ON p.age = x.age")?
+        assert joined.rows() == 1
+        check(joined, 0, 0, .Text("ann"))?
+        check(joined, 1, 0, .Text("thirty"))?
+        let _ = exec_script(mut s, "CREATE VIEW adults AS SELECT name, age FROM read_csv('people.csv') WHERE age >= 30; CREATE TABLE people_copy AS SELECT * FROM read_csv('people.csv');")?
+        let v = q(mut s, "SELECT name FROM adults ORDER BY name")?
+        assert v.rows() == 2
+        check(v, 0, 0, .Text("ann"))?
+        let c = q(mut s, "SELECT COUNT(*), SUM(age) FROM people_copy")?
+        check(c, 0, 0, .Int(3))?
+        check(c, 1, 0, .Int(95))?
+        let explain = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_csv('people.csv')")?[0])?.message
+        assert explain.contains("INLINE TABLE [3 rows]")
+        // Missing/unregistered and malformed inputs fail with readable SQL errors.
+        assert expect_error(mut s, "SELECT * FROM read_csv('missing.csv')")
+        assert expect_error(mut s, "SELECT * FROM read_csv(123)")
+        assert expect_error(mut s, "SELECT * FROM read_csv('people.csv', 1)")
+        assert expect_error(mut s, "SELECT * FROM read_csv('people.csv', true, 3)")
+        let bad: Vec<u8> = [255, 254, 253]
+        s.db.add_file("bad.csv", bad)
+        assert expect_error(mut s, "SELECT * FROM read_csv('bad.csv')")
+        assert expect_error(mut s, "SELECT * FROM unknown_func('people.csv')")
+        // Materialized tables persist; the view needs the external bytes registered again.
+        duckblood.persist.save_database(s.db, "/tablefuncs.dbld")?
+        let loaded = duckblood.persist.load_database("/tablefuncs.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let c2 = q(mut s2, "SELECT COUNT(*), SUM(age) FROM people_copy")?
+        check(c2, 0, 0, .Int(3))?
+        check(c2, 1, 0, .Int(95))?
+        assert expect_error(mut s2, "SELECT * FROM adults")
+        let csv_again: Vec<u8> = b"name,age,score,active\nann,30,9.5,true\nbob,25,,false\n\"cy, jr\",40,7.0,TRUE\n"
+        s2.db.add_file("people.csv", csv_again)
+        let v2 = q(mut s2, "SELECT name FROM adults ORDER BY name")?
+        assert v2.rows() == 2
+        check(v2, 0, 1, .Text("cy, jr"))?
+    }
+}
+
+test "SQL read_parquet on upstream DuckDB test files TPC-H queries and persistence" {
+    provide { std.sys.Host } {
+        let base = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/data/parquet-testing"
+        let dict_file = "${base}/required_dictionary_single_page.parquet"
+        let no_stats_file = "${base}/no_stats.parquet"
+        let lineitem_file = "${base}/lineitem-top10000.gzip.parquet"
+        let nulls_file = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/test/sql/copy/parquet/issue_27456_constant_stats.parquet"
+        let s = duckblood.executor.Session.new()
+        s.db.add_file(dict_file.clone(), std.sys.Fs.read(dict_file.clone())?)
+        s.db.add_file(no_stats_file.clone(), std.sys.Fs.read(no_stats_file.clone())?)
+        s.db.add_file(lineitem_file.clone(), std.sys.Fs.read(lineitem_file.clone())?)
+        s.db.add_file(nulls_file.clone(), std.sys.Fs.read(nulls_file.clone())?)
+        let r = q(mut s, "SELECT COUNT(*) AS n, MIN(x) AS lo, MAX(x) AS hi FROM read_parquet('$dict_file')")?
+        check(r, 0, 0, .Int(6001))?
+        check(r, 1, 0, .Int(1))?
+        check(r, 2, 0, .Int(1))?
+        let ns = q(mut s, "SELECT COUNT(*), MIN(x), MAX(x) FROM read_parquet('$no_stats_file')")?
+        check(ns, 0, 0, .Int(1))?
+        check(ns, 1, 0, .Int(1))?
+        check(ns, 2, 0, .Int(1))?
+        // Mirrors DuckDB's issue_27456_constant_stats.test expectations.
+        let null_rows = q(mut s, "SELECT rid, c FROM read_parquet('$nulls_file') ORDER BY rid")?
+        assert null_rows.rows() == 6
+        check(null_rows, 0, 0, .Int(0))?
+        check(null_rows, 1, 0, .Null)?
+        check(null_rows, 1, 1, .Text("x"))?
+        check(null_rows, 1, 5, .Text("x"))?
+        let only_nulls = q(mut s, "SELECT rid FROM read_parquet('$nulls_file') WHERE c IS NULL ORDER BY rid")?
+        assert only_nulls.rows() == 3
+        check(only_nulls, 0, 0, .Int(0))?
+        check(only_nulls, 0, 2, .Int(4))?
+        let not_nulls = q(mut s, "SELECT COUNT(*) FROM read_parquet('$nulls_file') WHERE c IS NOT NULL")?
+        check(only_nulls, 0, 0, .Int(0))?
+        check(not_nulls, 0, 0, .Int(3))?
+        // TPC-H lineitem 10k rows (mirrors read_single_parquet_file.test).
+        let cnt = q(mut s, "SELECT COUNT(*) FROM read_parquet('$lineitem_file')")?
+        check(cnt, 0, 0, .Int(10000))?
+        let top = q(mut s, "SELECT l_partkey, l_orderkey FROM read_parquet('$lineitem_file') LIMIT 2")?
+        assert top.rows() == 2
+        check(top, 0, 0, .Int(155190))?
+        check(top, 1, 0, .Int(1))?
+        check(top, 0, 1, .Int(67310))?
+        let small = q(mut s, "SELECT COUNT(*) FROM read_parquet('$lineitem_file') WHERE l_orderkey < 100")?
+        check(small, 0, 0, .Int(105))?
+        // TPC-H Q1-style aggregation over the Parquet scan.
+        let q1 = q(mut s, "SELECT l_returnflag, l_linestatus, SUM(l_quantity) AS sum_qty, SUM(l_extendedprice * (1 - l_discount)) AS sum_disc_price, SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge, AVG(l_discount) AS avg_disc, COUNT(*) AS count_order FROM read_parquet('$lineitem_file') WHERE l_shipdate <= '1998-12-01' GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus")?
+        assert q1.rows() == 4
+        check(q1, 0, 0, .Text("A"))?
+        check(q1, 1, 0, .Text("F"))?
+        check(q1, 2, 0, .Int(61294))?
+        check_float(q1, 3, 0, 87730657.49149972)?
+        check_float(q1, 4, 0, 91167579.01422991)?
+        check_float(q1, 5, 0, 0.05058751027115858)?
+        check(q1, 6, 0, .Int(2434))?
+        check(q1, 0, 1, .Text("N"))?
+        check(q1, 1, 1, .Text("F"))?
+        check(q1, 2, 1, .Int(1852))?
+        check(q1, 6, 1, .Int(70))?
+        check(q1, 0, 2, .Text("N"))?
+        check(q1, 1, 2, .Text("O"))?
+        check(q1, 2, 2, .Int(130564))?
+        check(q1, 6, 2, .Int(5081))?
+        check(q1, 0, 3, .Text("R"))?
+        check(q1, 2, 3, .Int(62210))?
+        check(q1, 6, 3, .Int(2415))?
+        // A TPC-H Q3-style top-revenue-orders query over the same scan.
+        let top_orders = q(mut s, "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, COUNT(*) AS n FROM read_parquet('$lineitem_file') WHERE l_shipdate <= '1998-09-02' AND l_returnflag = 'R' GROUP BY l_orderkey ORDER BY revenue DESC, l_orderkey LIMIT 3")?
+        assert top_orders.rows() == 3
+        check(top_orders, 0, 0, .Int(7618))?
+        check_float(top_orders, 1, 0, 331943.5502)?
+        check(top_orders, 2, 0, .Int(6))?
+        check(top_orders, 0, 1, .Int(3175))?
+        check_float(top_orders, 1, 1, 297300.753)?
+        check(top_orders, 2, 1, .Int(7))?
+        check(top_orders, 0, 2, .Int(1761))?
+        check_float(top_orders, 1, 2, 292570.1554)?
+        check(top_orders, 2, 2, .Int(6))?
+        // CTAS from Parquet and a view over Parquet persist/rebind through the catalog.
+        let _ = exec_script(mut s, "CREATE TABLE li_archive AS SELECT l_orderkey, l_partkey, l_extendedprice, l_discount, l_returnflag FROM read_parquet('$lineitem_file') WHERE l_orderkey < 100; CREATE VIEW all_lineitem AS SELECT l_orderkey, l_extendedprice FROM read_parquet('$lineitem_file');")?
+        let archive = q(mut s, "SELECT COUNT(*), SUM(l_orderkey) FROM li_archive")?
+        check(archive, 0, 0, .Int(105))?
+        let view_count = q(mut s, "SELECT COUNT(*) FROM all_lineitem")?
+        check(view_count, 0, 0, .Int(10000))?
+        assert expect_error(mut s, "SELECT * FROM read_parquet('missing.parquet')")
+        assert expect_error(mut s, "SELECT * FROM read_parquet('$lineitem_file', 5)")
+        s.db.add_file("not_parquet.bin", std.bytes.of_str("this is not parquet"))
+        assert expect_error(mut s, "SELECT * FROM read_parquet('not_parquet.bin')")
+        let lineitem_bytes = std.sys.Fs.read(lineitem_file.clone())?
+        provide { std.sys.MemFs } {
+            duckblood.persist.save_database(s.db, "/parquet.dbld")?
+            let loaded = duckblood.persist.load_database("/parquet.dbld")?
+            let s2 = duckblood.executor.Session.new()
+            s2.db = loaded
+            let a2 = q(mut s2, "SELECT COUNT(*), SUM(l_orderkey) FROM li_archive")?
+            check(a2, 0, 0, .Int(105))?
+            // The persisted view needs the external file bytes registered in the new session.
+            assert expect_error(mut s2, "SELECT * FROM all_lineitem")
+            s2.db.add_file(lineitem_file.clone(), lineitem_bytes.clone())
+            let vc2 = q(mut s2, "SELECT COUNT(*) FROM all_lineitem")?
+            check(vc2, 0, 0, .Int(10000))?
+        }
+    }
+}
+
+test "SQL read_parquet page-index pruning on upstream DuckDB fixture" {
+    provide { std.sys.Host } {
+        let base = "/Users/PRADEEP.BORADO/Documents/misc/duckdb-bld/duckdb/data/parquet-testing"
+        let file = "${base}/page_index/spark_row_groups_v2.parquet"
+        let s = duckblood.executor.Session.new()
+        s.db.add_file(file.clone(), std.sys.Fs.read(file.clone())?)
+        let ex = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM read_parquet('$file') WHERE id = 3000")?[0])?.message
+        assert ex.contains("INLINE TABLE [250 rows]")
+        let row = q(mut s, "SELECT id FROM read_parquet('$file') WHERE id = 3000")?
+        assert row.rows() == 1
+        check(row, 0, 0, .Int(3000))?
+        let rng = q(mut s, "SELECT COUNT(*), MIN(id), MAX(id) FROM read_parquet('$file') WHERE id >= 3000 AND id < 3250")?
+        check(rng, 0, 0, .Int(250))?
+        check(rng, 1, 0, .Int(3000))?
+        check(rng, 2, 0, .Int(3249))?
+        // Corrupt page-index files still return correct rows by falling back to no skipping.
+        let corrupt = "${base}/page_index/corrupt_offset_index_swapped.parquet"
+        s.db.add_file(corrupt.clone(), std.sys.Fs.read(corrupt.clone())?)
+        let crow = q(mut s, "SELECT COUNT(*) FROM read_parquet('$corrupt') WHERE id = 1500")?
+        check(crow, 0, 0, .Int(1))?
+    }
+}

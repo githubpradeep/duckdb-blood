@@ -1,0 +1,170 @@
+namespace duckblood.alter_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "ALTER TABLE ADD DROP RENAME COLUMN and RENAME TO" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (i INTEGER, j INTEGER); INSERT INTO t VALUES (1, 1), (2, 2);")?
+    let _ = exec_script(mut s, "ALTER TABLE t ADD COLUMN k INTEGER DEFAULT 3;")?
+    let r1 = q(mut s, "SELECT i, j, k FROM t ORDER BY i")?
+    assert r1.rows() == 2 && row_str(r1, 0) == "1|1|3" && row_str(r1, 1) == "2|2|3"
+    let _ = exec_script(mut s, "ALTER TABLE t ADD COLUMN IF NOT EXISTS k INTEGER DEFAULT 9; ALTER TABLE t ADD COLUMN b BOOLEAN DEFAULT false; UPDATE t SET b = true; ALTER TABLE t ADD COLUMN IF NOT EXISTS b BOOLEAN DEFAULT false;")?
+    let r2 = q(mut s, "SELECT k, b FROM t ORDER BY i")?
+    assert r2.rows() == 2 && row_str(r2, 0) == "3|true" && row_str(r2, 1) == "3|true"
+    let _ = exec_script(mut s, "ALTER TABLE t RENAME COLUMN i TO a;")?
+    let r3 = q(mut s, "SELECT a, j, k, b FROM t ORDER BY a")?
+    assert r3.rows() == 2 && row_str(r3, 0) == "1|1|3|true"
+    let _ = exec_script(mut s, "ALTER TABLE t DROP COLUMN j;")?
+    let r4 = q(mut s, "SELECT a, k, b FROM t ORDER BY a")?
+    assert r4.rows() == 2 && row_str(r4, 0) == "1|3|true" && row_str(r4, 1) == "2|3|true"
+    // Column-add NOT NULL rejects existing rows unless the table is empty, then enforces inserts.
+    let _ = exec_script(mut s, "CREATE TABLE nn (a INTEGER); INSERT INTO nn VALUES (1);")?
+    assert expect_error(mut s, "ALTER TABLE nn ADD COLUMN b INTEGER NOT NULL")
+    let _ = exec_script(mut s, "DELETE FROM nn; ALTER TABLE nn ADD COLUMN b INTEGER NOT NULL; INSERT INTO nn VALUES (2, 42);")?
+    let r5 = q(mut s, "SELECT a, b FROM nn")?
+    assert r5.rows() == 1 && row_str(r5, 0) == "2|42"
+    assert expect_error(mut s, "INSERT INTO nn VALUES (3, NULL)")
+    // Table rename, including case-only rename and old-name rejection.
+    let _ = exec_script(mut s, "ALTER TABLE t RENAME TO renamed_t;")?
+    let r6 = q(mut s, "SELECT COUNT(*) FROM renamed_t")?
+    assert r6.rows() == 1 && row_str(r6, 0) == "2"
+    assert expect_error(mut s, "SELECT * FROM t")
+    let _ = exec_script(mut s, "CREATE TABLE MY_TABLE (i INTEGER); INSERT INTO MY_TABLE VALUES (42); ALTER TABLE MY_TABLE RENAME TO my_table;")?
+    let r7a = q(mut s, "SELECT i FROM my_table")?
+    let r7b = q(mut s, "SELECT i FROM MY_TABLE")?
+    assert row_str(r7a, 0) == "42" && row_str(r7b, 0) == "42"
+}
+
+test "ALTER TABLE constraints indexes transactions foreign keys and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE p (id INTEGER PRIMARY KEY, v INTEGER UNIQUE); INSERT INTO p VALUES (1, 10), (2, 20); ALTER TABLE p ADD COLUMN w INTEGER DEFAULT 9; INSERT INTO p (id, v, w) VALUES (3, 30, 7);")?
+    let _ = exec_script(mut s, "ALTER TABLE p RENAME COLUMN v TO val;")?
+    let r1 = q(mut s, "SELECT id, val, w FROM p ORDER BY id")?
+    assert r1.rows() == 3 && row_str(r1, 0) == "1|10|9" && row_str(r1, 2) == "3|30|7"
+    assert expect_error(mut s, "INSERT INTO p (id, val) VALUES (3, 40)")
+    assert expect_error(mut s, "INSERT INTO p (id, val) VALUES (4, 10)")
+    assert expect_error(mut s, "ALTER TABLE p DROP COLUMN id")
+    assert expect_error(mut s, "ALTER TABLE p DROP COLUMN missing")
+    let _ = exec_script(mut s, "ALTER TABLE p DROP COLUMN IF EXISTS missing; DROP TABLE p;")?
+    // Dropping a column referenced by an index fails; other drops succeed.
+    let _ = exec_script(mut s, "CREATE TABLE ix (a INTEGER, b INTEGER); INSERT INTO ix VALUES (1, 2); CREATE INDEX ix_idx ON ix (b);")?
+    assert expect_error(mut s, "ALTER TABLE ix DROP COLUMN b")
+    let _ = exec_script(mut s, "ALTER TABLE ix DROP COLUMN a;")?
+    let r2 = q(mut s, "SELECT b FROM ix")?
+    assert r2.rows() == 1 && row_str(r2, 0) == "2"
+    // FK references follow table and column renames.
+    let _ = exec_script(mut s, "CREATE TABLE fk_p (id INTEGER PRIMARY KEY); CREATE TABLE fk_c (pid INTEGER REFERENCES fk_p(id)); INSERT INTO fk_p VALUES (1); ALTER TABLE fk_p RENAME TO fk_parent; ALTER TABLE fk_parent RENAME COLUMN id TO pid;")?
+    let _ = exec_script(mut s, "INSERT INTO fk_c VALUES (1);")?
+    assert expect_error(mut s, "INSERT INTO fk_c VALUES (99)")
+    assert expect_error(mut s, "ALTER TABLE fk_parent DROP COLUMN pid")
+    // Transaction rollback restores DDL changes.
+    let _ = exec_script(mut s, "CREATE TABLE tx (a INTEGER); INSERT INTO tx VALUES (1);")?
+    let _ = exec_script(mut s, "BEGIN; ALTER TABLE tx ADD COLUMN b INTEGER DEFAULT 5; ALTER TABLE tx RENAME TO tx2; ROLLBACK;")?
+    let r3 = q(mut s, "SELECT a FROM tx")?
+    assert r3.rows() == 1 && row_str(r3, 0) == "1"
+    assert expect_error(mut s, "SELECT b FROM tx")
+    assert expect_error(mut s, "SELECT * FROM tx2")
+    // Persistence stores the altered schema and row data.
+    let _ = exec_script(mut s, "CREATE TABLE persist_t (a INTEGER, b INTEGER); INSERT INTO persist_t VALUES (1, 2), (3, 4); ALTER TABLE persist_t ADD COLUMN c INTEGER DEFAULT 7; ALTER TABLE persist_t RENAME COLUMN a TO a2; ALTER TABLE persist_t DROP COLUMN b;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/alter.dbld")?
+        let loaded = duckblood.persist.load_database("/alter.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let r4 = q(mut s2, "SELECT a2, c FROM persist_t ORDER BY a2")?
+        assert r4.rows() == 2 && row_str(r4, 0) == "1|7" && row_str(r4, 1) == "3|7"
+    }
+}
+
+test "ALTER TABLE ADD PRIMARY KEY UNIQUE and column UNIQUE" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dup (i INTEGER); INSERT INTO dup VALUES (1), (1);")?
+    assert expect_error(mut s, "ALTER TABLE dup ADD PRIMARY KEY (i)")
+    let _ = exec_script(mut s, "CREATE TABLE nul (i INTEGER); INSERT INTO nul VALUES (1), (NULL);")?
+    assert expect_error(mut s, "ALTER TABLE nul ADD PRIMARY KEY (i)")
+    let _ = exec_script(mut s, "CREATE TABLE dupu (i INTEGER); INSERT INTO dupu VALUES (5), (5);")?
+    assert expect_error(mut s, "ALTER TABLE dupu ADD UNIQUE (i)")
+    let _ = exec_script(mut s, "CREATE TABLE pkadd (i INTEGER, j INTEGER); INSERT INTO pkadd VALUES (1, 10), (2, 20); ALTER TABLE pkadd ADD PRIMARY KEY (i); ALTER TABLE pkadd ADD UNIQUE (j);")?
+    assert expect_error(mut s, "INSERT INTO pkadd VALUES (1, 30)")
+    assert expect_error(mut s, "INSERT INTO pkadd VALUES (NULL, 30)")
+    assert expect_error(mut s, "INSERT INTO pkadd VALUES (3, 10)")
+    let _ = exec_script(mut s, "INSERT INTO pkadd VALUES (3, 30);")?
+    assert expect_error(mut s, "ALTER TABLE pkadd ADD PRIMARY KEY (j)")
+    // ADD COLUMN ... UNIQUE allows multiple NULLs and rejects duplicate non-null values.
+    let _ = exec_script(mut s, "CREATE TABLE au (i INTEGER); INSERT INTO au VALUES (1); ALTER TABLE au ADD COLUMN code INTEGER UNIQUE; INSERT INTO au VALUES (2, NULL), (3, NULL), (4, 5);")?
+    assert expect_error(mut s, "INSERT INTO au VALUES (5, 5)")
+    let r = q(mut s, "SELECT COUNT(*) FROM au")?
+    assert r.rows() == 1 && row_str(r, 0) == "4"
+    let _ = exec_script(mut s, "CREATE TABLE au2 (i INTEGER); INSERT INTO au2 VALUES (1), (2);")?
+    assert expect_error(mut s, "ALTER TABLE au2 ADD COLUMN code INTEGER UNIQUE DEFAULT 7")
+}
+
+test "ALTER TABLE ALTER COLUMN nullability and TYPE USING" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE nn2 (i INTEGER, j INTEGER); INSERT INTO nn2 VALUES (1, 10), (2, NULL);")?
+    assert expect_error(mut s, "ALTER TABLE nn2 ALTER COLUMN j SET NOT NULL")
+    let _ = exec_script(mut s, "ALTER TABLE nn2 ALTER COLUMN i SET NOT NULL;")?
+    assert expect_error(mut s, "INSERT INTO nn2 VALUES (NULL, 30)")
+    let _ = exec_script(mut s, "ALTER TABLE nn2 ALTER COLUMN i DROP NOT NULL; INSERT INTO nn2 VALUES (NULL, 30);")?
+    let r1 = q(mut s, "SELECT COUNT(*) FROM nn2")?
+    assert r1.rows() == 1 && row_str(r1, 0) == "3"
+    let _ = exec_script(mut s, "CREATE TABLE pk2 (i INTEGER PRIMARY KEY, j INTEGER);")?
+    assert expect_error(mut s, "ALTER TABLE pk2 ALTER COLUMN i DROP NOT NULL")
+    // TYPE conversion without USING and with USING expressions.
+    let _ = exec_script(mut s, "CREATE TABLE at (id INTEGER, v VARCHAR); INSERT INTO at VALUES (1, '10'), (2, '20');")?
+    let _ = exec_script(mut s, "ALTER TABLE at ALTER COLUMN v TYPE INTEGER USING v::INTEGER;")?
+    let r2 = q(mut s, "SELECT id, v FROM at ORDER BY id")?
+    assert r2.rows() == 2 && row_str(r2, 0) == "1|10" && row_str(r2, 1) == "2|20"
+    let _ = exec_script(mut s, "ALTER TABLE at ALTER COLUMN id SET DATA TYPE VARCHAR USING 'x' || id::VARCHAR;")?
+    let r3 = q(mut s, "SELECT id, v FROM at ORDER BY id")?
+    assert r3.rows() == 2 && row_str(r3, 0) == "x1|10" && row_str(r3, 1) == "x2|20"
+    let _ = exec_script(mut s, "ALTER TABLE at ALTER v TYPE BIGINT;")?
+    let r4 = q(mut s, "SELECT SUM(v) FROM at")?
+    assert r4.rows() == 1 && row_str(r4, 0) == "30"
+    // Failed cast leaves the table untouched.
+    let _ = exec_script(mut s, "CREATE TABLE tf (a VARCHAR); INSERT INTO tf VALUES ('bad');")?
+    assert expect_error(mut s, "ALTER TABLE tf ALTER COLUMN a TYPE BIGINT")
+    let r5 = q(mut s, "SELECT a FROM tf")?
+    assert r5.rows() == 1 && row_str(r5, 0) == "bad"
+    // Column type change rebuilds indexes and keeps queries correct.
+    let _ = exec_script(mut s, "CREATE TABLE ix2 (a INTEGER); INSERT INTO ix2 VALUES (1), (2); CREATE INDEX ix2_idx ON ix2 (a); ALTER TABLE ix2 ALTER COLUMN a TYPE VARCHAR USING a::VARCHAR;")?
+    let r6 = q(mut s, "SELECT a FROM ix2 WHERE a = '2'")?
+    assert r6.rows() == 1 && row_str(r6, 0) == "2"
+}

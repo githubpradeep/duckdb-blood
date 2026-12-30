@@ -1,0 +1,2253 @@
+/// Arrow IPC file reader/writer for flat primitive columns.
+///
+/// Supports the Arrow IPC File format (`ARROW1` magic, FlatBuffers Message/Schema/RecordBatch/
+/// Footer metadata, 8-byte aligned metadata/body buffers, continuation-prefixed messages) for
+/// flat BOOLEAN, signed integer (INT8/16/32/64 read; INT64 written), DOUBLE and UTF-8 VARCHAR
+/// columns with null bitmaps. Nested/list/struct/dictionary/compressed columns are rejected with
+/// explicit errors rather than misread.
+namespace duckblood.arrow
+
+const FB_CAP: u64 = 262144u64
+
+pub struct ArrowTableData {
+    pub names: Vec<str>
+    pub types: Vec<duckblood.types.DataType>
+    pub rows: Vec<Vec<duckblood.types.Value>>
+}
+
+struct ArrowField {
+    name: str
+    ty: duckblood.types.DataType
+    kind: u8
+    bit_width: u64
+    is_signed: bool
+    precision: i16
+    children: Vec<ArrowField>
+    has_dict: bool
+    dict_id: i64
+    dict_index_width: u64
+    dict_index_signed: bool
+}
+
+struct ArrowNode {
+    length: u64
+    null_count: u64
+}
+
+struct ArrowBuffer {
+    offset: u64
+    length: u64
+}
+
+struct ArrowBlock {
+    offset: u64
+    metadata_length: u64
+    body_length: u64
+}
+
+// ---------- Minimal FlatBuffers builder (backwards, aligned like the reference builder) ----------
+
+struct FbBuilder {
+    buf: Vec<u8>
+    head: u64
+    minalign: u64
+}
+
+struct FbTable {
+    fields: Vec<u64>
+    num_fields: u64
+    start_offset: u64
+}
+
+fn fb_new() -> FbBuilder {
+    let buf: Vec<u8> = Vec.with_capacity_u8(FB_CAP)
+    buf.resize_u8(FB_CAP, 0u8)
+    FbBuilder { buf: buf, head: FB_CAP, minalign: 1u64 }
+}
+
+fn fb_used(b: FbBuilder) -> u64 {
+    b.buf.len() - b.head
+}
+
+fn fb_put_u16_at(mut b: FbBuilder, at: u64, v: u16) {
+    b.buf[at] = (v & 0xffu16).to_u8()
+    b.buf[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+fn fb_put_u32_at(mut b: FbBuilder, at: u64, v: u32) {
+    b.buf[at] = (v & 0xffu32).to_u8()
+    b.buf[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b.buf[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b.buf[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+fn fb_put_u64_at(mut b: FbBuilder, at: u64, v: u64) {
+    fb_put_u32_at(mut b, at, (v & 0xffffffffu64).to_u32())
+    fb_put_u32_at(mut b, at + 4u64, (v >> 32u64).to_u32())
+}
+
+fn fb_align(mut b: FbBuilder, align: u64, additional: u64) {
+    if align > b.minalign {
+        b.minalign = align
+    }
+    let pad = (align - ((fb_used(b) + additional) % align)) % align
+    b.head -= pad
+}
+
+fn fb_push_u8(mut b: FbBuilder, v: u8) -> u64 {
+    fb_align(mut b, 1u64, 0u64)
+    b.head -= 1u64
+    b.buf[b.head] = v
+    fb_used(b)
+}
+
+fn fb_push_u16(mut b: FbBuilder, v: u16) -> u64 {
+    fb_align(mut b, 2u64, 0u64)
+    b.head -= 2u64
+    fb_put_u16_at(mut b, b.head, v)
+    fb_used(b)
+}
+
+fn fb_push_i16(mut b: FbBuilder, v: i16) -> u64 {
+    fb_push_u16(mut b, v.to_u16())
+}
+
+fn fb_push_u32(mut b: FbBuilder, v: u32) -> u64 {
+    fb_align(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    fb_put_u32_at(mut b, b.head, v)
+    fb_used(b)
+}
+
+fn fb_push_i32(mut b: FbBuilder, v: i32) -> u64 {
+    fb_push_u32(mut b, v.to_u32())
+}
+
+fn fb_push_i64(mut b: FbBuilder, v: i64) -> u64 {
+    fb_align(mut b, 8u64, 0u64)
+    b.head -= 8u64
+    fb_put_u64_at(mut b, b.head, v.to_u64())
+    fb_used(b)
+}
+
+fn fb_push_offset(mut b: FbBuilder, target: u64) -> u64 {
+    fb_align(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    let slot_offset = fb_used(b)
+    let rel = slot_offset - target
+    fb_put_u32_at(mut b, b.head, rel.to_u32())
+    slot_offset
+}
+
+fn fb_create_string(mut b: FbBuilder, s: str) -> u64 {
+    let n = s.len()
+    fb_align(mut b, 4u64, n + 1u64)
+    b.head -= n + 1u64
+    let start = b.head
+    for i in 0..n {
+        b.buf[start + i] = s.byte(i)
+    }
+    b.buf[start + n] = 0u8
+    fb_push_u32(mut b, n.to_u32())
+}
+
+fn fb_create_offset_vector(mut b: FbBuilder, items: Vec<u64>) -> u64 {
+    let n = items.len()
+    fb_align(mut b, 4u64, 4u64 + 4u64 * n)
+    b.head -= 4u64 * n
+    let slots_head = b.head
+    for i in 0..n {
+        let slot_index = slots_head + 4u64 * i
+        let slot_offset = b.buf.len() - slot_index
+        let rel = slot_offset - items[i]
+        fb_put_u32_at(mut b, slot_index, rel.to_u32())
+    }
+    b.head -= 4u64
+    fb_put_u32_at(mut b, b.head, n.to_u32())
+    fb_used(b)
+}
+
+fn fb_begin_struct_vector(mut b: FbBuilder, elem_size: u64, elem_align: u64, count: u64) -> u64 {
+    fb_align(mut b, elem_align, elem_size * count)
+    b.head -= elem_size * count
+    b.head
+}
+
+fn fb_finish_struct_vector(mut b: FbBuilder, count: u64) -> u64 {
+    b.head -= 4u64
+    fb_put_u32_at(mut b, b.head, count.to_u32())
+    fb_used(b)
+}
+
+fn fb_start_table(b: FbBuilder, num_fields: u64) -> FbTable {
+    let fields: Vec<u64> = []
+    for _ in 0..num_fields {
+        fields.push(0u64)
+    }
+    FbTable { fields: fields, num_fields: num_fields, start_offset: fb_used(b) }
+}
+
+fn fb_table_u8(mut b: FbBuilder, mut t: FbTable, field: u64, v: u8) {
+    t.fields[field] = fb_push_u8(mut b, v)
+}
+
+fn fb_table_i16(mut b: FbBuilder, mut t: FbTable, field: u64, v: i16) {
+    t.fields[field] = fb_push_i16(mut b, v)
+}
+
+fn fb_table_i32(mut b: FbBuilder, mut t: FbTable, field: u64, v: i32) {
+    t.fields[field] = fb_push_i32(mut b, v)
+}
+
+fn fb_table_i64(mut b: FbBuilder, mut t: FbTable, field: u64, v: i64) {
+    t.fields[field] = fb_push_i64(mut b, v)
+}
+
+fn fb_table_offset(mut b: FbBuilder, mut t: FbTable, field: u64, target: u64) {
+    t.fields[field] = fb_push_offset(mut b, target)
+}
+
+fn fb_end_table(mut b: FbBuilder, t: FbTable) -> u64 {
+    fb_align(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    let table_start_index = b.head
+    let table_start_offset = fb_used(b)
+    fb_put_u32_at(mut b, table_start_index, 0u32)
+    let object_size = table_start_offset - t.start_offset
+    let vtable_size = 4u64 + 2u64 * t.num_fields
+    fb_align(mut b, 2u64, vtable_size)
+    b.head -= vtable_size
+    let vtable_index = b.head
+    let vtable_offset = fb_used(b)
+    fb_put_u16_at(mut b, vtable_index, vtable_size.to_u16())
+    fb_put_u16_at(mut b, vtable_index + 2u64, object_size.to_u16())
+    for i in 0..t.num_fields {
+        let foff = t.fields[i]
+        let voff = if foff == 0u64 { 0u64 } else { table_start_offset - foff }
+        fb_put_u16_at(mut b, vtable_index + 4u64 + 2u64 * i, voff.to_u16())
+    }
+    let soffset = vtable_offset - table_start_offset
+    fb_put_u32_at(mut b, table_start_index, soffset.to_u32())
+    table_start_offset
+}
+
+fn fb_finish(mut b: FbBuilder, root: u64) -> Vec<u8> {
+    let align = if b.minalign < 8u64 { 8u64 } else { b.minalign }
+    fb_align(mut b, align, 4u64)
+    b.head -= 4u64
+    let slot_offset = fb_used(b)
+    let rel = slot_offset - root
+    fb_put_u32_at(mut b, b.head, rel.to_u32())
+    let n = b.buf.len() - b.head
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    out.push_bytes(b.buf[b.head..b.buf.len()])
+    out
+}
+
+// ---------- Arrow FlatBuffers schema writers ----------
+
+fn fb_build_type_table(mut b: FbBuilder, f: ArrowField) -> u64 {
+    if f.kind == 2u8 {
+        let t = fb_start_table(b, 2u64)
+        fb_table_i32(mut b, mut t, 0u64, f.bit_width.to_i32())
+        if f.is_signed {
+            fb_table_u8(mut b, mut t, 1u64, 1u8)
+        }
+        fb_end_table(mut b, t)
+    } else if f.kind == 3u8 {
+        let t = fb_start_table(b, 1u64)
+        if f.precision != 0i16 {
+            fb_table_i16(mut b, mut t, 0u64, f.precision)
+        }
+        fb_end_table(mut b, t)
+    } else if f.kind == 8u8 {
+        let t = fb_start_table(b, 1u64)
+        fb_table_i16(mut b, mut t, 0u64, f.precision)
+        fb_end_table(mut b, t)
+    } else if f.kind == 9u8 {
+        let t = fb_start_table(b, 2u64)
+        fb_table_i16(mut b, mut t, 0u64, f.precision)
+        fb_table_i32(mut b, mut t, 1u64, f.bit_width.to_i32())
+        fb_end_table(mut b, t)
+    } else if f.kind == 10u8 {
+        if f.ty == .TimestampTz {
+            let tz_off = fb_create_string(mut b, "UTC")
+            let t = fb_start_table(b, 2u64)
+            fb_table_i16(mut b, mut t, 0u64, f.precision)
+            fb_table_offset(mut b, mut t, 1u64, tz_off)
+            fb_end_table(mut b, t)
+        } else {
+            let t = fb_start_table(b, 2u64)
+            fb_table_i16(mut b, mut t, 0u64, f.precision)
+            fb_end_table(mut b, t)
+        }
+    } else if f.kind == 11u8 {
+        let t = fb_start_table(b, 1u64)
+        fb_table_i16(mut b, mut t, 0u64, 2i16)
+        fb_end_table(mut b, t)
+    } else if f.kind == 7u8 {
+        let p = duckblood.types.decimal_precision(f.ty)
+        let sc = duckblood.types.decimal_scale(f.ty)
+        let t = fb_start_table(b, 3u64)
+        fb_table_i32(mut b, mut t, 0u64, p.to_i32())
+        fb_table_i32(mut b, mut t, 1u64, sc.to_i32())
+        fb_table_i32(mut b, mut t, 2u64, f.bit_width.to_i32())
+        fb_end_table(mut b, t)
+    } else {
+        let t = fb_start_table(b, 0u64)
+        fb_end_table(mut b, t)
+    }
+}
+
+fn fb_build_dictionary_encoding_table(mut b: FbBuilder, f: ArrowField) -> u64 {
+    let idx = fb_start_table(b, 2u64)
+    fb_table_i32(mut b, mut idx, 0u64, f.dict_index_width.to_i32())
+    if f.dict_index_signed {
+        fb_table_u8(mut b, mut idx, 1u64, 1u8)
+    }
+    let idx_off = fb_end_table(mut b, idx)
+    let dt = fb_start_table(b, 4u64)
+    if f.dict_id != 0i64 {
+        fb_table_i64(mut b, mut dt, 0u64, f.dict_id)
+    }
+    fb_table_offset(mut b, mut dt, 1u64, idx_off)
+    fb_end_table(mut b, dt)
+}
+
+fn fb_build_field(mut b: FbBuilder, f: ArrowField) -> u64 {
+    let name_off = fb_create_string(mut b, f.name.clone())
+    let type_off = fb_build_type_table(mut b, f)
+    let child_offs: Vec<u64> = []
+    for i in 0..f.children.len() {
+        child_offs.push(fb_build_field(mut b, f.children[i].clone()))
+    }
+    let children_vec: Option<u64> = if child_offs.len() > 0u64 {
+        .Some(fb_create_offset_vector(mut b, child_offs))
+    } else {
+        .None
+    }
+    let dict_off: Option<u64> = if f.has_dict {
+        .Some(fb_build_dictionary_encoding_table(mut b, f))
+    } else {
+        .None
+    }
+    let t = fb_start_table(b, 7u64)
+    fb_table_offset(mut b, mut t, 0u64, name_off)
+    fb_table_u8(mut b, mut t, 1u64, 1u8)
+    fb_table_u8(mut b, mut t, 2u64, f.kind)
+    fb_table_offset(mut b, mut t, 3u64, type_off)
+    match dict_off {
+        .Some(v) => fb_table_offset(mut b, mut t, 4u64, v),
+        .None => (),
+    }
+    match children_vec {
+        .Some(v) => fb_table_offset(mut b, mut t, 5u64, v),
+        .None => (),
+    }
+    fb_end_table(mut b, t)
+}
+
+fn fb_build_schema(mut b: FbBuilder, fields: Vec<ArrowField>) -> u64 {
+    let field_offs: Vec<u64> = []
+    for i in 0..fields.len() {
+        field_offs.push(fb_build_field(mut b, fields[i].clone()))
+    }
+    let fields_vec = fb_create_offset_vector(mut b, field_offs)
+    let t = fb_start_table(b, 4u64)
+    fb_table_offset(mut b, mut t, 1u64, fields_vec)
+    fb_end_table(mut b, t)
+}
+
+fn fb_build_schema_message(fields: Vec<ArrowField>) -> Vec<u8> {
+    let b = fb_new()
+    let schema_off = fb_build_schema(mut b, fields)
+    let t = fb_start_table(b, 5u64)
+    fb_table_i16(mut b, mut t, 0u64, 4i16)
+    fb_table_u8(mut b, mut t, 1u64, 1u8)
+    fb_table_offset(mut b, mut t, 2u64, schema_off)
+    let root = fb_end_table(mut b, t)
+    fb_finish(mut b, root)
+}
+
+fn fb_build_body_compression(mut b: FbBuilder) -> u64 {
+    let t = fb_start_table(b, 2u64)
+    fb_table_u8(mut b, mut t, 0u64, 1u8)
+    fb_end_table(mut b, t)
+}
+
+fn fb_build_record_batch_message(mut body_len: u64, nodes: Vec<ArrowNode>, buffers: Vec<ArrowBuffer>, row_count: u64, compress: bool) -> Vec<u8> {
+    let b = fb_new()
+    let comp_off: Option<u64> = if compress { .Some(fb_build_body_compression(mut b)) } else { .None }
+    let node_start = fb_begin_struct_vector(mut b, 16u64, 8u64, nodes.len())
+    for i in 0..nodes.len() {
+        let at = node_start + 16u64 * i
+        fb_put_u64_at(mut b, at, nodes[i].length)
+        fb_put_u64_at(mut b, at + 8u64, nodes[i].null_count)
+    }
+    let nodes_vec = fb_finish_struct_vector(mut b, nodes.len())
+    let buf_start = fb_begin_struct_vector(mut b, 16u64, 8u64, buffers.len())
+    for i in 0..buffers.len() {
+        let at = buf_start + 16u64 * i
+        fb_put_u64_at(mut b, at, buffers[i].offset)
+        fb_put_u64_at(mut b, at + 8u64, buffers[i].length)
+    }
+    let buffers_vec = fb_finish_struct_vector(mut b, buffers.len())
+    let rb = fb_start_table(b, 5u64)
+    fb_table_i64(mut b, mut rb, 0u64, row_count.to_i64())
+    fb_table_offset(mut b, mut rb, 1u64, nodes_vec)
+    fb_table_offset(mut b, mut rb, 2u64, buffers_vec)
+    match comp_off {
+        .Some(v) => fb_table_offset(mut b, mut rb, 3u64, v),
+        .None => (),
+    }
+    let rb_off = fb_end_table(mut b, rb)
+    let t = fb_start_table(b, 5u64)
+    fb_table_i16(mut b, mut t, 0u64, 4i16)
+    fb_table_u8(mut b, mut t, 1u64, 3u8)
+    fb_table_offset(mut b, mut t, 2u64, rb_off)
+    fb_table_i64(mut b, mut t, 3u64, body_len.to_i64())
+    let root = fb_end_table(mut b, t)
+    fb_finish(mut b, root)
+}
+
+fn fb_build_dictionary_message(dict_id: i64, nodes: Vec<ArrowNode>, buffers: Vec<ArrowBuffer>, row_count: u64, body_len: u64, compress: bool) -> Vec<u8> {
+    let b = fb_new()
+    let comp_off: Option<u64> = if compress { .Some(fb_build_body_compression(mut b)) } else { .None }
+    let node_start = fb_begin_struct_vector(mut b, 16u64, 8u64, nodes.len())
+    for i in 0..nodes.len() {
+        let at = node_start + 16u64 * i
+        fb_put_u64_at(mut b, at, nodes[i].length)
+        fb_put_u64_at(mut b, at + 8u64, nodes[i].null_count)
+    }
+    let nodes_vec = fb_finish_struct_vector(mut b, nodes.len())
+    let buf_start = fb_begin_struct_vector(mut b, 16u64, 8u64, buffers.len())
+    for i in 0..buffers.len() {
+        let at = buf_start + 16u64 * i
+        fb_put_u64_at(mut b, at, buffers[i].offset)
+        fb_put_u64_at(mut b, at + 8u64, buffers[i].length)
+    }
+    let buffers_vec = fb_finish_struct_vector(mut b, buffers.len())
+    let rb = fb_start_table(b, 5u64)
+    fb_table_i64(mut b, mut rb, 0u64, row_count.to_i64())
+    fb_table_offset(mut b, mut rb, 1u64, nodes_vec)
+    fb_table_offset(mut b, mut rb, 2u64, buffers_vec)
+    match comp_off {
+        .Some(v) => fb_table_offset(mut b, mut rb, 3u64, v),
+        .None => (),
+    }
+    let rb_off = fb_end_table(mut b, rb)
+    let db = fb_start_table(b, 3u64)
+    fb_table_i64(mut b, mut db, 0u64, dict_id)
+    fb_table_offset(mut b, mut db, 1u64, rb_off)
+    let db_off = fb_end_table(mut b, db)
+    let t = fb_start_table(b, 5u64)
+    fb_table_i16(mut b, mut t, 0u64, 4i16)
+    fb_table_u8(mut b, mut t, 1u64, 2u8)
+    fb_table_offset(mut b, mut t, 2u64, db_off)
+    fb_table_i64(mut b, mut t, 3u64, body_len.to_i64())
+    let root = fb_end_table(mut b, t)
+    fb_finish(mut b, root)
+}
+
+fn fb_build_block_vector(mut b: FbBuilder, blocks: Vec<ArrowBlock>) -> u64 {
+    let start = fb_begin_struct_vector(mut b, 24u64, 8u64, blocks.len())
+    for i in 0..blocks.len() {
+        let at = start + 24u64 * i
+        fb_put_u64_at(mut b, at, blocks[i].offset)
+        fb_put_u32_at(mut b, at + 8u64, blocks[i].metadata_length.to_u32())
+        fb_put_u64_at(mut b, at + 16u64, blocks[i].body_length)
+    }
+    fb_finish_struct_vector(mut b, blocks.len())
+}
+
+fn fb_build_footer(fields: Vec<ArrowField>, dict_blocks: Vec<ArrowBlock>, blocks: Vec<ArrowBlock>) -> Vec<u8> {
+    let b = fb_new()
+    let schema_off = fb_build_schema(mut b, fields)
+    let dict_vec = fb_build_block_vector(mut b, dict_blocks)
+    let blocks_vec = fb_build_block_vector(mut b, blocks)
+    let t = fb_start_table(b, 5u64)
+    fb_table_i16(mut b, mut t, 0u64, 4i16)
+    fb_table_offset(mut b, mut t, 1u64, schema_off)
+    fb_table_offset(mut b, mut t, 2u64, dict_vec)
+    fb_table_offset(mut b, mut t, 3u64, blocks_vec)
+    let root = fb_end_table(mut b, t)
+    fb_finish(mut b, root)
+}
+
+// ---------- Arrow IPC writer ----------
+
+fn ar_push_ascii(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        out.push_byte(s.byte(i))
+    }
+}
+
+fn ar_pad_to_8(mut body: std.bytes.Bytes) {
+    while (body.len() % 8u64) != 0u64 {
+        body.push_byte(0u8)
+    }
+}
+
+fn ar_push_buffer(mut body: std.bytes.Bytes, mut buffers: Vec<ArrowBuffer>, bytes: std.bytes.Bytes, compress: bool) {
+    ar_pad_to_8(mut body)
+    let off = body.len()
+    let raw_len = bytes.len()
+    if compress && raw_len > 0u64 {
+        let compressed = std.compress.zstd.compress(bytes.view_of())
+        let payload = std.bytes.Bytes.with_capacity(8u64 + compressed.len())
+        payload.push_u64_le(raw_len)
+        payload.push_bytes(compressed.view_of())
+        body.push_bytes(payload.view_of())
+        buffers.push(ArrowBuffer { offset: off, length: payload.len() })
+    } else {
+        body.push_bytes(bytes.view_of())
+        buffers.push(ArrowBuffer { offset: off, length: raw_len })
+    }
+}
+
+fn ar_append_validity_vals(mut body: std.bytes.Bytes, mut buffers: Vec<ArrowBuffer>, vals: Vec<duckblood.types.Value>, null_count: u64, compress: bool) {
+    if null_count == 0u64 {
+        let empty = std.bytes.Bytes.with_capacity(0u64)
+        ar_push_buffer(mut body, mut buffers, empty, compress)
+        return
+    }
+    let n = vals.len()
+    let nbytes = (n + 7u64) / 8u64
+    let bits: Vec<u8> = Vec.with_capacity_u8(nbytes)
+    bits.resize_u8(nbytes, 0u8)
+    for r in 0..n {
+        if !vals[r].is_null() {
+            let byte_idx = r / 8u64
+            let bit_idx = (r % 8u64).to_u32()
+            bits[byte_idx] = bits[byte_idx] | ((1u32 << bit_idx).to_u8())
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(nbytes)
+    b.push_bytes(bits.view_of())
+    ar_push_buffer(mut body, mut buffers, b, compress)
+}
+
+fn ar_infer_value_type(vals: Vec<duckblood.types.Value>) -> duckblood.types.DataType {
+    let saw_bool = false
+    let saw_int = false
+    let saw_double = false
+    let saw_text = false
+    let saw_list = false
+    let saw_struct = false
+    let saw_map = false
+    let saw_date = false
+    let saw_timestamp = false
+    let saw_time = false
+    let saw_uint = false
+    let saw_interval = false
+    let saw_decimal = false
+    let saw_huge = false
+    let saw_uhuge = false
+    let saw_tz = false
+    for i in 0..vals.len() {
+        match vals[i] {
+            .Null => (),
+            .Bool(_) => saw_bool = true,
+            .Int(_) => saw_int = true,
+            .UInt(_) => saw_uint = true,
+            .Float(_) => saw_double = true,
+            .Text(_) => saw_text = true,
+            .Date(_) => saw_date = true,
+            .Timestamp(_) => saw_timestamp = true,
+            .TimestampTz(_) => saw_tz = true,
+            .Time(_) => saw_time = true,
+            .Interval(_, _, _) => saw_interval = true,
+            .Decimal(_, _, _, _) => saw_decimal = true,
+            .HugeInt(_, _, _) => saw_huge = true,
+            .UHugeInt(_, _) => saw_uhuge = true,
+            .List(_) => saw_list = true,
+            .Struct(_) => saw_struct = true,
+            .Map(_) => saw_map = true,
+        }
+    }
+    if saw_map {
+        .Map
+    } else if saw_interval {
+        .Interval
+    } else if saw_decimal {
+        .Decimal(38, 0)
+    } else if saw_huge {
+        .HugeInt
+    } else if saw_uhuge {
+        .UHugeInt
+    } else if saw_date && !saw_timestamp && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_list && !saw_struct {
+        .Date
+    } else if saw_tz {
+        .TimestampTz
+    } else if saw_timestamp && !saw_date && !saw_time && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_list && !saw_struct {
+        .Timestamp
+    } else if saw_time && !saw_date && !saw_timestamp && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_list && !saw_struct {
+        .Time
+    } else if saw_uint && !saw_date && !saw_timestamp && !saw_time && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_list && !saw_struct {
+        .UInt64
+    } else if saw_list && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_struct {
+        .List
+    } else if saw_struct && !saw_bool && !saw_int && !saw_double && !saw_text && !saw_list {
+        .Struct
+    } else if saw_bool && !saw_int && !saw_double && !saw_text && !saw_list && !saw_struct {
+        .Boolean
+    } else if (saw_int || saw_double) && !saw_bool && !saw_text && !saw_list && !saw_struct {
+        if saw_double { .Double } else { .Integer }
+    } else {
+        .Varchar
+    }
+}
+
+fn ar_flatten_lists(vals: Vec<duckblood.types.Value>) -> Vec<duckblood.types.Value> {
+    let out: Vec<duckblood.types.Value> = []
+    for i in 0..vals.len() {
+        match vals[i] {
+            .List(items) => {
+                for j in 0..items.len() {
+                    out.push(items[j].clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn ar_twos_lo(lo: u64) -> u64 {
+    if lo == 0u64 { 0u64 } else { 18446744073709551615u64 - lo + 1u64 }
+}
+
+fn ar_twos_hi(hi: u64, lo: u64) -> u64 {
+    if lo == 0u64 { 18446744073709551615u64 - hi + 1u64 } else { 18446744073709551615u64 - hi }
+}
+
+fn ar_push_decimal128(mut buf: std.bytes.Bytes, neg: bool, hi: u64, lo: u64) {
+    if neg && (hi != 0u64 || lo != 0u64) {
+        buf.push_u64_le(ar_twos_lo(lo))
+        buf.push_u64_le(ar_twos_hi(hi, lo))
+    } else {
+        buf.push_u64_le(lo)
+        buf.push_u64_le(hi)
+    }
+}
+
+fn ar_build_field(name: str, ty: duckblood.types.DataType, vals: Vec<duckblood.types.Value>) -> ArrowField fails { duckblood.types.SqlError } {
+    let fty = if ty == .Any { ar_infer_value_type(vals) } else { ty }
+    if fty == .Map {
+        fail duckblood.types.SqlError { message: "Arrow IPC writer does not support MAP columns (use a LIST/STRUCT or another flat projection)" }
+    }
+    if fty == .Interval {
+        let empty: Vec<ArrowField> = []
+        return ArrowField { name: name.clone(), ty: .Interval, kind: 11u8, bit_width: 128u64, is_signed: true, precision: 2i16, children: empty, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+    }
+    if duckblood.types.is_decimal_type(fty) || fty == .HugeInt || fty == .UHugeInt {
+        let empty: Vec<ArrowField> = []
+        if fty == .HugeInt || fty == .UHugeInt {
+            let huge_ty = duckblood.types.DataType.Decimal(39, 0)
+            return ArrowField { name: name.clone(), ty: huge_ty, kind: 7u8, bit_width: 256u64, is_signed: true, precision: 39i16, children: empty, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+        }
+        let p = duckblood.types.decimal_precision(fty)
+        if p > 39i64 {
+            fail duckblood.types.SqlError { message: "Arrow IPC decimal writer supports precision up to 39" }
+        }
+        let bw: u64 = if p <= 38i64 { 128u64 } else { 256u64 }
+        return ArrowField { name: name.clone(), ty: fty, kind: 7u8, bit_width: bw, is_signed: true, precision: p.to_i16(), children: empty, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+    }
+    if fty == .Boolean || fty == .Integer || fty == .UInt8 || fty == .UInt16 || fty == .UInt32 || fty == .UInt64 || fty == .Double || fty == .Varchar || fty == .Date || fty == .Timestamp || fty == .TimestampTz || fty == .Time {
+        let kind: u8 = if fty == .Boolean { 6u8 } else if fty == .Integer || fty == .UInt8 || fty == .UInt16 || fty == .UInt32 || fty == .UInt64 { 2u8 } else if fty == .Double { 3u8 } else if fty == .Date { 8u8 } else if fty == .Time { 9u8 } else if fty == .Timestamp || fty == .TimestampTz { 10u8 } else { 5u8 }
+        let bw: u64 = if fty == .Integer || fty == .Double || fty == .Timestamp || fty == .TimestampTz || fty == .Time { 64u64 } else if fty == .Date { 32u64 } else if fty == .Boolean { 1u64 } else if fty == .UInt8 { 8u64 } else if fty == .UInt16 { 16u64 } else if fty == .UInt32 { 32u64 } else if fty == .UInt64 { 64u64 } else { 0u64 }
+        let prec: i16 = if fty == .Double || fty == .Timestamp || fty == .TimestampTz || fty == .Time { 2i16 } else { 0i16 }
+        let empty: Vec<ArrowField> = []
+        let is_signed = fty == .Integer
+        return ArrowField { name: name.clone(), ty: fty, kind: kind, bit_width: bw, is_signed: is_signed, precision: prec, children: empty, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+    }
+    if duckblood.types.is_list_type(fty) {
+        let flat = if fty == .List { ar_flatten_lists(vals) } else { [] }
+        let child_ty: duckblood.types.DataType = if fty == .List {
+            ar_infer_value_type(flat)
+        } else {
+            match duckblood.types.list_element(fty) {
+                .Some(t) => t,
+                .None => .Varchar,
+            }
+        }
+        let child = ar_build_field("item", child_ty, flat)?.clone()
+        let children: Vec<ArrowField> = [child]
+        return ArrowField { name: name.clone(), ty: fty, kind: 12u8, bit_width: 0u64, is_signed: false, precision: 0i16, children: children, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+    }
+    if fty == .Struct {
+        let names: Vec<str> = []
+        for i in 0..vals.len() {
+            match vals[i] {
+                .Struct(fields) => {
+                    for j in 0..fields.len() {
+                        let key = fields[j].0.clone()
+                        if !names.contains(key.clone()) {
+                            names.push(key)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let children: Vec<ArrowField> = []
+        for ni in 0..names.len() {
+            let child_name = names[ni].clone()
+            let child_vals: Vec<duckblood.types.Value> = []
+            for i in 0..vals.len() {
+                let found: duckblood.types.Value = try_match_struct_field(vals[i], child_name)
+                child_vals.push(found)
+            }
+            let inferred = ar_infer_value_type(child_vals)
+            let child = ar_build_field(child_name.clone(), inferred, child_vals)?.clone()
+            children.push(child)
+        }
+        return ArrowField { name: name.clone(), ty: .Struct, kind: 13u8, bit_width: 0u64, is_signed: false, precision: 0i16, children: children, has_dict: false, dict_id: 0i64, dict_index_width: 0u64, dict_index_signed: false }
+    }
+    fail duckblood.types.SqlError { message: "Arrow IPC writer does not support column type ${fty.sql_name()}" }
+}
+
+fn try_match_struct_field(v: duckblood.types.Value, name: str) -> duckblood.types.Value {
+    match v {
+        .Struct(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].0 == name {
+                    return fields[i].1.clone()
+                }
+            }
+            duckblood.types.Value.Null
+        },
+        _ => duckblood.types.Value.Null,
+    }
+}
+
+struct ArrowOutDictionary {
+    id: i64
+    name: str
+    values: Vec<duckblood.types.Value>
+}
+
+fn ar_find_dictionary(dicts: Vec<ArrowOutDictionary>, id: i64) -> Vec<duckblood.types.Value> fails { duckblood.types.SqlError } {
+    for i in 0..dicts.len() {
+        if dicts[i].id == id {
+            return dicts[i].values.clone()
+        }
+    }
+    fail duckblood.types.SqlError { message: "internal: Arrow dictionary id $id missing during write" }
+}
+
+fn ar_dictionary_index(dvals: Vec<duckblood.types.Value>, text: str) -> i64 {
+    for i in 0..dvals.len() {
+        match dvals[i] {
+            .Text(s) => if s == text {
+                return i.to_i64()
+            } else {
+                ()
+            },
+            _ => (),
+        }
+    }
+    -1i64
+}
+
+fn ar_write_array(mut body: std.bytes.Bytes, mut buffers: Vec<ArrowBuffer>, mut nodes: Vec<ArrowNode>, field: ArrowField, vals: Vec<duckblood.types.Value>, out_dicts: Vec<ArrowOutDictionary>, compress: bool) fails { duckblood.types.SqlError } {
+    let n = vals.len()
+    let null_count: u64 = 0u64
+    for i in 0..n {
+        if vals[i].is_null() {
+            null_count += 1u64
+        }
+    }
+    nodes.push(ArrowNode { length: n, null_count: null_count })
+    ar_append_validity_vals(mut body, mut buffers, vals, null_count, compress)
+    if field.has_dict {
+        let dvals = ar_find_dictionary(out_dicts, field.dict_id)?
+        let buf = std.bytes.Bytes.with_capacity(n * 4u64)
+        for i in 0..n {
+            let idx = match vals[i] {
+                .Text(s) => ar_dictionary_index(dvals, s),
+                _ => -1i64,
+            }
+            if idx < 0i64 {
+                if vals[i].is_null() {
+                    buf.push_u32_le(0u32)
+                } else {
+                    fail duckblood.types.SqlError { message: "internal: Arrow dictionary value missing during write" }
+                }
+            } else {
+                buf.push_u32_le(idx.to_u32())
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 2u8 {
+        if field.is_signed {
+            let buf = std.bytes.Bytes.with_capacity(n * 8u64)
+            for i in 0..n {
+                match vals[i] {
+                    .Int(v) => buf.push_u64_le(v.to_u64()),
+                    _ => buf.push_u64_le(0u64),
+                }
+            }
+            ar_push_buffer(mut body, mut buffers, buf, compress)
+        } else {
+            let width = field.bit_width / 8u64
+            let buf = std.bytes.Bytes.with_capacity(n * width)
+            for i in 0..n {
+                let u: u64 = match vals[i] {
+                    .UInt(v) => v,
+                    _ => 0u64,
+                }
+                if width == 8u64 {
+                    buf.push_u64_le(u)
+                } else if width == 4u64 {
+                    buf.push_u32_le(u.to_u32())
+                } else if width == 2u64 {
+                    buf.push_byte((u & 0xffu64).to_u8())
+                    buf.push_byte(((u >> 8u64) & 0xffu64).to_u8())
+                } else {
+                    buf.push_byte((u & 0xffu64).to_u8())
+                }
+            }
+            ar_push_buffer(mut body, mut buffers, buf, compress)
+        }
+    } else if field.kind == 11u8 {
+        let buf = std.bytes.Bytes.with_capacity(n * 16u64)
+        for i in 0..n {
+            match vals[i] {
+                .Interval(months, days, micros) => {
+                    if micros > 9223372036854775i64 || micros < -9223372036854775i64 {
+                        fail duckblood.types.SqlError { message: "INTERVAL nanoseconds overflow Arrow month_day_nano" }
+                    }
+                    buf.push_u32_le(months.to_i32().to_u32())
+                    buf.push_u32_le(days.to_i32().to_u32())
+                    buf.push_u64_le((micros * 1000i64).to_u64())
+                },
+                _ => {
+                    for _ in 0..16u64 { buf.push_byte(0u8) }
+                },
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 7u8 {
+        let width = field.bit_width / 8u64
+        if width != 16u64 && width != 32u64 {
+            fail duckblood.types.SqlError { message: "Arrow IPC writer only supports 128-bit and 256-bit decimals" }
+        }
+        let buf = std.bytes.Bytes.with_capacity(n * width)
+        for i in 0..n {
+            if vals[i].is_null() {
+                for _ in 0..width { buf.push_byte(0u8) }
+            } else if width == 16u64 {
+                match vals[i] {
+                    .Decimal(neg, hi, lo, _) => ar_push_decimal128(mut buf, neg, hi, lo),
+                    .HugeInt(neg, hi, lo) => ar_push_decimal128(mut buf, neg, hi, lo),
+                    .UHugeInt(hi, lo) => ar_push_decimal128(mut buf, false, hi, lo),
+                    _ => fail duckblood.types.SqlError { message: "Arrow IPC decimal writer requires DECIMAL values" },
+                }
+            } else {
+                match vals[i] {
+                    .Decimal(neg, hi, lo, _) => {
+                        ar_push_decimal128(mut buf, neg, hi, lo)
+                        for _ in 0..16u64 { buf.push_byte(if neg { 255u8 } else { 0u8 }) }
+                    },
+                    .HugeInt(neg, hi, lo) => {
+                        ar_push_decimal128(mut buf, neg, hi, lo)
+                        for _ in 0..16u64 { buf.push_byte(if neg { 255u8 } else { 0u8 }) }
+                    },
+                    .UHugeInt(hi, lo) => {
+                        ar_push_decimal128(mut buf, false, hi, lo)
+                        for _ in 0..16u64 { buf.push_byte(0u8) }
+                    },
+                    _ => fail duckblood.types.SqlError { message: "Arrow IPC decimal256 writer requires DECIMAL/HUGEINT values" },
+                }
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 9u8 {
+        let buf = std.bytes.Bytes.with_capacity(n * 8u64)
+        for i in 0..n {
+            match vals[i] {
+                .Time(us) => buf.push_u64_le(us.to_u64()),
+                _ => buf.push_u64_le(0u64),
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 3u8 {
+        let buf = std.bytes.Bytes.with_capacity(n * 8u64)
+        for i in 0..n {
+            match vals[i] {
+                .Float(v) => buf.push_u64_le(v.to_bits()),
+                _ => buf.push_u64_le(0u64),
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 6u8 {
+        let nbytes = (n + 7u64) / 8u64
+        let bits: Vec<u8> = Vec.with_capacity_u8(nbytes)
+        bits.resize_u8(nbytes, 0u8)
+        for i in 0..n {
+            match vals[i] {
+                .Bool(b) => if b {
+                    let byte_idx = i / 8u64
+                    let bit_idx = (i % 8u64).to_u32()
+                    bits[byte_idx] = bits[byte_idx] | ((1u32 << bit_idx).to_u8())
+                } else {
+                    ()
+                },
+                _ => (),
+            }
+        }
+        let buf = std.bytes.Bytes.with_capacity(nbytes)
+        buf.push_bytes(bits.view_of())
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 5u8 {
+        let offsets = std.bytes.Bytes.with_capacity((n + 1u64) * 4u64)
+        let data = std.bytes.Bytes.with_capacity(64u64)
+        let cur: u64 = 0u64
+        offsets.push_u32_le(0u32)
+        for i in 0..n {
+            match vals[i] {
+                .Text(s) => {
+                    for k in 0..s.len() {
+                        data.push_byte(s.byte(k))
+                    }
+                    cur += s.len()
+                },
+                _ => (),
+            }
+            offsets.push_u32_le(cur.to_u32())
+        }
+        ar_push_buffer(mut body, mut buffers, offsets, compress)
+        ar_push_buffer(mut body, mut buffers, data, compress)
+    } else if field.kind == 8u8 {
+        let buf = std.bytes.Bytes.with_capacity(n * 4u64)
+        for i in 0..n {
+            match vals[i] {
+                .Date(d) => {
+                    if d < -2147483648i64 || d > 2147483647i64 {
+                        fail duckblood.types.SqlError { message: "DATE value out of range for Arrow date32" }
+                    }
+                    buf.push_u32_le(d.to_i32().to_u32())
+                },
+                _ => buf.push_u32_le(0u32),
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 10u8 {
+        let buf = std.bytes.Bytes.with_capacity(n * 8u64)
+        for i in 0..n {
+            match vals[i] {
+                .Timestamp(us) => buf.push_u64_le(us.to_u64()),
+                .TimestampTz(us) => buf.push_u64_le(us.to_u64()),
+                _ => buf.push_u64_le(0u64),
+            }
+        }
+        ar_push_buffer(mut body, mut buffers, buf, compress)
+    } else if field.kind == 12u8 {
+        let offsets = std.bytes.Bytes.with_capacity((n + 1u64) * 4u64)
+        let child_vals: Vec<duckblood.types.Value> = []
+        let cur: u64 = 0u64
+        offsets.push_u32_le(0u32)
+        for i in 0..n {
+            match vals[i] {
+                .List(items) => {
+                    for k in 0..items.len() {
+                        child_vals.push(items[k].clone())
+                        cur += 1u64
+                    }
+                },
+                _ => (),
+            }
+            offsets.push_u32_le(cur.to_u32())
+        }
+        ar_push_buffer(mut body, mut buffers, offsets, compress)
+        ar_write_array(mut body, mut buffers, mut nodes, field.children[0].clone(), child_vals, out_dicts, compress)?
+    } else if field.kind == 13u8 {
+        let child_vals: Vec<Vec<duckblood.types.Value>> = []
+        for ci in 0..field.children.len() {
+            let cname = field.children[ci].name.clone()
+            let cvals: Vec<duckblood.types.Value> = []
+            for i in 0..n {
+                cvals.push(try_match_struct_field(vals[i], cname))
+            }
+            child_vals.push(cvals)
+        }
+        for ci in 0..field.children.len() {
+            ar_write_array(mut body, mut buffers, mut nodes, field.children[ci].clone(), child_vals[ci].clone(), out_dicts, compress)?
+        }
+    } else {
+        fail duckblood.types.SqlError { message: "Arrow IPC writer encountered unsupported field kind ${field.kind}" }
+    }
+}
+
+struct ArrowPreparedMessage {
+    meta: Vec<u8>
+    body: Vec<u8>
+}
+
+struct ArrowPrepared {
+    fields: Vec<ArrowField>
+    schema_meta: Vec<u8>
+    dictionaries: Vec<ArrowPreparedMessage>
+    has_batch: bool
+    batch_meta: Vec<u8>
+    body: Vec<u8>
+}
+
+fn arrow_prepare_result(result: duckblood.types.ResultSet, dictionary: bool, compress: bool) -> ArrowPrepared fails { duckblood.types.SqlError } {
+    let ncols = result.schema.fields.len()
+    let nrows = result.chunk.row_count
+    let fields: Vec<ArrowField> = []
+    let col_values: Vec<Vec<duckblood.types.Value>> = []
+    for c in 0..ncols {
+        let vals: Vec<duckblood.types.Value> = []
+        for r in 0..nrows {
+            vals.push(result.chunk.cell(c, r).clone())
+        }
+        let f = ar_build_field(result.schema.fields[c].name.clone(), result.schema.fields[c].ty, vals)?
+        fields.push(f)
+        col_values.push(vals)
+    }
+    let out_dicts: Vec<ArrowOutDictionary> = []
+    if dictionary && nrows > 0u64 {
+        let next_id: i64 = 0i64
+        for c in 0..ncols {
+            if fields[c].kind == 5u8 && !fields[c].has_dict {
+                let f = fields[c].clone()
+                f.has_dict = true
+                f.dict_id = next_id
+                f.dict_index_width = 32u64
+                f.dict_index_signed = true
+                fields[c] = f
+                let uniq: Vec<str> = []
+                for i in 0..col_values[c].len() {
+                    match col_values[c][i] {
+                        .Text(s) => if !uniq.contains(s.clone()) {
+                            uniq.push(s.clone())
+                        } else {
+                            ()
+                        },
+                        _ => (),
+                    }
+                }
+                let dvals: Vec<duckblood.types.Value> = []
+                for i in 0..uniq.len() {
+                    dvals.push(duckblood.types.Value.Text(uniq[i].clone()))
+                }
+                out_dicts.push(ArrowOutDictionary { id: next_id, name: fields[c].name.clone(), values: dvals })
+                next_id += 1i64
+            }
+        }
+    }
+    let schema_meta = fb_build_schema_message(fields.clone())
+    let dict_msgs: Vec<ArrowPreparedMessage> = []
+    if nrows > 0u64 {
+        for di in 0..out_dicts.len() {
+            let dict_id = out_dicts[di].id
+            let dfield_opt: Option<ArrowField> = .None
+            for c in 0..fields.len() {
+                if fields[c].has_dict && fields[c].dict_id == dict_id {
+                    let pf = fields[c].clone()
+                    pf.has_dict = false
+                    pf.dict_id = 0i64
+                    pf.dict_index_width = 0u64
+                    pf.dict_index_signed = false
+                    dfield_opt = .Some(pf.clone())
+                }
+            }
+            let dfield = match dfield_opt {
+                .Some(f) => f,
+                .None => fail duckblood.types.SqlError { message: "internal: Arrow dictionary field id $dict_id missing" },
+            }
+            let d_body = std.bytes.Bytes.with_capacity(128u64)
+            let d_nodes: Vec<ArrowNode> = []
+            let d_buffers: Vec<ArrowBuffer> = []
+            ar_write_array(mut d_body, mut d_buffers, mut d_nodes, dfield, out_dicts[di].values.clone(), out_dicts, compress)?
+            ar_pad_to_8(mut d_body)
+            let d_body_len = d_body.len()
+            let d_meta = fb_build_dictionary_message(dict_id, d_nodes, d_buffers, out_dicts[di].values.len(), d_body_len, compress)
+            let d_body_bytes: Vec<u8> = Vec.with_capacity_u8(d_body_len)
+            d_body_bytes.push_bytes(d_body.view_of())
+            dict_msgs.push(ArrowPreparedMessage { meta: d_meta, body: d_body_bytes })
+        }
+    }
+    if nrows > 0u64 {
+        let nodes: Vec<ArrowNode> = []
+        let buffers: Vec<ArrowBuffer> = []
+        let body = std.bytes.Bytes.with_capacity(256u64)
+        for c in 0..ncols {
+            ar_write_array(mut body, mut buffers, mut nodes, fields[c].clone(), col_values[c].clone(), out_dicts, compress)?
+        }
+        ar_pad_to_8(mut body)
+        let body_len = body.len()
+        let batch_meta = fb_build_record_batch_message(mut body_len, nodes, buffers, nrows, compress)
+        let body_bytes: Vec<u8> = Vec.with_capacity_u8(body.len())
+        body_bytes.push_bytes(body.view_of())
+        ArrowPrepared { fields: fields, schema_meta: schema_meta, dictionaries: dict_msgs, has_batch: true, batch_meta: batch_meta, body: body_bytes }
+    } else {
+        ArrowPrepared { fields: fields, schema_meta: schema_meta, dictionaries: dict_msgs, has_batch: false, batch_meta: Vec.new(), body: Vec.new() }
+    }
+}
+
+pub fn write_arrow_result_with_options(result: duckblood.types.ResultSet, dictionary: bool, compress: bool) -> Vec<u8> fails { duckblood.types.SqlError } {
+    let prep = arrow_prepare_result(result, dictionary, compress)?
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    ar_push_ascii(mut out, "ARROW1")
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(0xffffffffu32)
+    out.push_u32_le(prep.schema_meta.len().to_u32())
+    out.push_bytes(prep.schema_meta.view_of())
+    let dict_blocks: Vec<ArrowBlock> = []
+    for i in 0..prep.dictionaries.len() {
+        let block_offset = out.len()
+        let mlen = prep.dictionaries[i].meta.len()
+        let blen = prep.dictionaries[i].body.len()
+        out.push_u32_le(0xffffffffu32)
+        out.push_u32_le(mlen.to_u32())
+        out.push_bytes(prep.dictionaries[i].meta.view_of())
+        out.push_bytes(prep.dictionaries[i].body.view_of())
+        dict_blocks.push(ArrowBlock { offset: block_offset, metadata_length: 8u64 + mlen, body_length: blen })
+    }
+    let blocks: Vec<ArrowBlock> = []
+    if prep.has_batch {
+        let block_offset = out.len()
+        out.push_u32_le(0xffffffffu32)
+        out.push_u32_le(prep.batch_meta.len().to_u32())
+        out.push_bytes(prep.batch_meta.view_of())
+        out.push_bytes(prep.body.view_of())
+        blocks.push(ArrowBlock { offset: block_offset, metadata_length: 8u64 + prep.batch_meta.len(), body_length: prep.body.len() })
+    }
+    out.push_u32_le(0xffffffffu32)
+    out.push_u32_le(0u32)
+    let footer = fb_build_footer(prep.fields, dict_blocks, blocks)
+    out.push_bytes(footer.view_of())
+    out.push_u32_le(footer.len().to_u32())
+    ar_push_ascii(mut out, "ARROW1")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_arrow_result(result: duckblood.types.ResultSet) -> Vec<u8> fails { duckblood.types.SqlError } {
+    write_arrow_result_with_options(result, false, false)?
+}
+
+pub fn write_arrow_stream_result_with_options(result: duckblood.types.ResultSet, dictionary: bool, compress: bool) -> Vec<u8> fails { duckblood.types.SqlError } {
+    let prep = arrow_prepare_result(result, dictionary, compress)?
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_u32_le(0xffffffffu32)
+    out.push_u32_le(prep.schema_meta.len().to_u32())
+    out.push_bytes(prep.schema_meta.view_of())
+    for i in 0..prep.dictionaries.len() {
+        out.push_u32_le(0xffffffffu32)
+        out.push_u32_le(prep.dictionaries[i].meta.len().to_u32())
+        out.push_bytes(prep.dictionaries[i].meta.view_of())
+        out.push_bytes(prep.dictionaries[i].body.view_of())
+    }
+    if prep.has_batch {
+        out.push_u32_le(0xffffffffu32)
+        out.push_u32_le(prep.batch_meta.len().to_u32())
+        out.push_bytes(prep.batch_meta.view_of())
+        out.push_bytes(prep.body.view_of())
+    }
+    out.push_u32_le(0xffffffffu32)
+    out.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_arrow_stream_result(result: duckblood.types.ResultSet) -> Vec<u8> fails { duckblood.types.SqlError } {
+    write_arrow_stream_result_with_options(result, false, false)?
+}
+
+// ---------- Arrow IPC reader ----------
+
+fn fb_need(data: [u8], pos: u64, need: u64, what: str) fails { duckblood.types.SqlError } {
+    if pos > data.len() || need > data.len() - pos {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: truncated $what" }
+    }
+}
+
+fn fb_u8(data: [u8], pos: u64) -> u8 fails { duckblood.types.SqlError } {
+    fb_need(data, pos, 1u64, "byte")?
+    data[pos]
+}
+
+fn fb_u16(data: [u8], pos: u64) -> u16 fails { duckblood.types.SqlError } {
+    fb_need(data, pos, 2u64, "uint16")?
+    std.bytes.load_u16_le(data, pos)
+}
+
+fn fb_i32(data: [u8], pos: u64) -> i32 fails { duckblood.types.SqlError } {
+    fb_need(data, pos, 4u64, "int32")?
+    std.bytes.load_i32_le(data, pos)
+}
+
+fn fb_u32(data: [u8], pos: u64) -> u32 fails { duckblood.types.SqlError } {
+    fb_need(data, pos, 4u64, "uint32")?
+    std.bytes.load_u32_le(data, pos)
+}
+
+fn fb_i64(data: [u8], pos: u64) -> i64 fails { duckblood.types.SqlError } {
+    fb_need(data, pos, 8u64, "int64")?
+    std.bytes.load_i64_le(data, pos)
+}
+
+fn fb_field_pos(data: [u8], table: u64, idx: u64) -> Option<u64> fails { duckblood.types.SqlError } {
+    let soff = fb_i32(data, table)?
+    let vt_signed = table.to_i64() - soff.to_i64()
+    if vt_signed < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: negative vtable offset" }
+    }
+    let vt = vt_signed.to_u64()
+    let vt_size = fb_u16(data, vt)?.to_u64()
+    if vt_size < 4u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: invalid vtable size" }
+    }
+    let entry = vt + 4u64 + 2u64 * idx
+    if entry + 2u64 > vt + vt_size {
+        return .None
+    }
+    let off = fb_u16(data, entry)?.to_u64()
+    if off == 0u64 {
+        return .None
+    }
+    let pos = table + off
+    if pos >= data.len() {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: field offset out of range" }
+    }
+    .Some(pos)
+}
+
+fn fb_field_u8(data: [u8], table: u64, idx: u64, default: u8) -> u8 fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(pos) => fb_u8(data, pos)?,
+        .None => default,
+    }
+}
+
+fn fb_field_i16(data: [u8], table: u64, idx: u64, default: i16) -> i16 fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(pos) => fb_u16(data, pos)?.to_i16(),
+        .None => default,
+    }
+}
+
+fn fb_field_i32(data: [u8], table: u64, idx: u64, default: i32) -> i32 fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(pos) => fb_i32(data, pos)?,
+        .None => default,
+    }
+}
+
+fn fb_field_i64(data: [u8], table: u64, idx: u64, default: i64) -> i64 fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(pos) => fb_i64(data, pos)?,
+        .None => default,
+    }
+}
+
+fn fb_field_target(data: [u8], table: u64, idx: u64) -> Option<u64> fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(slot) => {
+            let rel = fb_u32(data, slot)?.to_u64()
+            let target = slot + rel
+            if target + 4u64 > data.len() {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: offset target out of range" }
+            }
+            .Some(target)
+        },
+        .None => .None,
+    }
+}
+
+fn fb_field_vector(data: [u8], table: u64, idx: u64) -> Option<(u64, u64)> fails { duckblood.types.SqlError } {
+    match fb_field_pos(data, table, idx)? {
+        .Some(slot) => {
+            let rel = fb_u32(data, slot)?.to_u64()
+            let vec_pos = slot + rel
+            let n = fb_u32(data, vec_pos)?.to_u64()
+            .Some((vec_pos + 4u64, n))
+        },
+        .None => .None,
+    }
+}
+
+fn fb_field_string(data: [u8], table: u64, idx: u64) -> Option<str> fails { duckblood.types.SqlError } {
+    match fb_field_target(data, table, idx)? {
+        .Some(target) => {
+            let n = fb_u32(data, target)?.to_u64()
+            fb_need(data, target + 4u64, n, "string")?
+            let text = std.text.from_utf8_slice(data[target + 4u64..target + 4u64 + n]) catch {
+                std.Malformed { .. } => fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: string is not valid UTF-8" },
+            }
+            .Some(text)
+        },
+        .None => .None,
+    }
+}
+
+fn fb_vector_table_at(data: [u8], vec_data: u64, idx: u64) -> u64 fails { duckblood.types.SqlError } {
+    let slot = vec_data + 4u64 * idx
+    fb_need(data, slot, 4u64, "vector offset")?
+    let rel = fb_u32(data, slot)?.to_u64()
+    let target = slot + rel
+    if target + 4u64 > data.len() {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: table vector target out of range" }
+    }
+    target
+}
+
+fn parse_arrow_field(data: [u8], field_table: u64) -> ArrowField fails { duckblood.types.SqlError } {
+    let name = match fb_field_string(data, field_table, 0u64)? {
+        .Some(s) => s,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow schema: field has no name" },
+    }
+    let kind = fb_field_u8(data, field_table, 2u64, 0u8)?
+    let has_dict = false
+    let dict_id: i64 = 0i64
+    let dict_index_width: u64 = 0u64
+    let dict_index_signed = false
+    match fb_field_target(data, field_table, 4u64)? {
+        .Some(dt) => {
+            has_dict = true
+            dict_id = fb_field_i64(data, dt, 0u64, 0i64)?
+            let idx_type = match fb_field_target(data, dt, 1u64)? {
+                .Some(t) => t,
+                .None => fail duckblood.types.SqlError { message: "corrupt Arrow schema: dictionary has no index type" },
+            }
+            let iw = fb_field_i32(data, idx_type, 0u64, 32i32)?
+            let isigned = fb_field_u8(data, idx_type, 1u64, 0u8)? != 0u8
+            if !isigned {
+                fail duckblood.types.SqlError { message: "unsigned Arrow dictionary indices are not supported" }
+            }
+            if iw != 8i32 && iw != 16i32 && iw != 32i32 && iw != 64i32 {
+                fail duckblood.types.SqlError { message: "unsupported Arrow dictionary index width $iw" }
+            }
+            dict_index_width = iw.to_u64()
+            dict_index_signed = isigned
+        },
+        .None => (),
+    }
+    let children: Vec<ArrowField> = []
+    match fb_field_vector(data, field_table, 5u64)? {
+        .Some(loc) => {
+            fb_need(data, loc.0, loc.1 * 4u64, "Arrow child fields vector")?
+            for i in 0..loc.1 {
+                let ft = fb_vector_table_at(data, loc.0, i)?
+                children.push(parse_arrow_field(data, ft)?.clone())
+            }
+        },
+        .None => (),
+    }
+    let type_table = match fb_field_target(data, field_table, 3u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow schema: field has no type" },
+    }
+    if kind == 2u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let width = fb_field_i32(data, type_table, 0u64, 0i32)?
+        let signed = fb_field_u8(data, type_table, 1u64, 0u8)? != 0u8
+        if width != 8i32 && width != 16i32 && width != 32i32 && width != 64i32 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow integer bit width $width" }
+        }
+        let int_ty: duckblood.types.DataType = if signed {
+            .Integer
+        } else if width == 8i32 {
+            .UInt8
+        } else if width == 16i32 {
+            .UInt16
+        } else if width == 32i32 {
+            .UInt32
+        } else {
+            .UInt64
+        }
+        ArrowField { name: name.clone(), ty: int_ty, kind: kind, bit_width: width.to_u64(), is_signed: signed, precision: 0i16, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 3u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let precision = fb_field_i16(data, type_table, 0u64, 0i16)?
+        if precision != 2i16 {
+            fail duckblood.types.SqlError { message: "only Arrow DOUBLE (64-bit floating point) columns are supported" }
+        }
+        ArrowField { name: name.clone(), ty: .Double, kind: kind, bit_width: 64u64, is_signed: true, precision: precision, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 5u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        ArrowField { name: name.clone(), ty: .Varchar, kind: kind, bit_width: 0u64, is_signed: false, precision: 0i16, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 6u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        ArrowField { name: name.clone(), ty: .Boolean, kind: kind, bit_width: 1u64, is_signed: false, precision: 0i16, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 8u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let unit = fb_field_i16(data, type_table, 0u64, 1i16)?
+        if unit != 0i16 && unit != 1i16 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow DATE unit $unit" }
+        }
+        let bw: u64 = if unit == 0i16 { 32u64 } else { 64u64 }
+        ArrowField { name: name.clone(), ty: .Date, kind: kind, bit_width: bw, is_signed: true, precision: unit, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 9u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let unit = fb_field_i16(data, type_table, 0u64, 1i16)?
+        let width = fb_field_i32(data, type_table, 1u64, 32i32)?
+        if unit < 0i16 || unit > 3i16 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow TIME unit $unit" }
+        }
+        if width != 32i32 && width != 64i32 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow TIME bit width $width" }
+        }
+        ArrowField { name: name.clone(), ty: .Time, kind: kind, bit_width: width.to_u64(), is_signed: true, precision: unit, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 10u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let unit = fb_field_i16(data, type_table, 0u64, 0i16)?
+        if unit < 0i16 || unit > 3i16 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow TIMESTAMP unit $unit" }
+        }
+        let mut_tz = false
+        match fb_field_string(data, type_table, 1u64)? {
+            .Some(tz) => if tz.len() > 0u64 { mut_tz = true },
+            .None => (),
+        }
+        let ts_ty: duckblood.types.DataType = if mut_tz { .TimestampTz } else { .Timestamp }
+        ArrowField { name: name.clone(), ty: ts_ty, kind: kind, bit_width: 64u64, is_signed: true, precision: unit, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 11u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let unit = fb_field_i16(data, type_table, 0u64, 0i16)?
+        if unit != 2i16 {
+            fail duckblood.types.SqlError { message: "only Arrow MONTH_DAY_NANO intervals are supported" }
+        }
+        ArrowField { name: name.clone(), ty: .Interval, kind: kind, bit_width: 128u64, is_signed: true, precision: unit, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 7u8 {
+        if children.len() != 0u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow schema: primitive field has children" }
+        }
+        let precision = fb_field_i32(data, type_table, 0u64, 38i32)?
+        let scale = fb_field_i32(data, type_table, 1u64, 0i32)?
+        let bw = fb_field_i32(data, type_table, 2u64, 128i32)?
+        if bw != 128i32 && bw != 256i32 {
+            fail duckblood.types.SqlError { message: "unsupported Arrow decimal bit width $bw" }
+        }
+        if precision < 1i32 || precision > 39i32 || scale < 0i32 || scale > precision {
+            fail duckblood.types.SqlError { message: "unsupported Arrow decimal precision/scale" }
+        }
+        let dec_ty = duckblood.types.DataType.Decimal(precision.to_i64(), scale.to_i64())
+        ArrowField { name: name.clone(), ty: dec_ty, kind: kind, bit_width: bw.to_u64(), is_signed: true, precision: precision.to_i16(), children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 12u8 {
+        if children.len() != 1u64 {
+            fail duckblood.types.SqlError { message: "Arrow LIST field must have exactly one child" }
+        }
+        let elem_ty = children[0].ty
+        let list_ty = duckblood.types.list_of(elem_ty)
+        ArrowField { name: name.clone(), ty: list_ty, kind: kind, bit_width: 0u64, is_signed: false, precision: 0i16, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else if kind == 13u8 {
+        ArrowField { name: name.clone(), ty: .Struct, kind: kind, bit_width: 0u64, is_signed: false, precision: 0i16, children: children, has_dict: has_dict, dict_id: dict_id, dict_index_width: dict_index_width, dict_index_signed: dict_index_signed }
+    } else {
+        fail duckblood.types.SqlError { message: "unsupported Arrow column type code $kind" }
+    }
+}
+
+fn parse_arrow_schema(data: [u8], schema_table: u64) -> Vec<ArrowField> fails { duckblood.types.SqlError } {
+    let endian = fb_field_i16(data, schema_table, 0u64, 0i16)?
+    if endian != 0i16 {
+        fail duckblood.types.SqlError { message: "big-endian Arrow files are not supported" }
+    }
+    let loc = match fb_field_vector(data, schema_table, 1u64)? {
+        .Some(v) => v,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow schema: missing fields vector" },
+    }
+    fb_need(data, loc.0, loc.1 * 4u64, "schema fields vector")?
+    let fields: Vec<ArrowField> = []
+    for i in 0..loc.1 {
+        let ft = fb_vector_table_at(data, loc.0, i)?
+        fields.push(parse_arrow_field(data, ft)?)
+    }
+    fields
+}
+
+fn arrow_has_magic(data: [u8], start: u64) -> bool {
+    if start + 6u64 > data.len() {
+        return false
+    }
+    data[start] == 'A' && data[start + 1u64] == 'R' && data[start + 2u64] == 'R' && data[start + 3u64] == 'O' && data[start + 4u64] == 'W' && data[start + 5u64] == '1'
+}
+
+fn arrow_align8(v: u64) -> u64 {
+    (v + 7u64) / 8u64 * 8u64
+}
+
+fn arrow_read_buffer(meta: [u8], buf_data: u64, idx: u64) -> ArrowBuffer fails { duckblood.types.SqlError } {
+    let at = buf_data + 16u64 * idx
+    fb_need(meta, at, 16u64, "Arrow buffer descriptor")?
+    let off = std.bytes.load_i64_le(meta, at)
+    let len = std.bytes.load_i64_le(meta, at + 8u64)
+    if off < 0i64 || len < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC metadata: negative buffer range" }
+    }
+    ArrowBuffer { offset: off.to_u64(), length: len.to_u64() }
+}
+
+fn arrow_buffer_bounds(buf: ArrowBuffer, body: [u8]) fails { duckblood.types.SqlError } {
+    if buf.offset > body.len() || buf.length > body.len() - buf.offset {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: body buffer out of range" }
+    }
+}
+
+fn arrow_is_valid(validity: Vec<u8>, row: u64) -> bool fails { duckblood.types.SqlError } {
+    if validity.len() == 0u64 {
+        return true
+    }
+    let byte_idx = row / 8u64
+    if byte_idx >= validity.len() {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: validity bitmap too short" }
+    }
+    let b = validity[byte_idx]
+    let bit = ((b >> (row % 8u64).to_u8()) & 1u8) != 0u8
+    bit
+}
+
+struct ArrowCursor {
+    node_idx: u64
+    buf_idx: u64
+    compressed: bool
+}
+
+struct ArrowDictionary {
+    id: i64
+    values: Vec<duckblood.types.Value>
+}
+
+fn arrow_dictionary_values(dicts: Vec<ArrowDictionary>, id: i64) -> Vec<duckblood.types.Value> fails { duckblood.types.SqlError } {
+    for i in 0..dicts.len() {
+        if dicts[i].id == id {
+            return dicts[i].values.clone()
+        }
+    }
+    fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: dictionary id $id was not provided before use" }
+}
+
+fn arrow_apply_dictionary(mut dicts: Vec<ArrowDictionary>, id: i64, is_delta: bool, values: Vec<duckblood.types.Value>) {
+    for i in 0..dicts.len() {
+        if dicts[i].id == id {
+            if is_delta {
+                for k in 0..values.len() {
+                    dicts[i].values.push(values[k].clone())
+                }
+            } else {
+                dicts[i].values = values.clone()
+            }
+            return
+        }
+    }
+    let vals_copy: Vec<duckblood.types.Value> = values.clone()
+    dicts.push(ArrowDictionary { id: id, values: vals_copy })
+}
+
+fn arrow_next_buffer(meta: [u8], body: [u8], buf_data: u64, buf_count: u64, mut cur: ArrowCursor) -> Vec<u8> fails { duckblood.types.SqlError } {
+    if cur.buf_idx >= buf_count {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: too few buffers for schema" }
+    }
+    let b = arrow_read_buffer(meta, buf_data, cur.buf_idx)?
+    cur.buf_idx += 1u64
+    arrow_buffer_bounds(b, body)?
+    if b.length == 0u64 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    if !cur.compressed {
+        let out: Vec<u8> = Vec.with_capacity_u8(b.length)
+        out.push_bytes(body[b.offset..b.offset + b.length])
+        return out
+    }
+    if b.length < 8u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: compressed buffer is missing length prefix" }
+    }
+    let ulen = std.bytes.load_i64_le(body, b.offset)
+    if ulen < 0i64 {
+        let raw_len = b.length - 8u64
+        let out: Vec<u8> = Vec.with_capacity_u8(raw_len)
+        out.push_bytes(body[b.offset + 8u64..b.offset + b.length])
+        return out
+    }
+    let comp = body[b.offset + 8u64..b.offset + b.length]
+    let raw = std.compress.zstd.decompress(comp, ulen.to_u64()) catch {
+        _ => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: ZSTD decompression failed" },
+    }
+    if raw.len() != ulen.to_u64() {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: ZSTD decompressed length mismatch" }
+    }
+    raw
+}
+
+fn arrow_read_array(meta: [u8], body: [u8], node_data: u64, node_count: u64, buf_data: u64, buf_count: u64, dicts: Vec<ArrowDictionary>, mut cur: ArrowCursor, field: ArrowField) -> Vec<duckblood.types.Value> fails { duckblood.types.SqlError } {
+    if cur.node_idx >= node_count {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: too few field nodes for schema" }
+    }
+    let node_at = node_data + 16u64 * cur.node_idx
+    fb_need(meta, node_at, 16u64, "Arrow field node")?
+    let node_len_i = std.bytes.load_i64_le(meta, node_at)
+    let node_nulls_i = std.bytes.load_i64_le(meta, node_at + 8u64)
+    cur.node_idx += 1u64
+    if node_len_i < 0i64 || node_nulls_i < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: negative FieldNode values" }
+    }
+    let n = node_len_i.to_u64()
+    let validity = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+    let out: Vec<duckblood.types.Value> = []
+    if field.has_dict {
+        let idx_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let width = field.dict_index_width / 8u64
+        if width == 0u64 || !field.dict_index_signed || idx_buf.len() < n * width {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: dictionary indices buffer too short" }
+        }
+        let dvals = arrow_dictionary_values(dicts, field.dict_id)?
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let at = r * width
+                let idx: i64 = if width == 8u64 {
+                    std.bytes.load_i64_le(idx_buf, at)
+                } else if width == 4u64 {
+                    std.bytes.load_i32_le(idx_buf, at).to_i64()
+                } else if width == 2u64 {
+                    let u = std.bytes.load_u16_le(idx_buf, at).to_i64()
+                    if u >= 32768i64 { u - 65536i64 } else { u }
+                } else {
+                    let u = idx_buf[at].to_i64()
+                    if u >= 128i64 { u - 256i64 } else { u }
+                }
+                if idx < 0i64 || idx.to_u64() >= dvals.len() {
+                    fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: dictionary index out of range" }
+                }
+                out.push(dvals[idx.to_u64()].clone())
+            }
+        }
+    } else if field.kind == 2u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let width = field.bit_width / 8u64
+        if width == 0u64 || vals_buf.len() < n * width {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: integer values buffer too short" }
+        }
+        if field.is_signed {
+            for r in 0..n {
+                if !arrow_is_valid(validity, r)? {
+                    out.push(duckblood.types.Value.Null)
+                } else {
+                    let at = r * width
+                    if width == 8u64 {
+                        out.push(duckblood.types.Value.Int(std.bytes.load_i64_le(vals_buf, at)))
+                    } else if width == 4u64 {
+                        out.push(duckblood.types.Value.Int(std.bytes.load_i32_le(vals_buf, at).to_i64()))
+                    } else if width == 2u64 {
+                        let u = std.bytes.load_u16_le(vals_buf, at).to_i64()
+                        let v = if u >= 32768i64 { u - 65536i64 } else { u }
+                        out.push(duckblood.types.Value.Int(v))
+                    } else {
+                        let u = vals_buf[at].to_i64()
+                        let v = if u >= 128i64 { u - 256i64 } else { u }
+                        out.push(duckblood.types.Value.Int(v))
+                    }
+                }
+            }
+        } else {
+            for r in 0..n {
+                if !arrow_is_valid(validity, r)? {
+                    out.push(duckblood.types.Value.Null)
+                } else {
+                    let at = r * width
+                    if width == 8u64 {
+                        out.push(duckblood.types.Value.UInt(std.bytes.load_u64_le(vals_buf, at)))
+                    } else if width == 4u64 {
+                        out.push(duckblood.types.Value.UInt(std.bytes.load_u32_le(vals_buf, at).to_u64()))
+                    } else if width == 2u64 {
+                        out.push(duckblood.types.Value.UInt(std.bytes.load_u16_le(vals_buf, at).to_u64()))
+                    } else {
+                        out.push(duckblood.types.Value.UInt(vals_buf[at].to_u64()))
+                    }
+                }
+            }
+        }
+    } else if field.kind == 11u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if vals_buf.len() < n * 16u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: interval values buffer too short" }
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let at = r * 16u64
+                let months = std.bytes.load_u32_le(vals_buf, at).to_i32().to_i64()
+                let days = std.bytes.load_u32_le(vals_buf, at + 4u64).to_i32().to_i64()
+                let nanos = std.bytes.load_i64_le(vals_buf, at + 8u64)
+                out.push(duckblood.types.Value.Interval(months, days, duckblood.types.floor_div_i64(nanos, 1000i64)))
+            }
+        }
+    } else if field.kind == 7u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let width = field.bit_width / 8u64
+        if width != 16u64 && width != 32u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: invalid decimal bit width" }
+        }
+        if vals_buf.len() < n * width {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: decimal values buffer too short" }
+        }
+        let dec_scale = duckblood.types.decimal_scale(field.ty)
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let at = r * width
+                let raw_lo = std.bytes.load_u64_le(vals_buf, at)
+                let raw_hi = std.bytes.load_u64_le(vals_buf, at + 8u64)
+                let sign_byte: u8 = if width == 16u64 { (raw_hi >> 63u64).to_u8() } else { vals_buf[at + 31u64] >> 7u8 }
+                let neg = sign_byte != 0u8
+                if width == 32u64 {
+                    let want: u8 = if neg { 255u8 } else { 0u8 }
+                    for k in 16..32u64 {
+                        if vals_buf[at + k] != want {
+                            fail duckblood.types.SqlError { message: "Arrow decimal256 value exceeds 128-bit range" }
+                        }
+                    }
+                }
+                let hi: u64 = if neg { ar_twos_hi(raw_hi, raw_lo) } else { raw_hi }
+                let lo: u64 = if neg { ar_twos_lo(raw_lo) } else { raw_lo }
+                out.push(duckblood.types.Value.Decimal(neg && (hi != 0u64 || lo != 0u64), hi, lo, dec_scale))
+            }
+        }
+    } else if field.kind == 9u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let width = field.bit_width / 8u64
+        if width != 4u64 && width != 8u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: invalid TIME bit width" }
+        }
+        if vals_buf.len() < n * width {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: time values buffer too short" }
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let at = r * width
+                let raw: i64 = if width == 4u64 {
+                    if field.precision == 0i16 || field.precision == 1i16 {
+                        std.bytes.load_i32_le(vals_buf, at).to_i64()
+                    } else {
+                        std.bytes.load_u32_le(vals_buf, at).to_i64()
+                    }
+                } else {
+                    std.bytes.load_i64_le(vals_buf, at)
+                }
+                let us: i64 = if field.precision == 0i16 {
+                    raw * 1000000i64
+                } else if field.precision == 1i16 {
+                    raw * 1000i64
+                } else if field.precision == 2i16 {
+                    raw
+                } else {
+                    duckblood.types.floor_div_i64(raw, 1000i64)
+                }
+                out.push(duckblood.types.Value.Time(duckblood.types.floor_mod_i64(us, 86400000000i64)))
+            }
+        }
+    } else if field.kind == 3u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if vals_buf.len() < n * 8u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: double values buffer too short" }
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let bits = std.bytes.load_u64_le(vals_buf, r * 8u64)
+                out.push(duckblood.types.Value.Float(std.f64.from_bits(bits)))
+            }
+        }
+    } else if field.kind == 5u8 {
+        let off_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let data_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if off_buf.len() < (n + 1u64) * 4u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: UTF-8 offsets buffer too short" }
+        }
+        for r in 0..n {
+            let s_i = std.bytes.load_i32_le(off_buf, r * 4u64)
+            let e_i = std.bytes.load_i32_le(off_buf, (r + 1u64) * 4u64)
+            if s_i < 0i32 || e_i < 0i32 || e_i < s_i || e_i.to_u64() > data_buf.len() {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: invalid UTF-8 offsets" }
+            }
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let s = s_i.to_u64()
+                let e = e_i.to_u64()
+                let text = std.text.from_utf8_slice(data_buf[s..e]) catch {
+                    std.Malformed { .. } => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: UTF-8 column bytes are invalid" },
+                }
+                out.push(duckblood.types.Value.Text(text))
+            }
+        }
+    } else if field.kind == 6u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        let nbytes = (n + 7u64) / 8u64
+        if vals_buf.len() < nbytes {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: boolean values buffer too short" }
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let b = vals_buf[r / 8u64]
+                let bit = ((b >> (r % 8u64).to_u8()) & 1u8) != 0u8
+                out.push(duckblood.types.Value.Bool(bit))
+            }
+        }
+    } else if field.kind == 8u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if field.precision == 0i16 {
+            if vals_buf.len() < n * 4u64 {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: date32 values buffer too short" }
+            }
+            for r in 0..n {
+                if !arrow_is_valid(validity, r)? {
+                    out.push(duckblood.types.Value.Null)
+                } else {
+                    out.push(duckblood.types.Value.Date(std.bytes.load_i32_le(vals_buf, r * 4u64).to_i64()))
+                }
+            }
+        } else {
+            if vals_buf.len() < n * 8u64 {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: date64 values buffer too short" }
+            }
+            for r in 0..n {
+                if !arrow_is_valid(validity, r)? {
+                    out.push(duckblood.types.Value.Null)
+                } else {
+                    let ms = std.bytes.load_i64_le(vals_buf, r * 8u64)
+                    out.push(duckblood.types.Value.Date(duckblood.types.floor_div_i64(ms, 86400000i64)))
+                }
+            }
+        }
+    } else if field.kind == 10u8 {
+        let vals_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if vals_buf.len() < n * 8u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: timestamp values buffer too short" }
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let raw = std.bytes.load_i64_le(vals_buf, r * 8u64)
+                let us: i64 = if field.precision == 0i16 {
+                    raw * 1000000i64
+                } else if field.precision == 1i16 {
+                    raw * 1000i64
+                } else if field.precision == 2i16 {
+                    raw
+                } else {
+                    duckblood.types.floor_div_i64(raw, 1000i64)
+                }
+                if field.ty == .TimestampTz {
+                    out.push(duckblood.types.Value.TimestampTz(us))
+                } else {
+                    out.push(duckblood.types.Value.Timestamp(us))
+                }
+            }
+        }
+    } else if field.kind == 12u8 {
+        if field.children.len() != 1u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC schema: LIST field has wrong child count" }
+        }
+        let off_buf = arrow_next_buffer(meta, body, buf_data, buf_count, mut cur)?
+        if off_buf.len() < (n + 1u64) * 4u64 {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: list offsets buffer too short" }
+        }
+        let child_field = field.children[0].clone()
+        let child_vals = arrow_read_array(meta, body, node_data, node_count, buf_data, buf_count, dicts, mut cur, child_field)?
+        for r in 0..n {
+            let s_i = std.bytes.load_i32_le(off_buf, r * 4u64)
+            let e_i = std.bytes.load_i32_le(off_buf, (r + 1u64) * 4u64)
+            if s_i < 0i32 || e_i < 0i32 || e_i < s_i || e_i.to_u64() > child_vals.len() {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: invalid LIST offsets" }
+            }
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let items: Vec<duckblood.types.Value> = []
+                for k in s_i.to_u64()..e_i.to_u64() {
+                    items.push(child_vals[k].clone())
+                }
+                out.push(duckblood.types.Value.List(items))
+            }
+        }
+    } else if field.kind == 13u8 {
+        let child_vals: Vec<Vec<duckblood.types.Value>> = []
+        for ci in 0..field.children.len() {
+            let child_field = field.children[ci].clone()
+            let cvals = arrow_read_array(meta, body, node_data, node_count, buf_data, buf_count, dicts, mut cur, child_field)?
+            if cvals.len() != n {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: STRUCT child length differs from parent" }
+            }
+            child_vals.push(cvals)
+        }
+        for r in 0..n {
+            if !arrow_is_valid(validity, r)? {
+                out.push(duckblood.types.Value.Null)
+            } else {
+                let fields: Vec<(str, duckblood.types.Value)> = []
+                for ci in 0..field.children.len() {
+                    fields.push((field.children[ci].name.clone(), child_vals[ci][r].clone()))
+                }
+                out.push(duckblood.types.Value.Struct(fields))
+            }
+        }
+    } else {
+        fail duckblood.types.SqlError { message: "unsupported Arrow column type code ${field.kind}" }
+    }
+    out
+}
+
+fn arrow_decode_record_batch(meta: [u8], body: [u8], header: u64, fields: Vec<ArrowField>, dicts: Vec<ArrowDictionary>) -> Vec<Vec<duckblood.types.Value>> fails { duckblood.types.SqlError } {
+    let compressed = match fb_field_target(meta, header, 3u64)? {
+        .Some(ct) => {
+            let codec = fb_field_u8(meta, ct, 0u64, 0u8)?
+            let method = fb_field_u8(meta, ct, 1u64, 0u8)?
+            if method != 0u8 {
+                fail duckblood.types.SqlError { message: "unsupported Arrow body compression method $method" }
+            }
+            if codec == 1u8 {
+                true
+            } else {
+                fail duckblood.types.SqlError { message: "unsupported Arrow compression codec $codec (only ZSTD is supported)" }
+            }
+        },
+        .None => false,
+    }
+    let batch_len_i = fb_field_i64(meta, header, 0u64, 0i64)?
+    if batch_len_i < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: negative record batch length" }
+    }
+    let batch_len = batch_len_i.to_u64()
+    let nodes_loc = match fb_field_vector(meta, header, 1u64)? {
+        .Some(v) => v,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: RecordBatch has no field nodes" },
+    }
+    let bufs_loc = match fb_field_vector(meta, header, 2u64)? {
+        .Some(v) => v,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: RecordBatch has no buffers" },
+    }
+    let cur = ArrowCursor { node_idx: 0u64, buf_idx: 0u64, compressed: compressed }
+    let cols: Vec<Vec<duckblood.types.Value>> = []
+    for c in 0..fields.len() {
+        let field = fields[c].clone()
+        let vals = arrow_read_array(meta, body, nodes_loc.0, nodes_loc.1, bufs_loc.0, bufs_loc.1, dicts, mut cur, field)?
+        if vals.len() != batch_len {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: field length does not match record batch length" }
+        }
+        cols.push(vals)
+    }
+    if cur.node_idx != nodes_loc.1 || cur.buf_idx != bufs_loc.1 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: extra field nodes or buffers" }
+    }
+    cols
+}
+
+fn arrow_read_record_batch(data: [u8], off: u64, fields: Vec<ArrowField>, dicts: Vec<ArrowDictionary>) -> Vec<Vec<duckblood.types.Value>> fails { duckblood.types.SqlError } {
+    fb_need(data, off, 8u64, "Arrow message prefix")?
+    let first = fb_u32(data, off)?
+    let meta_start: u64 = 0u64
+    let meta_len: u64 = 0u64
+    if first == 0xffffffffu32 {
+        meta_start = off + 8u64
+        meta_len = fb_u32(data, off + 4u64)?.to_u64()
+    } else {
+        meta_start = off + 4u64
+        meta_len = first.to_u64()
+    }
+    if meta_len == 0u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: empty record batch metadata" }
+    }
+    fb_need(data, meta_start, meta_len, "Arrow record batch metadata")?
+    let meta = data[meta_start..meta_start + meta_len]
+    let root_rel = fb_u32(meta, 0u64)?.to_u64()
+    let root = root_rel
+    fb_need(meta, root, 4u64, "Arrow message table")?
+    let htype = fb_field_u8(meta, root, 1u64, 0u8)?
+    if htype != 3u8 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: expected RecordBatch message, found header type $htype" }
+    }
+    let header = match fb_field_target(meta, root, 2u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: RecordBatch message has no header" },
+    }
+    let body_len_i = fb_field_i64(meta, root, 3u64, 0i64)?
+    if body_len_i < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: negative body length" }
+    }
+    let body_len = body_len_i.to_u64()
+    let body_start = arrow_align8(meta_start + meta_len)
+    fb_need(data, body_start, body_len, "Arrow record batch body")?
+    let body = data[body_start..body_start + body_len]
+    arrow_decode_record_batch(meta, body, header, fields, dicts)?
+}
+
+fn arrow_read_dictionary_batch(data: [u8], off: u64, fields: Vec<ArrowField>, dicts: Vec<ArrowDictionary>) -> (i64, bool, Vec<duckblood.types.Value>) fails { duckblood.types.SqlError } {
+    fb_need(data, off, 8u64, "Arrow dictionary message prefix")?
+    let first = fb_u32(data, off)?
+    let meta_start: u64 = 0u64
+    let meta_len: u64 = 0u64
+    if first == 0xffffffffu32 {
+        meta_start = off + 8u64
+        meta_len = fb_u32(data, off + 4u64)?.to_u64()
+    } else {
+        meta_start = off + 4u64
+        meta_len = first.to_u64()
+    }
+    if meta_len == 0u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: empty dictionary batch metadata" }
+    }
+    fb_need(data, meta_start, meta_len, "Arrow dictionary batch metadata")?
+    let meta = data[meta_start..meta_start + meta_len]
+    let root_rel = fb_u32(meta, 0u64)?.to_u64()
+    fb_need(meta, root_rel, 4u64, "Arrow dictionary message table")?
+    let htype = fb_field_u8(meta, root_rel, 1u64, 0u8)?
+    if htype != 2u8 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: expected DictionaryBatch message, found header type $htype" }
+    }
+    let header = match fb_field_target(meta, root_rel, 2u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow dictionary message: no header" },
+    }
+    let body_len_i = fb_field_i64(meta, root_rel, 3u64, 0i64)?
+    if body_len_i < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow dictionary message: negative body length" }
+    }
+    let body_len = body_len_i.to_u64()
+    let body_start = arrow_align8(meta_start + meta_len)
+    fb_need(data, body_start, body_len, "Arrow dictionary batch body")?
+    let body = data[body_start..body_start + body_len]
+    let dict_id = fb_field_i64(meta, header, 0u64, 0i64)?
+    let is_delta = fb_field_u8(meta, header, 2u64, 0u8)? != 0u8
+    let rb_table = match fb_field_target(meta, header, 1u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow dictionary message: missing RecordBatch data" },
+    }
+    let value_field: Option<ArrowField> = .None
+    for i in 0..fields.len() {
+        if fields[i].has_dict && fields[i].dict_id == dict_id {
+            let vf = fields[i].clone()
+            vf.has_dict = false
+            vf.dict_id = 0i64
+            vf.dict_index_width = 0u64
+            vf.dict_index_signed = false
+            value_field = .Some(vf.clone())
+        }
+    }
+    let vf = match value_field {
+        .Some(f) => f,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: dictionary id $dict_id not referenced by schema" },
+    }
+    let one: Vec<ArrowField> = [vf]
+    let cols = arrow_decode_record_batch(meta, body, rb_table, one, dicts)?
+    if cols.len() != 1u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: dictionary batch must contain one array" }
+    }
+    (dict_id, is_delta, cols[0].clone())
+}
+
+priv fn arrow_read_file(data: [u8]) -> ArrowTableData fails { duckblood.types.SqlError } {
+    let n = data.len()
+    if n < 18u64 || !arrow_has_magic(data, 0u64) || !arrow_has_magic(data, n - 6u64) {
+        fail duckblood.types.SqlError { message: "not an Arrow IPC file (missing ARROW1 magic)" }
+    }
+    let footer_len_i = std.bytes.load_i32_le(data, n - 10u64)
+    if footer_len_i < 0i32 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: negative footer length" }
+    }
+    let footer_len = footer_len_i.to_u64()
+    if footer_len > n - 18u64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC file: footer length out of range" }
+    }
+    let footer_start = n - 10u64 - footer_len
+    let footer = data[footer_start..footer_start + footer_len]
+    let root_rel = fb_u32(footer, 0u64)?.to_u64()
+    fb_need(footer, root_rel, 4u64, "Arrow footer table")?
+    let version = fb_field_i16(footer, root_rel, 0u64, 0i16)?
+    if version < 0i16 || version > 4i16 {
+        fail duckblood.types.SqlError { message: "unsupported Arrow metadata version $version" }
+    }
+    let schema_table = match fb_field_target(footer, root_rel, 1u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow footer: missing schema" },
+    }
+    let fields = parse_arrow_schema(footer, schema_table)?
+    let names: Vec<str> = []
+    let types: Vec<duckblood.types.DataType> = []
+    for f in fields {
+        names.push(f.name.clone())
+        types.push(f.ty)
+    }
+    let dicts: Vec<ArrowDictionary> = []
+    match fb_field_vector(footer, root_rel, 2u64)? {
+        .Some(loc) => {
+            fb_need(footer, loc.0, loc.1 * 24u64, "Arrow dictionary blocks")?
+            for i in 0..loc.1 {
+                let at = loc.0 + 24u64 * i
+                let boff = std.bytes.load_i64_le(footer, at)
+                let mlen = std.bytes.load_i32_le(footer, at + 8u64)
+                let blen = std.bytes.load_i64_le(footer, at + 16u64)
+                if boff < 0i64 || mlen < 0i32 || blen < 0i64 {
+                    fail duckblood.types.SqlError { message: "corrupt Arrow footer: negative dictionary block range" }
+                }
+                let db = arrow_read_dictionary_batch(data, boff.to_u64(), fields, dicts)?
+                arrow_apply_dictionary(mut dicts, db.0, db.1, db.2)
+            }
+        },
+        .None => (),
+    }
+    let cols: Vec<Vec<duckblood.types.Value>> = []
+    for _ in 0..fields.len() {
+        cols.push([])
+    }
+    match fb_field_vector(footer, root_rel, 3u64)? {
+        .Some(loc) => {
+            fb_need(footer, loc.0, loc.1 * 24u64, "Arrow record batch blocks")?
+            for i in 0..loc.1 {
+                let at = loc.0 + 24u64 * i
+                let boff = std.bytes.load_i64_le(footer, at)
+                let mlen = std.bytes.load_i32_le(footer, at + 8u64)
+                let blen = std.bytes.load_i64_le(footer, at + 16u64)
+                if boff < 0i64 || mlen < 0i32 || blen < 0i64 {
+                    fail duckblood.types.SqlError { message: "corrupt Arrow footer: negative block range" }
+                }
+                let batch_cols = arrow_read_record_batch(data, boff.to_u64(), fields, dicts)?
+                for c in 0..cols.len() {
+                    let batch_vals = batch_cols[c].clone()
+                    for r in 0..batch_vals.len() {
+                        cols[c].push(batch_vals[r].clone())
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    let nrows = if cols.len() > 0u64 { cols[0].len() } else { 0u64 }
+    let rows: Vec<Vec<duckblood.types.Value>> = []
+    for r in 0..nrows {
+        let row: Vec<duckblood.types.Value> = []
+        for c in 0..cols.len() {
+            row.push(cols[c][r].clone())
+        }
+        rows.push(row)
+    }
+    ArrowTableData { names: names, types: types, rows: rows }
+}
+
+fn arrow_parse_stream_message_header(meta: [u8]) -> (i16, u8, u64, u64) fails { duckblood.types.SqlError } {
+    let root = fb_u32(meta, 0u64)?.to_u64()
+    fb_need(meta, root, 4u64, "Arrow stream message table")?
+    let version = fb_field_i16(meta, root, 0u64, 0i16)?
+    let htype = fb_field_u8(meta, root, 1u64, 0u8)?
+    let header = match fb_field_target(meta, root, 2u64)? {
+        .Some(t) => t,
+        .None => fail duckblood.types.SqlError { message: "corrupt Arrow IPC stream: message has no header" },
+    }
+    let blen_i = fb_field_i64(meta, root, 3u64, 0i64)?
+    if blen_i < 0i64 {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC stream: negative body length" }
+    }
+    (version, htype, header, blen_i.to_u64())
+}
+
+priv fn arrow_read_stream(data: [u8]) -> ArrowTableData fails { duckblood.types.SqlError } {
+    let pos = 0u64
+    let got_schema = false
+    let fields: Vec<ArrowField> = []
+    let names: Vec<str> = []
+    let types: Vec<duckblood.types.DataType> = []
+    let dicts: Vec<ArrowDictionary> = []
+    let cols: Vec<Vec<duckblood.types.Value>> = []
+    while pos < data.len() {
+        fb_need(data, pos, 8u64, "Arrow stream message prefix")?
+        let first = fb_u32(data, pos)?
+        let meta_start: u64 = 0u64
+        let meta_len: u64 = 0u64
+        if first == 0xffffffffu32 {
+            meta_start = pos + 8u64
+            meta_len = fb_u32(data, pos + 4u64)?.to_u64()
+        } else {
+            meta_start = pos + 4u64
+            meta_len = first.to_u64()
+        }
+        if meta_len == 0u64 {
+            break
+        }
+        fb_need(data, meta_start, meta_len, "Arrow stream message metadata")?
+        let meta = data[meta_start..meta_start + meta_len]
+        let hdr = arrow_parse_stream_message_header(meta)?
+        if !got_schema {
+            if hdr.1 != 1u8 {
+                fail duckblood.types.SqlError { message: "corrupt Arrow IPC stream: first message is not a Schema" }
+            }
+            let parsed = parse_arrow_schema(meta, hdr.2)?
+            for i in 0..parsed.len() {
+                names.push(parsed[i].name.clone())
+                types.push(parsed[i].ty)
+                fields.push(parsed[i].clone())
+            }
+            for _ in 0..fields.len() {
+                cols.push([])
+            }
+            got_schema = true
+        } else if hdr.1 == 3u8 {
+            let batch_cols = arrow_read_record_batch(data, pos, fields, dicts)?
+            for c in 0..cols.len() {
+                let batch_vals = batch_cols[c].clone()
+                for r in 0..batch_vals.len() {
+                    cols[c].push(batch_vals[r].clone())
+                }
+            }
+        } else if hdr.1 == 2u8 {
+            let db = arrow_read_dictionary_batch(data, pos, fields, dicts)?
+            arrow_apply_dictionary(mut dicts, db.0, db.1, db.2)
+        } else {
+            fail duckblood.types.SqlError { message: "corrupt Arrow IPC stream: unexpected message header type ${hdr.1}" }
+        }
+        let body_start = arrow_align8(meta_start + meta_len)
+        pos = arrow_align8(body_start + hdr.3)
+    }
+    if !got_schema {
+        fail duckblood.types.SqlError { message: "corrupt Arrow IPC stream: missing Schema message" }
+    }
+    let nrows = if cols.len() > 0u64 { cols[0].len() } else { 0u64 }
+    let rows: Vec<Vec<duckblood.types.Value>> = []
+    for r in 0..nrows {
+        let row: Vec<duckblood.types.Value> = []
+        for c in 0..cols.len() {
+            row.push(cols[c][r].clone())
+        }
+        rows.push(row)
+    }
+    ArrowTableData { names: names, types: types, rows: rows }
+}
+
+/// Read either an Arrow IPC file (`ARROW1` magic + footer) or an Arrow IPC stream (Schema /
+/// RecordBatch messages + EOS), auto-detecting by the leading magic.
+pub fn read_arrow_table(data: [u8]) -> ArrowTableData fails { duckblood.types.SqlError } {
+    if data.len() >= 6u64 && arrow_has_magic(data, 0u64) {
+        arrow_read_file(data)?
+    } else {
+        arrow_read_stream(data)?
+    }
+}

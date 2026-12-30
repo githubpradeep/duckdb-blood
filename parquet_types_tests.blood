@@ -1,0 +1,196 @@
+namespace duckblood.parquet_types_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "Parquet DECIMAL HUGEINT UHUGEINT TIMESTAMPTZ write read roundtrip" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE pqt (id BIGINT, d DECIMAL(10,2), s DECIMAL(38,10), h HUGEINT, u UHUGEINT, tz TIMESTAMPTZ); INSERT INTO pqt VALUES (1, 123.45, 9999999999999999899999999999.9999999999, '-170141183460469231731687303715884105728'::HUGEINT, '340282366920938463463374607431768211455'::UHUGEINT, TIMESTAMPTZ '2021-11-15 02:30:00+02'), (2, -42.50, -1.23, 42::HUGEINT, 42::UHUGEINT, NULL), (3, NULL, NULL, NULL, NULL, '2025-01-01 08:00:00+08'::TIMESTAMPTZ); COPY pqt TO '/pqt_out/types.parquet' (FORMAT PARQUET);")?
+    let r = q(mut s, "SELECT id, d, s, h, u, tz FROM read_parquet('/pqt_out/types.parquet') ORDER BY id")?
+    assert r.rows() == 3
+    assert row_str(r, 0) == "1|123.45|9999999999999999899999999999.9999999999|-170141183460469231731687303715884105728|340282366920938463463374607431768211455|2021-11-15 00:30:00+00"
+    assert row_str(r, 1) == "2|-42.50|-1.2300000000|42|42|NULL"
+    assert row_str(r, 2) == "3|NULL|NULL|NULL|NULL|2025-01-01 00:00:00+00"
+    let ty = q(mut s, "SELECT typeof(d), typeof(s), typeof(h), typeof(u), typeof(tz) FROM read_parquet('/pqt_out/types.parquet') LIMIT 1")?
+    assert ty.rows() == 1 && row_str(ty, 0) == "DECIMAL(10,2)|DECIMAL(38,10)|DECIMAL(39,0)|DECIMAL(39,0)|TIMESTAMP WITH TIME ZONE"
+}
+
+test "Parquet typed columns multi row groups and nulls" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE mpq (id BIGINT, d DECIMAL(9,2), tz TIMESTAMPTZ); INSERT INTO mpq VALUES (1, 1.25, TIMESTAMPTZ '2020-01-01 00:00:00+00'), (2, NULL, NULL), (3, -9.99, TIMESTAMPTZ '2020-01-01 05:30:00+05:30'), (4, 0.00, TIMESTAMPTZ '2020-01-01 00:00:00+00'), (5, 999999.99, NULL); COPY mpq TO '/pqt_out/multi.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);")?
+    let r = q(mut s, "SELECT id, d, tz FROM read_parquet('/pqt_out/multi.parquet') ORDER BY id")?
+    assert r.rows() == 5
+    assert row_str(r, 0) == "1|1.25|2020-01-01 00:00:00+00"
+    assert row_str(r, 1) == "2|NULL|NULL"
+    assert row_str(r, 2) == "3|-9.99|2020-01-01 00:00:00+00"
+    assert row_str(r, 3) == "4|0.00|2020-01-01 00:00:00+00"
+    assert row_str(r, 4) == "5|999999.99|NULL"
+}
+
+test "Parquet FLBA decimal timezone fixture from PyArrow is read exactly" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/ext_pq.parquet", std.sys.Fs.read("tests/parquet_decimal_tz_fixture.parquet")?)
+        let r = q(mut s, "SELECT d128, d256, tz FROM read_parquet('/ext_pq.parquet')")?
+        assert r.rows() == 3
+        assert row_str(r, 0) == "123.45|99999999999999999999999999999999999999|2021-11-15 00:30:00+00"
+        assert row_str(r, 1) == "-0.01|-170141183460469231731687303715884105728|NULL"
+        assert row_str(r, 2) == "NULL|NULL|2025-01-01 00:00:00+00"
+        let ty = q(mut s, "SELECT typeof(d128), typeof(d256), typeof(tz) FROM read_parquet('/ext_pq.parquet') LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "DECIMAL(10,2)|DECIMAL(39,0)|TIMESTAMP WITH TIME ZONE"
+    }
+}
+
+test "Parquet INTERVAL FLBA write read and multi row groups" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ivpq (id BIGINT, iv INTERVAL); INSERT INTO ivpq VALUES (1, INTERVAL '2 years 1 month 3 days 04:05:06.5'), (2, INTERVAL '05:12:34.567'), (3, NULL), (4, INTERVAL '1' DAY), (5, INTERVAL '1' MONTH); COPY ivpq TO '/pqt_out/iv.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);")?
+    let r = q(mut s, "SELECT id, iv FROM read_parquet('/pqt_out/iv.parquet') ORDER BY id")?
+    assert r.rows() == 5
+    assert row_str(r, 0) == "1|2 years 1 month 3 days 04:05:06.5"
+    assert row_str(r, 1) == "2|05:12:34.567"
+    assert row_str(r, 2) == "3|NULL"
+    assert row_str(r, 3) == "4|1 day"
+    assert row_str(r, 4) == "5|1 month"
+    let ty = q(mut s, "SELECT typeof(iv) FROM read_parquet('/pqt_out/iv.parquet') LIMIT 1")?
+    assert ty.rows() == 1 && row_str(ty, 0) == "INTERVAL"
+}
+
+test "Parquet dictionary-encoded FIXED_LEN_BYTE_ARRAY decimals from PyArrow" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/dict_dec.parquet", std.sys.Fs.read("tests/parquet_dict_decimal_fixture.parquet")?)
+        let r = q(mut s, "SELECT d128, d256 FROM read_parquet('/dict_dec.parquet')")?
+        assert r.rows() == 4
+        assert row_str(r, 0) == "123.45|99999999999999999999999999999999999999"
+        assert row_str(r, 1) == "-0.01|-170141183460469231731687303715884105728"
+        assert row_str(r, 2) == "NULL|NULL"
+        assert row_str(r, 3) == "123.45|99999999999999999999999999999999999999"
+        let f = q(mut s, "SELECT d128 FROM read_parquet('/dict_dec.parquet') WHERE d128 = 123.45 ORDER BY d128")?
+        assert f.rows() == 2
+    }
+}
+
+test "Parquet BOOLEAN and FLOAT PyArrow fixtures plain and dictionary" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/pf_plain.parquet", std.sys.Fs.read("tests/parquet_bool_float_plain_fixture.parquet")?)
+        s.db.add_file("/pf_dict.parquet", std.sys.Fs.read("tests/parquet_bool_float_dict_fixture.parquet")?)
+        for path in ["/pf_plain.parquet", "/pf_dict.parquet"] {
+            let r = q(mut s, "SELECT flag, score FROM read_parquet('$path')")?
+            assert r.rows() == 6
+            assert row_str(r, 0) == "true|1.5"
+            assert row_str(r, 1) == "false|NaN"
+            assert row_str(r, 2) == "NULL|NULL"
+            assert row_str(r, 3) == "true|0.0"
+            assert row_str(r, 4) == "false|0.10000000149011612"
+            assert row_str(r, 5) == "true|16777216.0"
+            let ty = q(mut s, "SELECT typeof(flag), typeof(score) FROM read_parquet('$path') LIMIT 1")?
+            assert row_str(ty, 0) == "BOOLEAN|DOUBLE"
+            let f = q(mut s, "SELECT flag, score FROM read_parquet('$path') WHERE flag = true ORDER BY score NULLS LAST")?
+            assert f.rows() == 3
+            assert row_str(f, 0) == "true|0.0"
+            assert row_str(f, 2) == "true|16777216.0"
+        }
+    }
+}
+
+test "Parquet BOOLEAN writer roundtrip with nulls and row groups" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE pbf (id BIGINT, flag BOOLEAN); INSERT INTO pbf VALUES (1, true), (2, false), (3, NULL), (4, true), (5, NULL), (6, false); COPY pbf TO '/pbf/out.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);")?
+    let r = q(mut s, "SELECT id, flag FROM read_parquet('/pbf/out.parquet') ORDER BY id")?
+    assert r.rows() == 6
+    assert row_str(r, 0) == "1|true"
+    assert row_str(r, 1) == "2|false"
+    assert row_str(r, 2) == "3|NULL"
+    assert row_str(r, 5) == "6|false"
+    let c = q(mut s, "SELECT COUNT(*), COUNT(flag), SUM(CASE WHEN flag THEN 1 ELSE 0 END) FROM read_parquet('/pbf/out.parquet')")?
+    assert row_str(c, 0) == "6|4|2"
+    let ty = q(mut s, "SELECT typeof(flag) FROM read_parquet('/pbf/out.parquet') LIMIT 1")?
+    assert row_str(ty, 0) == "BOOLEAN"
+}
+
+test "Parquet low-level FLOAT32 encoding roundtrip" {
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "f", table: "", ty: .Double })
+    schema.fields.push(duckblood.types.Field { name: "d", table: "", ty: .Double })
+    let rs = duckblood.types.ResultSet.empty(schema)
+    rs.chunk.push_row([duckblood.types.Value.Float(1.5), duckblood.types.Value.Float(1.5)])?
+    rs.chunk.push_row([duckblood.types.Value.Float(0.1), duckblood.types.Value.Float(0.1)])?
+    rs.chunk.push_row([duckblood.types.Value.Null, duckblood.types.Value.Null])?
+    let cols: Vec<u64> = [0u64]
+    let bytes = parquet.write_result_with_float32_columns(rs, parquet.WriteOptions.default(), cols)?
+    let meta = parquet.read_metadata_slice(bytes.view_of())?
+    assert meta.leaves[0].phys_type == .Float
+    assert meta.leaves[1].phys_type == .Double
+    let t = parquet.read_table_slice_projected(bytes.view_of(), [0, 1], [])?
+    assert t.row_count == 3
+    assert duckblood.types.value_identical(t.columns[0].values[0], .Float(1.5))
+    assert duckblood.types.value_identical(t.columns[0].values[1], .Float(0.10000000149011612))
+    assert duckblood.types.value_identical(t.columns[1].values[1], .Float(0.1))
+    assert t.columns[0].values[2].is_null()
+}
+
+test "Parquet nested LIST STRUCT fixture V2 and dictionary columns" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/nested.parquet", std.sys.Fs.read("tests/parquet_nested_fixture.parquet")?)
+        s.db.add_file("/nested_dict.parquet", std.sys.Fs.read("tests/parquet_nested_dict_fixture.parquet")?)
+        let r = q(mut s, "SELECT id, name, l, ll, s, sl FROM read_parquet('/nested.parquet') ORDER BY id")?
+        assert r.rows() == 4
+        assert row_str(r, 0) == "1|a|[1, 2]|[[1], [2, 3]]|{'x': 1, 'y': a}|[{'x': 1, 'y': NULL}, {'x': 2, 'y': NULL}]"
+        assert row_str(r, 1) == "2|NULL|NULL|[]|{'x': NULL, 'y': NULL}|[]"
+        assert row_str(r, 2) == "3|c|[]|NULL|NULL|NULL"
+        assert row_str(r, 3) == "4|d|[3]|[[4]]|{'x': 4, 'y': d}|[NULL, {'x': 3, 'y': NULL}]"
+        let ty = q(mut s, "SELECT typeof(l), typeof(ll), typeof(s), typeof(sl) FROM read_parquet('/nested.parquet') LIMIT 1")?
+        assert row_str(ty, 0) == "INTEGER[]|INTEGER[][]|STRUCT|LIST"
+        let d = q(mut s, "SELECT id, l, s FROM read_parquet('/nested_dict.parquet') ORDER BY id")?
+        assert d.rows() == 4
+        assert row_str(d, 0) == "1|[1, 1]|{'x': 1, 'y': aa}"
+        assert row_str(d, 1) == "2|NULL|{'x': 1, 'y': NULL}"
+        assert row_str(d, 2) == "3|[]|NULL"
+        assert row_str(d, 3) == "4|[2, 1]|{'x': 2, 'y': aa}"
+        let ba = q(mut s, "SELECT bool_and(l IS NULL), bool_or(l IS NULL) FROM read_parquet('/nested.parquet')")?
+        assert row_str(ba, 0) == "false|true"
+    }
+}
+
+test "Parquet nested LIST STRUCT writer multi row group and derived list-of-struct" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE nt (id BIGINT, l BIGINT[], ll BIGINT[][], s STRUCT(x INTEGER, y VARCHAR)); INSERT INTO nt VALUES (1, [1,2], [[1],[2,3]], {'x': 10, 'y': 'a'}), (2, NULL, [], NULL), (3, [], NULL, {'x': NULL, 'y': NULL}); COPY nt TO '/nt_all/out.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);")?
+    let r = q(mut s, "SELECT id, l, ll, s FROM read_parquet('/nt_all/out.parquet') ORDER BY id")?
+    assert r.rows() == 3
+    assert row_str(r, 0) == "1|[1, 2]|[[1], [2, 3]]|{'x': 10, 'y': a}"
+    assert row_str(r, 1) == "2|NULL|[]|NULL"
+    assert row_str(r, 2) == "3|[]|NULL|{'x': NULL, 'y': NULL}"
+    let ty = q(mut s, "SELECT typeof(l), typeof(ll), typeof(s) FROM read_parquet('/nt_all/out.parquet') LIMIT 1")?
+    assert row_str(ty, 0) == "INTEGER[]|INTEGER[][]|STRUCT"
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS id, [{'x': 1, 'y': 'a'}] AS sl) TO '/nt_all/sl.parquet' (FORMAT PARQUET);")?
+    let sl = q(mut s, "SELECT id, sl FROM read_parquet('/nt_all/sl.parquet')")?
+    assert sl.rows() == 1 && row_str(sl, 0) == "1|[{'x': 1, 'y': a}]"
+}

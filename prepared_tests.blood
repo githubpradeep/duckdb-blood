@@ -1,0 +1,185 @@
+namespace duckblood.prepared_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "prepare execute parameter variants select and dml" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE pp(i INTEGER, s VARCHAR); INSERT INTO pp VALUES (1, 'one'), (2, 'two'), (3, 'three'); PREPARE sel AS SELECT i, s FROM pp WHERE i = $1;")?
+    let r1 = q(mut s, "EXECUTE sel(2)")?
+    assert r1.rows() == 1 && row_str(r1, 0) == "2|two"
+    let _ = exec_script(mut s, "PREPARE qmarks AS SELECT CAST(?1 AS INTEGER), CAST(?2 AS VARCHAR);")?
+    let r2 = q(mut s, "EXECUTE qmarks(42, 'x')")?
+    assert row_str(r2, 0) == "42|x"
+    let _ = exec_script(mut s, "PREPARE anon AS SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER);")?
+    assert row_str(q(mut s, "EXECUTE anon(3, 4)")?, 0) == "7"
+    let _ = exec_script(mut s, "PREPARE ins AS INSERT INTO pp VALUES ($1, $2); PREPARE upd AS UPDATE pp SET s = $1 WHERE i = $2; PREPARE del AS DELETE FROM pp WHERE i = $1;")?
+    let _ = exec_script(mut s, "EXECUTE ins(4, 'four'); EXECUTE upd('updated', 2); EXECUTE del(1);")?
+    let rows = q(mut s, "SELECT i, s FROM pp ORDER BY i")?
+    assert rows.rows() == 3 && row_str(rows, 0) == "2|updated" && row_str(rows, 1) == "3|three" && row_str(rows, 2) == "4|four"
+    let _ = exec_script(mut s, "PREPARE nullins AS INSERT INTO pp VALUES (?1, ?2); EXECUTE nullins(NULL, NULL); PREPARE nullupd AS UPDATE pp SET s = ?1 WHERE i IS NULL; EXECUTE nullupd('n'); PREPARE nulldel AS DELETE FROM pp WHERE i IS NULL; EXECUTE nulldel;")?
+    assert q(mut s, "SELECT COUNT(*) FROM pp")?.cell(0, 0).to_sql() == "3"
+    assert expect_error(mut s, "EXECUTE sel(1, 2)")
+    assert expect_error(mut s, "EXECUTE anon(1)")
+    assert expect_error(mut s, "EXECUTE missing_stmt(1)")
+    assert expect_error(mut s, "SELECT * FROM pp WHERE i = $1")
+    let _ = exec_script(mut s, "DEALLOCATE sel;")?
+    assert expect_error(mut s, "EXECUTE sel(2)")
+    let _ = exec_script(mut s, "DEALLOCATE missing_stmt;")?
+    let _ = exec_script(mut s, "PREPARE pstr AS SELECT 'it''s', CAST($1 AS VARCHAR);")?
+    assert row_str(q(mut s, "EXECUTE pstr('a''b')")?, 0) == "it's|a'b"
+}
+
+test "prepared dml cte side effects transactions invalidation and rebind" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE pt(i INTEGER, j INTEGER); PREPARE pcte AS WITH ins AS (INSERT INTO pt VALUES ($1, $2) RETURNING i) SELECT * FROM ins;")?
+    let r1 = q(mut s, "EXECUTE pcte(7, 77)")?
+    assert r1.rows() == 1 && row_str(r1, 0) == "7"
+    assert row_str(q(mut s, "SELECT i, j FROM pt WHERE i = 7")?, 0) == "7|77"
+    let _ = exec_script(mut s, "PREPARE pflag AS SELECT * FROM pt WHERE i = $1;")?
+    assert q(mut s, "EXECUTE pflag(7)")?.rows() == 1
+    let _ = exec_script(mut s, "BEGIN; EXECUTE pcte(8, 88); ROLLBACK;")?
+    assert q(mut s, "SELECT COUNT(*) FROM pt")?.cell(0, 0).to_sql() == "1"
+    assert q(mut s, "EXECUTE pflag(7)")?.rows() == 1
+    let _ = exec_script(mut s, "CREATE TABLE ptemp(x INTEGER); PREPARE pdrop AS SELECT * FROM ptemp; EXECUTE pdrop; DROP TABLE ptemp CASCADE;")?
+    assert expect_error(mut s, "EXECUTE pdrop")
+    let _ = exec_script(mut s, "CREATE TABLE pnew(x INTEGER); INSERT INTO pnew VALUES (1); PREPARE psel AS SELECT x FROM pnew WHERE x = $1; INSERT INTO pnew VALUES (2); EXECUTE psel(2);")?
+    assert row_str(q(mut s, "EXECUTE psel(2)")?, 0) == "2"
+}
+
+test "prepared named parameter matching ordering mixing and errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "PREPARE q123 AS SELECT $$param, $$other_name, $$param; CREATE TABLE pn_t(id INTEGER, v VARCHAR); PREPARE ins AS INSERT INTO pn_t VALUES ($$id, $$v);")?
+    let r = q(mut s, "EXECUTE q123(other_name := 3, param := 5)")?
+    assert r.rows() == 1 && row_str(r, 0) == "5|3|5"
+    let _ = exec_script(mut s, "EXECUTE ins(v := 'a''b', id := 1); EXECUTE ins(id := 2, v := NULL); PREPARE lit AS SELECT '$$param', $$param;")?
+    let rows = q(mut s, "SELECT id, v FROM pn_t ORDER BY id")?
+    assert rows.rows() == 2 && row_str(rows, 0) == "1|a'b" && row_str(rows, 1) == "2|NULL"
+    assert row_str(q(mut s, "EXECUTE lit(param := 'ok')")?, 0) == "$$param|ok"
+    assert error_message(mut s, "PREPARE qm AS SELECT $$1, $$param, $$2").contains("Mixing named and positional parameters is not supported yet")
+    assert error_message(mut s, "EXECUTE q123(param := 5, 3)").contains("Mixing named parameters and positional parameters is not supported yet")
+    assert error_message(mut s, "EXECUTE q123(5, other_name := 3)").contains("Mixing named parameters and positional parameters is not supported yet")
+    assert error_message(mut s, "PREPARE qpos AS SELECT $$1, ?, $$2; EXECUTE qpos(a, 2, 0)").contains("Only scalar parameters, named parameters or NULL supported for EXECUTE")
+    let _ = exec_script(mut s, "PREPARE q03 AS SELECT $$aa, $$bb, $$cc, $$dd, $$ee;")?
+    let miss = error_message(mut s, "EXECUTE q03(aa := 1, bb := 2)")
+    assert miss == "Invalid Input Error: Values were not provided for the following parameters: cc, dd, ee"
+    assert error_message(mut s, "EXECUTE q03(aa := 1, bb := 2, cc := 3, dd := 4, ee := 5, zz := 6)").contains("Invalid named parameter 'zz'")
+    assert error_message(mut s, "EXECUTE q03(aa := 1, AA := 2, bb := 3, cc := 4, dd := 5, ee := 6)").contains("Duplicate named parameter")
+}
+
+test "prepare time validation statement kinds binding and executable plans" {
+    let s = duckblood.executor.Session.new()
+    assert error_message(mut s, "PREPARE pv_missing AS SELECT * FROM no_such_table").contains("does not exist")
+    assert error_message(mut s, "PREPARE pv_col AS SELECT nope FROM (VALUES (1)) s(a)").contains("column 'nope' not found")
+    assert error_message(mut s, "PREPARE pv_explain AS EXPLAIN SELECT 1").contains("not a preparable statement")
+    assert error_message(mut s, "PREPARE pv_create AS CREATE TABLE x(i INTEGER)").contains("not preparable")
+    let _ = exec_script(mut s, "CREATE TABLE pv_t(i INTEGER, s VARCHAR); CREATE TABLE pv_u(id INTEGER); PREPARE pv_ins AS INSERT INTO pv_t VALUES (?, ?); PREPARE pv_upd AS UPDATE pv_t SET i = $1 WHERE s = $2; PREPARE pv_del AS DELETE FROM pv_t WHERE i = ?; PREPARE pv_sel AS SELECT i, s FROM pv_t WHERE i = $1;")?
+    assert error_message(mut s, "PREPARE pv_badins AS INSERT INTO pv_t VALUES (?, ?, ?)").contains("expects 2 values, got 3")
+    assert error_message(mut s, "PREPARE pv_badupd AS UPDATE pv_t SET nope = ?").contains("column 'nope' does not exist")
+    assert error_message(mut s, "PREPARE pv_baddel AS DELETE FROM pv_t WHERE nope = ?").contains("column 'nope' not found")
+    assert error_message(mut s, "PREPARE pv_badmerge AS MERGE INTO pv_t USING no_such_source AS src ON pv_t.i = src.id WHEN NOT MATCHED THEN INSERT VALUES (src.id, 'x')").contains("does not exist")
+    let _ = exec_script(mut s, "EXECUTE pv_ins(1, 'a'); EXECUTE pv_ins(3, 'c'); EXECUTE pv_upd(2, 'a'); EXECUTE pv_del(3); EXECUTE pv_sel(2);")?
+    assert row_str(q(mut s, "SELECT i, s FROM pv_t")?, 0) == "2|a"
+    let _ = exec_script(mut s, "PREPARE pv_bool AS SELECT NOT($1), 10 + $2, 4 IN (2, 3, $3);")?
+    assert row_str(q(mut s, "EXECUTE pv_bool(1, 2, 4)")?, 0) == "false|12|true"
+}
+
+test "prepared mixed parameter casts case coercion and boolean comparisons" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "PREPARE pm1 AS SELECT $1::INT, $1::BIGINT; PREPARE pm2 AS SELECT $1::VARCHAR, $1::DATE; PREPARE pm3 AS SELECT CONCAT($1::TINYINT, $1);")?
+    assert row_str(q(mut s, "EXECUTE pm1(42)")?, 0) == "42|42"
+    assert row_str(q(mut s, "EXECUTE pm2('1992-01-01')")?, 0) == "1992-01-01|1992-01-01"
+    assert row_str(q(mut s, "EXECUTE pm3(42)")?, 0) == "4242"
+    let _ = exec_script(mut s, "PREPARE pm4 AS SELECT * FROM (VALUES ('body')) t(field) WHERE CASE WHEN $1 IS NULL THEN 1 ELSE field IN (SELECT * FROM (SELECT UNNEST(string_split($1, ','))) AS fsq) END;")?
+    assert row_str(q(mut s, "EXECUTE pm4('body')")?, 0) == "body"
+    assert row_str(q(mut s, "SELECT CASE WHEN TRUE THEN 1 ELSE FALSE END, CASE WHEN FALSE THEN 1 ELSE FALSE END")?, 0) == "true|false"
+    let _ = exec_script(mut s, "PREPARE pi1 AS SELECT ? = 2.0; PREPARE pi2 AS SELECT 2.0 IN (1.0, 1.5, ?); PREPARE pi3 AS SELECT ? IN (1.0, 1.5, 2.0);")?
+    assert row_str(q(mut s, "EXECUTE pi1(2.0)")?, 0) == "true"
+    assert row_str(q(mut s, "EXECUTE pi2(2.0)")?, 0) == "true"
+    assert row_str(q(mut s, "EXECUTE pi2(2.5)")?, 0) == "false"
+    assert row_str(q(mut s, "EXECUTE pi3(2.0)")?, 0) == "true"
+    assert row_str(q(mut s, "EXECUTE pi3(2.5)")?, 0) == "false"
+}
+
+test "prepared unknown anchors null coalesce windows and unary minus" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "PREPARE pu1 AS SELECT COALESCE(COALESCE(NULL, $1) / 42::BIGINT, 0.5); PREPARE pu2 AS SELECT COALESCE(CASE WHEN FALSE THEN $1 ELSE NULL END / 42::BIGINT, 0.5); PREPARE pu3 AS SELECT SUM($1) OVER (); PREPARE pu4 AS SELECT UNNEST($1) UNION ALL SELECT * FROM range(1) WHERE $1::INT[] = [1]; PREPARE pu5 AS SELECT - ?;")?
+    assert row_str(q(mut s, "EXECUTE pu1(42)")?, 0) == "1.0"
+    assert row_str(q(mut s, "EXECUTE pu2(42)")?, 0) == "0.5"
+    assert row_str(q(mut s, "EXECUTE pu3(2)")?, 0) == "2"
+    assert row_str(q(mut s, "EXECUTE pu3(0.5)")?, 0) == "0.5"
+    let u = q(mut s, "EXECUTE pu4([1])")?
+    assert u.rows() == 2 && row_str(u, 0) == "1" && row_str(u, 1) == "0"
+    assert row_str(q(mut s, "EXECUTE pu5(5)")?, 0) == "-5"
+}
+
+test "prepared dml rebind boolean output list helpers and scalar casts" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE pdm(id INTEGER); PREPARE pdm_del AS DELETE FROM pdm WHERE id = ?;")?
+    let stmts = duckblood.parser.parse_sql("EXECUTE pdm_del(NULL)")?
+    let out = s.execute(stmts[0].clone())?
+    assert out.message == "DELETE 0"
+    let _ = exec_script(mut s, "PREPARE pbool AS SELECT ?::INTEGER IN (?::INTEGER, ?::INTEGER, ?::INTEGER);")?
+    assert row_str(q(mut s, "EXECUTE pbool(1, 2, 3, 1)")?, 0) == "true"
+    let _ = exec_script(mut s, "PREPARE pl1 AS SELECT list_aggregate(?, 'min'); PREPARE pl2 AS SELECT array_slice(?, 1, 2); PREPARE pl3 AS SELECT flatten(?); PREPARE pl4 AS SELECT list_extract(?, 2);")?
+    assert row_str(q(mut s, "EXECUTE pl1([1, 2, 3])")?, 0) == "1"
+    assert row_str(q(mut s, "EXECUTE pl1(['hello', 'world'])")?, 0) == "hello"
+    assert q(mut s, "SELECT 1")?.cell(0, 0).to_sql() == "1"
+    assert row_str(q(mut s, "EXECUTE pl2([1, 2, 3])")?, 0) == "[1, 2]"
+    assert row_str(q(mut s, "EXECUTE pl2('123')")?, 0) == "12"
+    assert row_str(q(mut s, "EXECUTE pl3([[1, 2, 3], [4, 5]])")?, 0) == "[1, 2, 3, 4, 5]"
+    assert row_str(q(mut s, "EXECUTE pl4([10, 20, 30])")?, 0) == "20"
+    let _ = exec_script(mut s, "PREPARE psel AS SELECT to_years($1), CAST(list_value($1) AS BIGINT[]);")?
+    let _ = exec_script(mut s, "EXECUTE psel(1);")?
+    assert row_str(q(mut s, "SELECT CAST(list_value(1) AS BIGINT[])")?, 0) == "[1]"
+}

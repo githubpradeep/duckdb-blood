@@ -1,0 +1,1563 @@
+namespace parquet
+
+// Flat Parquet writer used by SQL `COPY ... TO ... (FORMAT PARQUET)`.
+// Produces one or more row groups (configurable row_group_size) with one PLAIN V1 data page
+// per column per row group, OPTIONAL columns (RLE definition levels), UNCOMPRESSED or SNAPPY
+// page compression, and a Thrift TCompactProtocol footer. Supported physical types mirror
+// the vendored reader: INT64 (BIGINT), DOUBLE, BYTE_ARRAY (VARCHAR).
+
+struct Tw {
+    out: std.bytes.Bytes
+    last: i64
+}
+
+fn tw_new() -> Tw {
+    Tw { out: std.bytes.Bytes.with_capacity(128), last: 0 }
+}
+pub struct WriteOptions {
+    pub row_group_size: u64
+    pub compression: CompressionCodec
+    pub write_bloom_filters: bool
+}
+
+pub fn WriteOptions.default() -> WriteOptions {
+    WriteOptions { row_group_size: 122880, compression: .Snappy, write_bloom_filters: true }
+}
+
+struct RGColMeta {
+    nrows: u64
+    offset: u64
+    uncompressed_size: u64
+    compressed_size: u64
+    stats: ColStatsBytes
+    bloom_offset: u64
+    bloom_len: u64
+}
+
+struct RGLevelMeta {
+    columns: Vec<RGColMeta>
+    num_rows: u64
+    total_uncompressed: u64
+    total_compressed: u64
+}
+
+struct ColStatsBytes {
+    null_count: u64
+    has_minmax: bool
+    min_bytes: Vec<u8>
+    max_bytes: Vec<u8>
+}
+
+fn tw_uleb_basic(mut out: std.bytes.Bytes, v0: u64) {
+    let v = v0
+    while v >= 128 {
+        out.push_byte(((v & 127) | 128).to_u8())
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+fn tw_uleb(mut w: Tw, v: u64) {
+    tw_uleb_basic(mut w.out, v)
+}
+
+@overflow(wrap)
+fn tw_zigzag(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)).to_u64()
+}
+
+fn tw_header(mut w: Tw, fid: i64, ctype: u8) {
+    let delta = fid - w.last
+    if delta > 0 && delta <= 15 {
+        w.out.push_byte(((delta << 4) | ctype.to_i64()).to_u8())
+    } else {
+        w.out.push_byte(ctype)
+        tw_uleb(mut w, tw_zigzag(fid))
+    }
+    w.last = fid
+}
+
+fn tw_i32(mut w: Tw, fid: i64, val: i32) {
+    tw_header(mut w, fid, 5)
+    tw_uleb(mut w, tw_zigzag(val.to_i64()))
+}
+
+fn tw_i64(mut w: Tw, fid: i64, val: i64) {
+    tw_header(mut w, fid, 6)
+    tw_uleb(mut w, tw_zigzag(val))
+}
+
+fn tw_binary_body(mut w: Tw, s: str) {
+    tw_uleb(mut w, s.len())
+    for i in 0..s.len() {
+        w.out.push_byte(s.byte(i))
+    }
+}
+
+fn tw_binary(mut w: Tw, fid: i64, s: str) {
+    tw_header(mut w, fid, 8)
+    tw_binary_body(mut w, s)
+}
+
+fn tw_list_header(mut w: Tw, elem_type: u8, count: u64) {
+    if count < 15 {
+        w.out.push_byte(((count << 4) | elem_type.to_u64()).to_u8())
+    } else {
+        w.out.push_byte((0xF0 | elem_type.to_u64()).to_u8())
+        tw_uleb(mut w, count)
+    }
+}
+
+fn tw_stop(mut w: Tw) {
+    w.out.push_byte(0)
+}
+
+priv fn type_code_of(t: duckblood.types.DataType) -> i32 fails { Error } {
+    match t {
+        .Boolean => 0,
+        .Integer | .TimestampTz => 2,
+        .Double => 5,
+        .Varchar => 6,
+        .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval => 7,
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar | .Struct | .Map | .Any | .Date | .Timestamp | .Time | .UInt8 | .UInt16 | .UInt32 | .UInt64 => fail .UnsupportedType { code: 0 },
+    }
+}
+
+priv fn write_schema_element_typed(mut w: Tw, name: str, tcode: i32, ty: duckblood.types.DataType) {
+    w.last = 0
+    tw_i32(mut w, 1, tcode)
+    if duckblood.types.is_decimal_type(ty) || ty == .HugeInt || ty == .UHugeInt {
+        let p = if ty == .HugeInt || ty == .UHugeInt { 39i64 } else { duckblood.types.decimal_precision(ty) }
+        let wlen = if p >= 39i64 { 24i64 } else { pq_decimal_width(p) }
+        tw_i32(mut w, 2, wlen.to_i32())
+    } else if ty == .Interval {
+        tw_i32(mut w, 2, 12)
+    }
+    tw_i32(mut w, 3, 1)
+    tw_binary(mut w, 4, name)
+    if duckblood.types.is_decimal_type(ty) {
+        let p = duckblood.types.decimal_precision(ty)
+        let sc = duckblood.types.decimal_scale(ty)
+        tw_i32(mut w, 6, 5)
+        tw_i32(mut w, 7, sc.to_i32())
+        tw_i32(mut w, 8, p.to_i32())
+    } else if ty == .HugeInt || ty == .UHugeInt {
+        tw_i32(mut w, 6, 5)
+        tw_i32(mut w, 7, 0)
+        tw_i32(mut w, 8, 39)
+    } else if ty == .TimestampTz {
+        tw_i32(mut w, 6, 10)
+    } else if ty == .Interval {
+        tw_i32(mut w, 6, 21)
+    } else if ty == .Varchar {
+        tw_i32(mut w, 6, 0)
+    }
+    tw_stop(mut w)
+}
+
+fn pq_decimal_width(p: i64) -> i64 {
+    if p >= 39i64 {
+        return 24i64
+    }
+    let w = (p * 3322i64 + 1000i64 + 7999i64) / 8000i64
+    if w < 1i64 { 1i64 } else { w }
+}
+
+fn pq_fixed_pad(raw: Vec<u8>, width: i64) -> Vec<u8> fails { Error } {
+    if width < 1i64 || raw.len() > width.to_u64() {
+        fail .InvalidPage
+    }
+    let fill: u8 = if raw.len() > 0u64 && (raw[0] & 0x80u8) != 0u8 { 0xffu8 } else { 0x00u8 }
+    let out: Vec<u8> = Vec.with_capacity_u8(width.to_u64())
+    let pad = width.to_u64() - raw.len()
+    for _ in 0..pad {
+        out.push(fill)
+    }
+    for i in 0..raw.len() {
+        out.push(raw[i])
+    }
+    out
+}
+
+fn pq_interval_bytes(v: duckblood.types.Value) -> Vec<u8> fails { Error } {
+    match v {
+        .Interval(months, days, micros) => {
+            if months < 0i64 || days < 0i64 || micros < 0i64 {
+                fail .InvalidPage
+            }
+            let d = days
+            let us = micros
+            if us / 1000i64 > 4294967295i64 {
+                d += us / 86400000000i64
+                us = us % 86400000000i64
+            }
+            if d > 2147483647i64 || months > 2147483647i64 || us / 1000i64 > 4294967295i64 {
+                fail .InvalidPage
+            }
+            let out = std.bytes.Bytes.with_capacity(12u64)
+            out.push_u32_le(months.to_u32())
+            out.push_u32_le(d.to_u32())
+            out.push_u32_le((us / 1000i64).to_u32())
+            std.bytes.Bytes.into_vec(move out)
+        },
+        _ => fail .InvalidPage,
+    }
+}
+
+fn pq_value_flba(v: duckblood.types.Value, ty: duckblood.types.DataType) -> Vec<u8> fails { Error } {
+    if ty == .Interval {
+        return pq_interval_bytes(v)?
+    }
+    let p = if ty == .HugeInt || ty == .UHugeInt { 39i64 } else { duckblood.types.decimal_precision(ty) }
+    let width = if p >= 39i64 { 24i64 } else { pq_decimal_width(p) }
+    let raw = pq_value_decimal_bytes(v)?
+    pq_fixed_pad(raw, width)?
+}
+
+fn pq_twos_lo(lo: u64) -> u64 {
+    if lo == 0u64 { 0u64 } else { 18446744073709551615u64 - lo + 1u64 }
+}
+
+fn pq_twos_hi(hi: u64, lo: u64) -> u64 {
+    if lo == 0u64 { 18446744073709551615u64 - hi + 1u64 } else { 18446744073709551615u64 - hi }
+}
+
+fn pq_decimal_bytes(neg: bool, hi: u64, lo: u64, unsigned_val: bool) -> Vec<u8> {
+    let h = hi
+    let l = lo
+    if neg && (hi != 0u64 || lo != 0u64) {
+        l = pq_twos_lo(lo)
+        h = pq_twos_hi(hi, lo)
+    }
+    let base: Vec<u8> = Vec.with_capacity_u8(17)
+    if unsigned_val && ((h >> 63u64) & 1u64) != 0u64 {
+        base.push(0u8)
+    }
+    for k in 0..8u64 {
+        let sh = (7u64 - k) * 8u64
+        base.push(((h >> sh) & 0xffu64).to_u8())
+    }
+    for k in 0..8u64 {
+        let sh = (7u64 - k) * 8u64
+        base.push(((l >> sh) & 0xffu64).to_u8())
+    }
+    let start: u64 = 0u64
+    let first_neg = (base[0] & 0x80u8) != 0u8
+    while start + 1u64 < base.len() {
+        let b0 = base[start]
+        let b1 = base[start + 1u64]
+        let next_neg = (b1 & 0x80u8) != 0u8
+        if (b0 == 0u8 && !next_neg && !first_neg) || (b0 == 0xffu8 && next_neg && first_neg) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    base.slice(start, base.len())
+}
+
+fn pq_value_decimal_bytes(v: duckblood.types.Value) -> Vec<u8> fails { Error } {
+    match v {
+        .Decimal(neg, hi, lo, _) => pq_decimal_bytes(neg, hi, lo, false),
+        .HugeInt(neg, hi, lo) => pq_decimal_bytes(neg, hi, lo, false),
+        .UHugeInt(hi, lo) => pq_decimal_bytes(false, hi, lo, true),
+        _ => fail .InvalidPage,
+    }
+}
+
+priv fn write_schema_element(mut w: Tw, is_root: bool, name: str, tcode: i32, ncols: u64) {
+    w.last = 0
+    if is_root {
+        tw_binary(mut w, 4, name)
+        tw_i32(mut w, 5, ncols.to_i32())
+    } else {
+        tw_i32(mut w, 1, tcode)
+        tw_i32(mut w, 3, 1)
+        tw_binary(mut w, 4, name)
+    }
+    tw_stop(mut w)
+}
+
+fn tw_binary_bytes(mut w: Tw, fid: i64, data: Vec<u8>) {
+    tw_header(mut w, fid, CT_BINARY)
+    tw_uleb(mut w, data.len())
+    for i in 0..data.len() {
+        w.out.push_byte(data[i])
+    }
+}
+
+fn tw_bool_field(mut w: Tw, fid: i64, val: bool) {
+    tw_header(mut w, fid, if val { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+fn encode_stat_value(v: duckblood.types.Value, ty: duckblood.types.DataType, as_float32: bool) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(16)
+    if ty == .Boolean {
+        match v {
+            .Bool(x) => b.push_byte(if x { 1u8 } else { 0u8 }),
+            _ => fail .InvalidPage,
+        }
+    } else if ty == .Integer {
+        match v {
+            .Int(x) => b.push_u64_le(x.to_u64()),
+            _ => fail .InvalidPage,
+        }
+    } else if ty == .Double {
+        match v {
+            .Float(f) => {
+                if as_float32 {
+                    b.push_u32_le(f.to_f32().to_bits())
+                } else {
+                    b.push_u64_le(f.to_bits())
+                }
+            },
+            _ => fail .InvalidPage,
+        }
+    } else if ty == .Varchar {
+        match v {
+            .Text(s) => {
+                for i in 0..s.len() {
+                    b.push_byte(s.byte(i))
+                }
+            },
+            _ => fail .InvalidPage,
+        }
+    } else if duckblood.types.is_decimal_type(ty) || ty == .HugeInt || ty == .UHugeInt || ty == .Interval {
+        let bytes = pq_value_flba(v, ty)?
+        for i in 0..bytes.len() {
+            b.push_byte(bytes[i])
+        }
+    } else if ty == .TimestampTz {
+        match v {
+            .TimestampTz(us) => b.push_u64_le(us.to_u64()),
+            _ => fail .InvalidPage,
+        }
+    } else {
+        fail .UnsupportedType { code: 0 }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn compute_column_stats(values: Vec<duckblood.types.Value>, ty: duckblood.types.DataType, as_float32: bool) -> ColStatsBytes fails { Error } {
+    let null_count: u64 = 0
+    let has = false
+    let bad_float = false
+    let min_v = duckblood.types.Value.Null
+    let max_v = duckblood.types.Value.Null
+    for i in 0..values.len() {
+        let v0 = values[i].clone()
+        if v0.is_null() {
+            null_count += 1
+            continue
+        }
+        let v = v0
+        if ty == .Double {
+            match v {
+                .Float(f) => {
+                    if std.f64.is_nan(f) { bad_float = true }
+                    if as_float32 {
+                        v = .Float(f.to_f32().to_f64())
+                    }
+                },
+                _ => fail .InvalidPage,
+            }
+        } else if ty == .Boolean {
+            match v {
+                .Bool(_) => (),
+                _ => fail .InvalidPage,
+            }
+        }
+        if !has {
+            min_v = v.clone()
+            max_v = v.clone()
+            has = true
+        } else {
+            if duckblood.types.compare_values(v.clone(), min_v.clone()) == .Less {
+                min_v = v.clone()
+            }
+            if duckblood.types.compare_values(v.clone(), max_v.clone()) == .Greater {
+                max_v = v.clone()
+            }
+        }
+    }
+    if !has || bad_float {
+        let empty: Vec<u8> = []
+        return ColStatsBytes { null_count: null_count, has_minmax: false, min_bytes: empty.clone(), max_bytes: empty }
+    }
+    let min_bytes = encode_stat_value(min_v, ty, as_float32)?
+    let max_bytes = encode_stat_value(max_v, ty, as_float32)?
+    ColStatsBytes { null_count: null_count, has_minmax: true, min_bytes: min_bytes, max_bytes: max_bytes }
+}
+
+fn write_statistics(mut w: Tw, st: ColStatsBytes) {
+    w.last = 0
+    tw_i64(mut w, 3, st.null_count.to_i64())
+    if st.has_minmax {
+        tw_binary_bytes(mut w, 5, st.max_bytes)
+        tw_binary_bytes(mut w, 6, st.min_bytes)
+        tw_bool_field(mut w, 7, true)
+        tw_bool_field(mut w, 8, true)
+    }
+    tw_stop(mut w)
+}
+
+priv fn writer_bloom_hash(v: duckblood.types.Value, as_float32: bool) -> Option<u64> {
+    match v {
+        .Int(x) => .Some(xxhash64_u64_le(x.to_u64())),
+        .Float(f) => if as_float32 { .Some(xxhash64_u32_le(f.to_f32().to_bits())) } else { .Some(xxhash64_u64_le(f.to_bits())) },
+        .Text(s) => .Some(xxhash64_str(s)),
+        _ => .None,
+    }
+}
+
+priv fn build_writer_bloom(values: Vec<duckblood.types.Value>, as_float32: bool) -> Option<BloomFilter> {
+    let entries: u64 = 0
+    for i in 0..values.len() {
+        if !values[i].is_null() {
+            entries += 1
+        }
+    }
+    if entries == 0 {
+        return .None
+    }
+    let bf = BloomFilter.new(entries)
+    for i in 0..values.len() {
+        let v = values[i].clone()
+        if v.is_null() {
+            continue
+        }
+        match writer_bloom_hash(v, as_float32) {
+            .Some(h) => bf.insert(h),
+            .None => (),
+        }
+    }
+    .Some(bf)
+}
+
+priv fn write_column_metadata(mut w: Tw, tcode: i32, col_path: Vec<str>, nrows: u64, total_uncompressed: u64, total_compressed: u64, offset: u64, codec: i32, stats: ColStatsBytes, bloom_offset: u64, bloom_len: u64) {
+    w.last = 0
+    tw_i32(mut w, 1, tcode)
+    tw_header(mut w, 2, 9)
+    tw_list_header(mut w, 5, 1)
+    tw_uleb(mut w, tw_zigzag(0))
+    tw_header(mut w, 3, 9)
+    tw_list_header(mut w, 8, col_path.len())
+    for pn in col_path {
+        tw_binary_body(mut w, pn)
+    }
+    tw_i32(mut w, 4, codec)
+    tw_i64(mut w, 5, nrows.to_i64())
+    tw_i64(mut w, 6, total_uncompressed.to_i64())
+    tw_i64(mut w, 7, total_compressed.to_i64())
+    tw_i64(mut w, 9, offset.to_i64())
+    tw_header(mut w, 12, 12)
+    write_statistics(mut w, stats)
+    if bloom_len > 0 {
+        w.last = 12
+        tw_i64(mut w, 14, bloom_offset.to_i64())
+        tw_i32(mut w, 15, bloom_len.to_i32())
+    }
+    tw_stop(mut w)
+}
+
+priv fn write_column_chunk(mut w: Tw, tcode: i32, col_path: Vec<str>, nrows: u64, total_uncompressed: u64, total_compressed: u64, offset: u64, codec: i32, stats: ColStatsBytes, bloom_offset: u64, bloom_len: u64) {
+    w.last = 0
+    tw_i64(mut w, 2, offset.to_i64())
+    tw_header(mut w, 3, 12)
+    write_column_metadata(mut w, tcode, col_path, nrows, total_uncompressed, total_compressed, offset, codec, stats, bloom_offset, bloom_len)
+    tw_stop(mut w)
+}
+
+priv fn write_page_header(nrows: u64, uncompressed_len: u64, compressed_len: u64) -> Vec<u8> {
+    let w = tw_new()
+    w.last = 0
+    tw_i32(mut w, 1, 0)
+    tw_i32(mut w, 2, uncompressed_len.to_i32())
+    tw_i32(mut w, 3, compressed_len.to_i32())
+    tw_header(mut w, 5, 12)
+    w.last = 0
+    tw_i32(mut w, 1, nrows.to_i32())
+    tw_i32(mut w, 2, 0)
+    tw_i32(mut w, 3, 3)
+    tw_i32(mut w, 4, 3)
+    tw_stop(mut w)
+    tw_stop(mut w)
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn encode_column_body(values: Vec<duckblood.types.Value>, ty: duckblood.types.DataType, as_float32: bool) -> Vec<u8> fails { Error } {
+    // Definition levels: RLE runs of bit_width 1, prefixed by their byte length.
+    let defstream = std.bytes.Bytes.with_capacity(values.len() + 4)
+    let r: u64 = 0
+    while r < values.len() {
+        let is_null = values[r].is_null()
+        let start = r
+        while r < values.len() && values[r].is_null() == is_null {
+            r += 1
+        }
+        tw_uleb_basic(mut defstream, (r - start) << 1)
+        defstream.push_byte(if is_null { 0 } else { 1 })
+    }
+    let body = std.bytes.Bytes.with_capacity(values.len() * 8 + 8)
+    body.push_u32_le(defstream.len().to_u32())
+    body.push_bytes(defstream.view_of())
+    if ty == .Boolean {
+        let nonnull: u64 = 0
+        for i in 0..values.len() {
+            if !values[i].is_null() { nonnull += 1 }
+        }
+        let nbytes = (nonnull + 7u64) / 8u64
+        let bits: Vec<u8> = Vec.with_capacity_u8(nbytes)
+        for _ in 0..nbytes {
+            bits.push(0u8)
+        }
+        let bi: u64 = 0
+        for i in 0..values.len() {
+            let v = values[i].clone()
+            if v.is_null() {
+                continue
+            }
+            match v {
+                .Bool(bval) => {
+                    if bval {
+                        let idx = bi >> 3u64
+                        bits[idx] = bits[idx] | (1u8 << (bi & 7u64).to_u8())
+                    }
+                    bi += 1
+                },
+                _ => fail .InvalidPage,
+            }
+        }
+        body.push_bytes(bits.view_of())
+        return std.bytes.Bytes.into_vec(move body)
+    }
+    for i in 0..values.len() {
+        let v = values[i].clone()
+        if v.is_null() {
+            continue
+        }
+        if ty == .Integer {
+            match v {
+                .Int(x) => body.push_u64_le(x.to_u64()),
+                _ => fail .InvalidPage,
+            }
+        } else if ty == .Double {
+            match v {
+                .Float(f) => {
+                    if as_float32 {
+                        body.push_u32_le(f.to_f32().to_bits())
+                    } else {
+                        body.push_u64_le(f.to_bits())
+                    }
+                },
+                _ => fail .InvalidPage,
+            }
+        } else if ty == .Varchar {
+            match v {
+                .Text(s) => {
+                    body.push_u32_le(s.len().to_u32())
+                    for bi in 0..s.len() {
+                        body.push_byte(s.byte(bi))
+                    }
+                },
+                _ => fail .InvalidPage,
+            }
+        } else if duckblood.types.is_decimal_type(ty) || ty == .HugeInt || ty == .UHugeInt || ty == .Interval {
+            let bytes = pq_value_flba(v, ty)?
+            for bi in 0..bytes.len() {
+                body.push_byte(bytes[bi])
+            }
+        } else if ty == .TimestampTz {
+            match v {
+                .TimestampTz(us) => body.push_u64_le(us.to_u64()),
+                _ => fail .InvalidPage,
+            }
+        } else {
+            fail .UnsupportedType { code: 0 }
+        }
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+struct WNode {
+    name: str
+    path: Vec<str>
+    rep_code: i32
+    is_leaf: bool
+    is_list: bool
+    leaf_index: u64
+    def_level: u64
+    rep_level: u64
+    children: Vec<u64>
+    ty: duckblood.types.DataType
+}
+
+struct WTree {
+    nodes: Vec<WNode>
+    tops: Vec<u64>
+    top_cols: Vec<u64>
+}
+
+struct WEntry {
+    leaf_index: u64
+    rep: u32
+    def: u32
+    val: duckblood.types.Value
+}
+
+struct WLeafStream {
+    reps: Vec<u32>
+    defs: Vec<u32>
+    vals: Vec<duckblood.types.Value>
+}
+
+fn w_is_nested_type(t: duckblood.types.DataType) -> bool {
+    duckblood.types.is_list_type(t) || t == .Struct
+}
+
+fn w_infer_value_type(v: duckblood.types.Value) -> Option<duckblood.types.DataType> {
+    match v {
+        .Null => .None,
+        .Bool(_) => .Some(.Boolean),
+        .Int(_) => .Some(.Integer),
+        .Float(_) => .Some(.Double),
+        .Text(_) => .Some(.Varchar),
+        .Decimal(_, _, _, sc) => .Some(.Decimal(38, std.num.min(sc, 38i64))),
+        .HugeInt(_, _, _) => .Some(.HugeInt),
+        .UHugeInt(_, _) => .Some(.UHugeInt),
+        .Date(_) => .Some(.Date),
+        .Timestamp(_) => .Some(.Timestamp),
+        .TimestampTz(_) => .Some(.TimestampTz),
+        .Time(_) => .Some(.Time),
+        .Interval(_, _, _) => .Some(.Interval),
+        .List(items) => {
+            let et: Option<duckblood.types.DataType> = .None
+            for it in items {
+                match w_infer_value_type(it) {
+                    .Some(t) => {
+                        match et {
+                            .None => et = .Some(t),
+                            .Some(prev) => if prev != t { et = .Some(.List) },
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match et {
+                .Some(t) => .Some(duckblood.types.list_of(t)),
+                .None => .Some(.List),
+            }
+        },
+        .Struct(_) => .Some(.Struct),
+        .Map(_) => .Some(.Map),
+        .UInt(_) => .Some(.Integer),
+    }
+}
+
+fn w_common_type(values: Vec<duckblood.types.Value>, declared: duckblood.types.DataType) -> Option<duckblood.types.DataType> {
+    if declared != .Any && declared != .List && declared != .Struct {
+        return .Some(declared)
+    }
+    let out: Option<duckblood.types.DataType> = .None
+    for v in values {
+        match w_infer_value_type(v) {
+            .Some(t) => {
+                match out {
+                    .None => out = .Some(t),
+                    .Some(prev) => {
+                        if prev != t {
+                            if duckblood.types.is_numeric_type(prev) && duckblood.types.is_numeric_type(t) {
+                                out = .Some(.Double)
+                            }
+                        }
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    if out is .Some(_) { return out }
+    if declared != .Any { return .Some(declared) }
+    .None
+}
+
+fn w_append_subtree(nodes: Vec<WNode>, sub: Vec<WNode>) -> (u64, Vec<WNode>) {
+    let out = nodes.clone()
+    let base = out.len()
+    for i in 0..sub.len() {
+        let nd0 = sub[i].clone()
+        let kids: Vec<u64> = []
+        for c in nd0.children {
+            kids.push(c + base)
+        }
+        out.push(WNode { name: nd0.name.clone(), path: nd0.path.clone(), rep_code: nd0.rep_code, is_leaf: nd0.is_leaf, is_list: nd0.is_list, leaf_index: nd0.leaf_index, def_level: nd0.def_level, rep_level: nd0.rep_level, children: kids, ty: nd0.ty })
+    }
+    (base, out)
+}
+
+fn build_w_subtree(name: str, base_path: Vec<str>, declared: duckblood.types.DataType, values: Vec<duckblood.types.Value>, parent_def: u64, parent_rep: u64, rep_code: i32, leaf_next: u64) -> (u64, Vec<WNode>) fails { Error } {
+    let path = base_path.clone()
+    path.push(name.clone())
+    let def_level: u64 = parent_def + (if rep_code == 0i32 { 0u64 } else { 1u64 })
+    let rep_level: u64 = parent_rep + (if rep_code == 2i32 { 1u64 } else { 0u64 })
+    let is_list = duckblood.types.is_list_type(declared)
+    if is_list {
+        let elem_decl: Option<duckblood.types.DataType> = if declared == .List { .None } else { duckblood.types.list_element(declared) }
+        let elem_values: Vec<duckblood.types.Value> = []
+        for v in values.clone() {
+            match v {
+                .List(items) => {
+                    for it in items {
+                        elem_values.push(it.clone())
+                    }
+                },
+                _ => (),
+            }
+        }
+        let et: duckblood.types.DataType = match elem_decl {
+            .Some(t) => t,
+            .None => match w_common_type(elem_values.clone(), .List) {
+                .Some(t) => if t == .List { .List } else { t },
+                .None => fail .UnsupportedSchema { msg: "cannot infer Parquet LIST element type" },
+            },
+        }
+        let list_children: u64 = 1u64
+        let repeated_def: u64 = def_level + 1u64
+        let repeated_rep: u64 = rep_level + 1u64
+        let elem_sub = build_w_subtree("element", path.clone(), et, elem_values, repeated_def, repeated_rep, 1i32, leaf_next)?
+        let nodes: Vec<WNode> = []
+        let list_path = path.clone()
+        let repeat_path = path.clone()
+        repeat_path.push("list")
+        nodes.push(WNode { name: name.clone(), path: list_path, rep_code: rep_code, is_leaf: false, is_list: true, leaf_index: 0u64, def_level: def_level, rep_level: rep_level, children: [1u64], ty: .List })
+        nodes.push(WNode { name: "list", path: repeat_path, rep_code: 2i32, is_leaf: false, is_list: false, leaf_index: 0u64, def_level: repeated_def, rep_level: repeated_rep, children: [2u64], ty: .Struct })
+        let merged = w_append_subtree(nodes, elem_sub.1)
+        // merged subtree nodes start at base=2; repeated group child should point to base
+        let out = merged.1
+        let base = merged.0
+        out[1] = WNode { name: "list", path: path.clone(), rep_code: 2i32, is_leaf: false, is_list: false, leaf_index: 0u64, def_level: repeated_def, rep_level: repeated_rep, children: [base], ty: .Struct }
+        let _ = list_children
+        return (elem_sub.0, out)
+    }
+    let has_struct_val = false
+    if declared == .Any {
+        for vv in values.clone() {
+            if vv is .Struct(_) {
+                has_struct_val = true
+            }
+        }
+    }
+    if declared == .Struct || (declared == .Any && has_struct_val) {
+        let field_names: Vec<str> = []
+        for v in values.clone() {
+            match v {
+                .Struct(fields) => {
+                    for f in fields {
+                        if !field_names.contains(f.0) {
+                            field_names.push(f.0.clone())
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        if field_names.len() == 0u64 {
+            fail .UnsupportedSchema { msg: "cannot infer Parquet STRUCT schema from empty or all-null values" }
+        }
+        let nodes: Vec<WNode> = [WNode { name: name.clone(), path: path.clone(), rep_code: rep_code, is_leaf: false, is_list: false, leaf_index: 0u64, def_level: def_level, rep_level: rep_level, children: [], ty: .Struct }]
+        let cur_nodes = nodes
+        let cur_leaf = leaf_next
+        let root_children: Vec<u64> = []
+        for fname in field_names {
+            let fvals: Vec<duckblood.types.Value> = []
+            for vi in 0..values.len() {
+                match values[vi] {
+                    .Struct(fields) => {
+                        let fv: duckblood.types.Value = .Null
+                        for f in fields {
+                            if duckblood.types.eq_name(f.0, fname) {
+                                fv = f.1.clone()
+                            }
+                        }
+                        fvals.push(fv)
+                    },
+                    .Null => fvals.push(.Null),
+                    _ => fail .InvalidPage,
+                }
+            }
+            let fdecl: duckblood.types.DataType = match w_common_type(fvals.clone(), .Any) {
+                .Some(t) => t,
+                .None => fail .UnsupportedSchema { msg: "cannot infer Parquet STRUCT field type for '$fname'" },
+            }
+            let sub = build_w_subtree(fname.clone(), path, fdecl, fvals, def_level, rep_level, 1i32, cur_leaf)?
+            cur_leaf = sub.0
+            let merged = w_append_subtree(cur_nodes, sub.1)
+            cur_nodes = merged.1
+            root_children.push(merged.0)
+        }
+        cur_nodes[0] = WNode { name: name.clone(), path: path.clone(), rep_code: rep_code, is_leaf: false, is_list: false, leaf_index: 0u64, def_level: def_level, rep_level: rep_level, children: root_children, ty: .Struct }
+        // Need return updated leaf counter and subtree from current nodes; cur_leaf tracked
+        return (cur_leaf, cur_nodes)
+    }
+    let leaf_ty: duckblood.types.DataType = match w_common_type(values.clone(), declared) {
+        .Some(t) => t,
+        .None => .Varchar,
+    }
+    if leaf_ty == .Struct || leaf_ty == .Map || duckblood.types.is_list_type(leaf_ty) {
+        fail .UnsupportedType { code: 0 }
+    }
+    let one: Vec<WNode> = [WNode { name: name.clone(), path: path.clone(), rep_code: rep_code, is_leaf: true, is_list: false, leaf_index: leaf_next, def_level: def_level, rep_level: rep_level, children: [], ty: leaf_ty }]
+    (leaf_next + 1u64, one)
+}
+
+fn wnode_leaves(tree: WTree, node_idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nd = tree.nodes[node_idx].clone()
+    if nd.is_leaf {
+        out.push(nd.leaf_index)
+    } else {
+        for c in nd.children {
+            for li in wnode_leaves(tree, c) {
+                out.push(li)
+            }
+        }
+    }
+    out
+}
+
+fn emit_w_entries(tree: WTree, node_idx: u64, value: duckblood.types.Value, rep_in: u32, parent_def: u64) -> Vec<WEntry> fails { Error } {
+    let nd = tree.nodes[node_idx].clone()
+    let out: Vec<WEntry> = []
+    if nd.is_leaf {
+        if value.is_null() {
+            out.push(WEntry { leaf_index: nd.leaf_index, rep: rep_in, def: parent_def.to_u32(), val: .Null })
+        } else {
+            out.push(WEntry { leaf_index: nd.leaf_index, rep: rep_in, def: nd.def_level.to_u32(), val: value.clone() })
+        }
+        return out
+    }
+    if nd.is_list {
+        let rep_idx = nd.children[0]
+        let rep_nd = tree.nodes[rep_idx].clone()
+        let elem_idx: u64 = if rep_nd.is_leaf {
+            rep_idx
+        } else {
+            if rep_nd.children.len() == 0u64 {
+                fail .UnsupportedSchema { msg: "LIST group has no element" }
+            }
+            rep_nd.children[0]
+        }
+        let leaves = wnode_leaves(tree.clone(), node_idx)
+        if value.is_null() {
+            for li in leaves {
+                out.push(WEntry { leaf_index: li, rep: rep_in, def: parent_def.to_u32(), val: .Null })
+            }
+            return out
+        }
+        match value {
+            .List(items) => {
+                if items.len() == 0u64 {
+                    for li in leaves {
+                        out.push(WEntry { leaf_index: li, rep: rep_in, def: nd.def_level.to_u32(), val: .Null })
+                    }
+                    return out
+                }
+                for idx in 0..items.len() {
+                    let elem_rep: u32 = if idx == 0u64 { rep_in } else { rep_nd.rep_level.to_u32() }
+                    for e in emit_w_entries(tree, elem_idx, items[idx].clone(), elem_rep, rep_nd.def_level)? {
+                        out.push(e.clone())
+                    }
+                }
+                return out
+            },
+            _ => fail .InvalidPage,
+        }
+    }
+    if value.is_null() {
+        for li in wnode_leaves(tree, node_idx) {
+            out.push(WEntry { leaf_index: li, rep: rep_in, def: parent_def.to_u32(), val: .Null })
+        }
+        return out
+    }
+    match value {
+        .Struct(fields) => {
+            for child in nd.children.clone() {
+                let cname = tree.nodes[child].name.clone()
+                let fv: duckblood.types.Value = .Null
+                for fi in 0..fields.len() {
+                    if duckblood.types.eq_name(fields[fi].0, cname) {
+                        fv = fields[fi].1.clone()
+                    }
+                }
+                for e in emit_w_entries(tree, child, fv, rep_in, nd.def_level)? {
+                    out.push(e.clone())
+                }
+            }
+            return out
+        },
+        _ => fail .InvalidPage,
+    }
+    out
+}
+
+fn encode_rle_levels(levels: Vec<u32>, max_level: u64) -> Vec<u8> {
+    let bw = level_bit_width(max_level)
+    if bw == 0u64 {
+        return []
+    }
+    let n = levels.len()
+    let ngroups = (n + 7u64) / 8u64
+    let out = std.bytes.Bytes.with_capacity(16 + ngroups * bw)
+    tw_uleb_basic(mut out, (ngroups << 1u64) | 1u64)
+    let plen = ngroups * bw
+    let payload: Vec<u8> = Vec.with_capacity_u8(plen)
+    for _ in 0..plen {
+        payload.push(0u8)
+    }
+    for i in 0..ngroups * 8u64 {
+        let v: u64 = if i < n { levels[i].to_u64() } else { 0u64 }
+        for b in 0..bw {
+            if ((v >> b) & 1u64) != 0u64 {
+                let bp = i * bw + b
+                let bi = bp >> 3u64
+                payload[bi] = payload[bi] | (1u8 << (bp & 7u64).to_u8())
+            }
+        }
+    }
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_values_only(values: Vec<duckblood.types.Value>, ty: duckblood.types.DataType, as_float32: bool) -> Vec<u8> fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(values.len() * 8 + 8)
+    if ty == .Boolean {
+        let nbytes = (values.len() + 7u64) / 8u64
+        let bits: Vec<u8> = Vec.with_capacity_u8(nbytes)
+        for _ in 0..nbytes { bits.push(0u8) }
+        for i in 0..values.len() {
+            match values[i] {
+                .Bool(bv) => if bv {
+                    let bi = i >> 3u64
+                    bits[bi] = bits[bi] | (1u8 << (i & 7u64).to_u8())
+                },
+                _ => fail .InvalidPage,
+            }
+        }
+        body.push_bytes(bits.view_of())
+        return std.bytes.Bytes.into_vec(move body)
+    }
+    for v in values {
+        if ty == .Integer {
+            match v { .Int(x) => body.push_u64_le(x.to_u64()), _ => fail .InvalidPage }
+        } else if ty == .Double {
+            match v {
+                .Float(f) => if as_float32 { body.push_u32_le(f.to_f32().to_bits()) } else { body.push_u64_le(f.to_bits()) },
+                _ => fail .InvalidPage,
+            }
+        } else if ty == .Varchar {
+            match v {
+                .Text(s) => {
+                    body.push_u32_le(s.len().to_u32())
+                    for bi in 0..s.len() { body.push_byte(s.byte(bi)) }
+                },
+                _ => fail .InvalidPage,
+            }
+        } else if duckblood.types.is_decimal_type(ty) || ty == .HugeInt || ty == .UHugeInt || ty == .Interval {
+            let bytes = pq_value_flba(v, ty)?
+            for bi in 0..bytes.len() { body.push_byte(bytes[bi]) }
+        } else if ty == .TimestampTz {
+            match v { .TimestampTz(us) => body.push_u64_le(us.to_u64()), _ => fail .InvalidPage }
+        } else {
+            fail .UnsupportedType { code: 0 }
+        }
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+fn encode_nested_leaf_body(node: WNode, stream: WLeafStream, as_float32: bool) -> Vec<u8> fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(stream.vals.len() * 8 + 32)
+    if node.rep_level > 0u64 {
+        let lv = encode_rle_levels(stream.reps.clone(), node.rep_level)
+        body.push_u32_le(lv.len().to_u32())
+        body.push_bytes(lv.view_of())
+    }
+    if node.def_level > 0u64 {
+        let lv = encode_rle_levels(stream.defs.clone(), node.def_level)
+        body.push_u32_le(lv.len().to_u32())
+        body.push_bytes(lv.view_of())
+    }
+    let nonnull: Vec<duckblood.types.Value> = []
+    for v in stream.vals.clone() {
+        if !v.is_null() {
+            nonnull.push(v.clone())
+        }
+    }
+    let vb = encode_values_only(nonnull, node.ty, as_float32)?
+    body.push_bytes(vb.view_of())
+    std.bytes.Bytes.into_vec(move body)
+}
+
+fn write_schema_wroot(mut w: Tw, ntop: u64) {
+    w.last = 0
+    tw_binary(mut w, 4, "schema")
+    tw_i32(mut w, 5, ntop.to_i32())
+    tw_stop(mut w)
+}
+
+fn write_schema_wnode(mut w: Tw, node: WNode) fails { Error } {
+    w.last = 0
+    if node.is_leaf {
+        let tcode = type_code_of(node.ty)?
+        tw_i32(mut w, 1, tcode)
+        if duckblood.types.is_decimal_type(node.ty) || node.ty == .HugeInt || node.ty == .UHugeInt {
+            let p = if node.ty == .HugeInt || node.ty == .UHugeInt { 39i64 } else { duckblood.types.decimal_precision(node.ty) }
+            let wlen = if p >= 39i64 { 24i64 } else { pq_decimal_width(p) }
+            tw_i32(mut w, 2, wlen.to_i32())
+        } else if node.ty == .Interval {
+            tw_i32(mut w, 2, 12)
+        }
+        if node.rep_code != 0i32 { tw_i32(mut w, 3, node.rep_code) }
+        tw_binary(mut w, 4, node.name.clone())
+        if duckblood.types.is_decimal_type(node.ty) {
+            tw_i32(mut w, 6, 5)
+            tw_i32(mut w, 7, duckblood.types.decimal_scale(node.ty).to_i32())
+            tw_i32(mut w, 8, duckblood.types.decimal_precision(node.ty).to_i32())
+        } else if node.ty == .HugeInt || node.ty == .UHugeInt {
+            tw_i32(mut w, 6, 5)
+            tw_i32(mut w, 7, 0)
+            tw_i32(mut w, 8, 39)
+        } else if node.ty == .TimestampTz {
+            tw_i32(mut w, 6, 10)
+        } else if node.ty == .Interval {
+            tw_i32(mut w, 6, 21)
+        } else if node.ty == .Varchar {
+            tw_i32(mut w, 6, 0)
+        }
+    } else {
+        if node.rep_code != 0i32 { tw_i32(mut w, 3, node.rep_code) }
+        tw_binary(mut w, 4, node.name.clone())
+        tw_i32(mut w, 5, node.children.len().to_i32())
+        if node.is_list {
+            tw_i32(mut w, 6, 3)
+        }
+    }
+    tw_stop(mut w)
+}
+
+fn write_nested_result(result: duckblood.types.ResultSet, options: WriteOptions, float_cols: Vec<u64>) -> Vec<u8> fails { Error } {
+    let row_count = result.chunk.row_count
+    let ncols = result.schema.fields.len()
+    if ncols == 0u64 {
+        fail .UnsupportedSchema { msg: "cannot write a zero-column Parquet file" }
+    }
+    if options.row_group_size == 0u64 {
+        fail .InvalidPage
+    }
+    if options.compression != .Uncompressed && options.compression != .Snappy {
+        fail .UnsupportedCodec { code: codec_code(options.compression) }
+    }
+    let tree = WTree { nodes: [], tops: [], top_cols: [] }
+    let next_leaf: u64 = 0u64
+    for c in 0..ncols {
+        let vals: Vec<duckblood.types.Value> = []
+        for r in 0..row_count {
+            vals.push(result.chunk.cell(c, r))
+        }
+        let sub = build_w_subtree(result.schema.fields[c].name.clone(), [], result.schema.fields[c].ty, vals, 0u64, 0u64, 1i32, next_leaf)?
+        next_leaf = sub.0
+        let merged = w_append_subtree(tree.nodes, sub.1)
+        tree.nodes = merged.1
+        tree.tops.push(merged.0)
+        tree.top_cols.push(c)
+    }
+    let nleaves = next_leaf
+    let leaf_nodes: Vec<WNode> = Vec.with_capacity(nleaves)
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].is_leaf {
+            leaf_nodes.push(tree.nodes[i].clone())
+        }
+    }
+    if leaf_nodes.len() != nleaves {
+        fail .UnsupportedSchema { msg: "internal leaf numbering mismatch" }
+    }
+    let file = std.bytes.Bytes.with_capacity(1024 + row_count.to_u32().to_u64() * ncols)
+    for c in b"PAR1" { file.push_byte(c) }
+    let rg_size = options.row_group_size
+    let ngroups: u64 = if row_count == 0u64 { 1u64 } else { (row_count + rg_size - 1u64) / rg_size }
+    let rg_metas: Vec<RGLevelMeta> = []
+    for g in 0..ngroups {
+        let rg_start = g * rg_size
+        let rg_rows: u64 = if row_count == 0u64 { 0u64 } else { std.num.min(rg_size, row_count - rg_start) }
+        let streams: Vec<WLeafStream> = []
+        for _ in 0..nleaves { streams.push(WLeafStream { reps: [], defs: [], vals: [] }) }
+        for ti in 0..tree.tops.len() {
+            let top_node = tree.tops[ti]
+            let col = tree.top_cols[ti]
+            for r in rg_start..rg_start + rg_rows {
+                let v = result.chunk.cell(col, r)
+                for e in emit_w_entries(tree, top_node, v, 0u32, 0u64)? {
+                    streams[e.leaf_index].reps.push(e.rep)
+                    streams[e.leaf_index].defs.push(e.def)
+                    streams[e.leaf_index].vals.push(e.val.clone())
+                }
+            }
+        }
+        let cols: Vec<RGColMeta> = []
+        let total_uncompressed: u64 = 0u64
+        let total_compressed: u64 = 0u64
+        for li in 0..nleaves {
+            let node = leaf_nodes[li].clone()
+            let body = encode_nested_leaf_body(node.clone(), streams[li].clone(), false)?
+            let body_len = body.len()
+            let stored: Vec<u8> = if options.compression == .Uncompressed { body } else { snappy.compress(body.view_of()) catch { _ => fail .InvalidSnappy } }
+            let nvals = streams[li].reps.len()
+            let hdr = write_page_header(nvals, body_len, stored.len())
+            let offset = file.len()
+            file.push_bytes(hdr.view_of())
+            file.push_bytes(stored.view_of())
+            let chunk_compressed = hdr.len() + stored.len()
+            let chunk_uncompressed = hdr.len() + body_len
+            let stats = compute_column_stats(streams[li].vals.clone(), node.ty, false)?
+            let bloom_offset: u64 = 0u64
+            let bloom_len: u64 = 0u64
+            if options.write_bloom_filters {
+                match build_writer_bloom(streams[li].vals.clone(), false) {
+                    .Some(bf) => {
+                        let wire = bf.to_wire()
+                        bloom_offset = file.len()
+                        bloom_len = wire.len()
+                        file.push_bytes(wire.view_of())
+                    },
+                    .None => (),
+                }
+            }
+            cols.push(RGColMeta { nrows: nvals, offset: offset, uncompressed_size: chunk_uncompressed, compressed_size: chunk_compressed, stats: stats, bloom_offset: bloom_offset, bloom_len: bloom_len })
+            total_uncompressed += chunk_uncompressed
+            total_compressed += chunk_compressed
+        }
+        rg_metas.push(RGLevelMeta { columns: cols, num_rows: rg_rows, total_uncompressed: total_uncompressed, total_compressed: total_compressed })
+    }
+    let w = tw_new()
+    w.last = 0
+    tw_i32(mut w, 1, 1)
+    tw_header(mut w, 2, 9)
+    tw_list_header(mut w, 12, tree.nodes.len() + 1u64)
+    write_schema_wroot(mut w, tree.tops.len())
+    for i in 0..tree.nodes.len() {
+        write_schema_wnode(mut w, tree.nodes[i].clone())?
+    }
+    w.last = 2
+    tw_i64(mut w, 3, row_count.to_i64())
+    tw_header(mut w, 4, 9)
+    tw_list_header(mut w, 12, rg_metas.len())
+    let codec_int = codec_code(options.compression)
+    for g in 0..rg_metas.len() {
+        w.last = 0
+        tw_header(mut w, 1, 9)
+        tw_list_header(mut w, 12, nleaves)
+        for li in 0..nleaves {
+            let off = rg_metas[g].columns[li].offset
+            let unc = rg_metas[g].columns[li].uncompressed_size
+            let comp = rg_metas[g].columns[li].compressed_size
+            let nr = rg_metas[g].columns[li].nrows
+            let tcode = type_code_of(leaf_nodes[li].ty)?
+            write_column_chunk(mut w, tcode, leaf_nodes[li].path.clone(), nr, unc, comp, off, codec_int, rg_metas[g].columns[li].stats.clone(), rg_metas[g].columns[li].bloom_offset, rg_metas[g].columns[li].bloom_len)
+        }
+        w.last = 1
+        tw_i64(mut w, 2, rg_metas[g].total_uncompressed.to_i64())
+        tw_i64(mut w, 3, rg_metas[g].num_rows.to_i64())
+        tw_stop(mut w)
+    }
+    w.last = 4
+    tw_header(mut w, 7, 9)
+    tw_list_header(mut w, 12, nleaves)
+    for _ in 0..nleaves {
+        w.last = 0
+        tw_header(mut w, 1, 12)
+        tw_stop(mut w)
+        tw_stop(mut w)
+    }
+    w.last = 7
+    tw_stop(mut w)
+    let footer = std.bytes.Bytes.into_vec(move w.out)
+    file.push_bytes(footer.view_of())
+    file.push_u32_le(footer.len().to_u32())
+    for c in b"PAR1" { file.push_byte(c) }
+    std.bytes.Bytes.into_vec(move file)
+}
+
+/// Serialize a query result as a flat Parquet file using the default options
+/// (122,880-row row groups, Snappy compression).
+pub fn write_result_slice(result: duckblood.types.ResultSet) -> Vec<u8> fails { Error } {
+    let bytes = write_result_with_options(result, WriteOptions.default())?
+    bytes
+}
+
+/// Serialize a query result as a flat Parquet file with explicit row-group size and codec.
+pub fn write_result_with_options(result: duckblood.types.ResultSet, options: WriteOptions) -> Vec<u8> fails { Error } {
+    let empty_cols: Vec<u64> = []
+    write_result_with_float32_columns(result, options, empty_cols)?
+}
+
+/// Serialize a query result, forcing the listed DOUBLE columns to be encoded with the
+/// IEEE-754 single-precision Parquet FLOAT physical type.
+pub fn write_result_with_float32_columns(result: duckblood.types.ResultSet, options: WriteOptions, float_cols: Vec<u64>) -> Vec<u8> fails { Error } {
+    let ncols = result.schema.fields.len()
+    for ci in float_cols.clone() {
+        if ci >= ncols {
+            fail .InvalidQuery { msg: "FLOAT32 column index out of range" }
+        }
+        if result.schema.fields[ci].ty != .Double {
+            fail .UnsupportedType { code: 4 }
+        }
+    }
+    write_result_impl(result, options, float_cols)?
+}
+
+fn write_result_impl(result: duckblood.types.ResultSet, options: WriteOptions, float_cols: Vec<u64>) -> Vec<u8> fails { Error } {
+    let row_count = result.chunk.row_count
+    let ncols = result.schema.fields.len()
+    if ncols == 0 {
+        fail .UnsupportedSchema { msg: "cannot write a zero-column Parquet file" }
+    }
+    if options.row_group_size == 0 {
+        fail .InvalidPage
+    }
+    if options.compression != .Uncompressed && options.compression != .Snappy {
+        fail .UnsupportedCodec { code: codec_code(options.compression) }
+    }
+    let any_nested = false
+    for c in 0..ncols {
+        if w_is_nested_type(result.schema.fields[c].ty) {
+            any_nested = true
+        }
+    }
+    if any_nested {
+        return write_nested_result(result, options, float_cols)?
+    }
+    let tcode: Vec<i32> = []
+    let names: Vec<str> = []
+    let f32_cols: Vec<bool> = []
+    for c in 0..ncols {
+        let is_f32 = float_cols.contains(c)
+        f32_cols.push(is_f32)
+        tcode.push(if is_f32 { 4 } else { type_code_of(result.schema.fields[c].ty)? })
+        names.push(result.schema.fields[c].name.clone())
+    }
+    let file = std.bytes.Bytes.with_capacity(1024 + row_count.to_u32().to_u64() * ncols)
+    for c in b"PAR1" {
+        file.push_byte(c)
+    }
+    let rg_size = options.row_group_size
+    let ngroups: u64 = if row_count == 0 { 1 } else { (row_count + rg_size - 1) / rg_size }
+    let rg_metas: Vec<RGLevelMeta> = []
+    for g in 0..ngroups {
+        let rg_start = g * rg_size
+        let rg_rows: u64 = if row_count == 0 { 0 } else { std.num.min(rg_size, row_count - rg_start) }
+        let cols: Vec<RGColMeta> = []
+        let total_uncompressed: u64 = 0
+        let total_compressed: u64 = 0
+        for c in 0..ncols {
+            let values: Vec<duckblood.types.Value> = []
+            for r in rg_start..rg_start + rg_rows {
+                values.push(result.chunk.cell(c, r))
+            }
+            let stats = compute_column_stats(values.clone(), result.schema.fields[c].ty, f32_cols[c])?
+            let body = encode_column_body(values.clone(), result.schema.fields[c].ty, f32_cols[c])?
+            let body_len = body.len()
+            let stored: Vec<u8> = if options.compression == .Uncompressed {
+                body
+            } else {
+                snappy.compress(body.view_of()) catch { _ => fail .InvalidSnappy }
+            }
+            let hdr = write_page_header(rg_rows, body_len, stored.len())
+            let offset = file.len()
+            file.push_bytes(hdr.view_of())
+            file.push_bytes(stored.view_of())
+            let chunk_compressed = hdr.len() + stored.len()
+            let chunk_uncompressed = hdr.len() + body_len
+            let bloom_offset: u64 = 0
+            let bloom_len: u64 = 0
+            if options.write_bloom_filters {
+                match build_writer_bloom(values, f32_cols[c]) {
+                    .Some(bf) => {
+                        let wire = bf.to_wire()
+                        bloom_offset = file.len()
+                        bloom_len = wire.len()
+                        file.push_bytes(wire.view_of())
+                    },
+                    .None => (),
+                }
+            }
+            cols.push(RGColMeta { nrows: rg_rows, offset: offset, uncompressed_size: chunk_uncompressed, compressed_size: chunk_compressed, stats: stats, bloom_offset: bloom_offset, bloom_len: bloom_len })
+            total_uncompressed += chunk_uncompressed
+            total_compressed += chunk_compressed
+        }
+        rg_metas.push(RGLevelMeta { columns: cols, num_rows: rg_rows, total_uncompressed: total_uncompressed, total_compressed: total_compressed })
+    }
+    let w = tw_new()
+    w.last = 0
+    tw_i32(mut w, 1, 1)
+    tw_header(mut w, 2, 9)
+    tw_list_header(mut w, 12, ncols + 1)
+    write_schema_element(mut w, true, "schema", 0, ncols)
+    for c in 0..ncols {
+        write_schema_element_typed(mut w, names[c].clone(), tcode[c], result.schema.fields[c].ty)
+    }
+    w.last = 2
+    tw_i64(mut w, 3, row_count.to_i64())
+    tw_header(mut w, 4, 9)
+    tw_list_header(mut w, 12, rg_metas.len())
+    let codec_int = codec_code(options.compression)
+    for g in 0..rg_metas.len() {
+        w.last = 0
+        tw_header(mut w, 1, 9)
+        tw_list_header(mut w, 12, ncols)
+        for c in 0..ncols {
+            let off = rg_metas[g].columns[c].offset
+            let unc = rg_metas[g].columns[c].uncompressed_size
+            let comp = rg_metas[g].columns[c].compressed_size
+            let nr = rg_metas[g].columns[c].nrows
+            let pvec: Vec<str> = [names[c].clone()]
+            write_column_chunk(mut w, tcode[c], pvec, nr, unc, comp, off, codec_int, rg_metas[g].columns[c].stats.clone(), rg_metas[g].columns[c].bloom_offset, rg_metas[g].columns[c].bloom_len)
+        }
+        w.last = 1
+        tw_i64(mut w, 2, rg_metas[g].total_uncompressed.to_i64())
+        tw_i64(mut w, 3, rg_metas[g].num_rows.to_i64())
+        tw_stop(mut w)
+    }
+    // FileMetaData.column_orders: TYPE_DEFINED_ORDER per leaf column (ColumnOrder{1:TypeDefinedOrder{}}).
+    w.last = 4
+    tw_header(mut w, 7, 9)
+    tw_list_header(mut w, 12, ncols)
+    for _ in 0..ncols {
+        w.last = 0
+        tw_header(mut w, 1, 12)
+        tw_stop(mut w)
+        tw_stop(mut w)
+    }
+    w.last = 7
+    tw_stop(mut w)
+    let footer = std.bytes.Bytes.into_vec(move w.out)
+    file.push_bytes(footer)
+    file.push_u32_le(footer.len().to_u32())
+    for c in b"PAR1" {
+        file.push_byte(c)
+    }
+    std.bytes.Bytes.into_vec(move file)
+}
+
+test "parquet writer roundtrip with nulls doubles strings and empty rows" {
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "id", table: "", ty: .Integer })
+    schema.fields.push(duckblood.types.Field { name: "name", table: "", ty: .Varchar })
+    schema.fields.push(duckblood.types.Field { name: "score", table: "", ty: .Double })
+    let rs = duckblood.types.ResultSet.empty(schema)
+    rs.chunk.push_row([duckblood.types.Value.Int(1), duckblood.types.Value.Text("ann"), duckblood.types.Value.Float(9.5)])?
+    rs.chunk.push_row([duckblood.types.Value.Int(2), duckblood.types.Value.Null, duckblood.types.Value.Null])?
+    rs.chunk.push_row([duckblood.types.Value.Int(3), duckblood.types.Value.Text("cy, jr"), duckblood.types.Value.Float(-2.25)])?
+    let bytes = write_result_slice(rs)?
+    let scanned = read_table_slice(bytes.view_of())?
+    assert scanned.row_count == 3
+    assert scanned.columns.len() == 3
+    assert scanned.columns[0].ty == .Integer && scanned.columns[1].ty == .Varchar && scanned.columns[2].ty == .Double
+    assert duckblood.types.value_identical(scanned.columns[0].values[0], .Int(1))
+    assert duckblood.types.value_identical(scanned.columns[1].values[0], .Text("ann"))
+    assert duckblood.types.value_identical(scanned.columns[2].values[0], .Float(9.5))
+    assert duckblood.types.value_identical(scanned.columns[1].values[1], .Null)
+    assert duckblood.types.value_identical(scanned.columns[2].values[1], .Null)
+    assert duckblood.types.value_identical(scanned.columns[1].values[2], .Text("cy, jr"))
+    assert duckblood.types.value_identical(scanned.columns[0].values[2], .Int(3))
+    // Empty result still writes a readable zero-row file.
+    let empty = duckblood.types.ResultSet.empty(schema.clone_schema())
+    let eb = write_result_slice(empty)?
+    let es = read_table_slice(eb.view_of())?
+    assert es.row_count == 0
+    assert es.columns.len() == 3
+    assert es.columns[0].values.len() == 0
+}
+
+test "parquet writer multi row groups and snappy compression roundtrip" {
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "id", table: "", ty: .Integer })
+    schema.fields.push(duckblood.types.Field { name: "payload", table: "", ty: .Varchar })
+    schema.fields.push(duckblood.types.Field { name: "score", table: "", ty: .Double })
+    let rs = duckblood.types.ResultSet.empty(schema)
+    let repeated = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+    for i in 0..300 {
+        let score: duckblood.types.Value = if i % 17 == 0 { duckblood.types.Value.Null } else { .Float(i.to_f64() * 0.5) }
+        let payload: duckblood.types.Value = if i % 23 == 0 { duckblood.types.Value.Null } else { .Text(repeated.clone()) }
+        rs.chunk.push_row([duckblood.types.Value.Int(i.to_i64()), payload, score])?
+    }
+    let opts = WriteOptions { row_group_size: 100, compression: .Snappy, write_bloom_filters: true }
+    let bytes = write_result_with_options(rs.clone(), opts)?
+    let meta = read_metadata_slice(bytes.view_of())?
+    assert meta.num_rows == 300
+    assert meta.row_groups.len() == 3
+    assert meta.row_groups[0].num_rows == 100
+    assert meta.row_groups[1].num_rows == 100
+    assert meta.row_groups[2].num_rows == 100
+    for rg_i in 0..meta.row_groups.len() {
+        assert meta.row_groups[rg_i].columns.len() == 3
+        for ci in 0..3 {
+            match meta.row_groups[rg_i].columns[ci].meta_data {
+                .Some(cm) => {
+                    assert cm.codec == .Snappy
+                    if ci == 1 {
+                        assert cm.total_compressed_size < cm.total_uncompressed_size
+                    }
+                },
+                .None => assert false,
+            }
+        }
+        // Each row group starts at a distinct non-overlapping offset.
+        if rg_i > 0 {
+            match meta.row_groups[rg_i].columns[0].meta_data {
+                .Some(cm0) => match meta.row_groups[rg_i - 1].columns[0].meta_data {
+                    .Some(prev) => assert cm0.data_page_offset >= prev.data_page_offset + prev.total_compressed_size,
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        }
+    }
+    let scanned = read_table_slice(bytes.view_of())?
+    assert scanned.row_count == 300
+    assert scanned.columns.len() == 3
+    for i in 0..300 {
+        assert duckblood.types.value_identical(scanned.columns[0].values[i], .Int(i.to_i64()))
+        let expected_payload: duckblood.types.Value = if i % 23 == 0 { .Null } else { .Text(repeated.clone()) }
+        assert duckblood.types.value_identical(scanned.columns[1].values[i], expected_payload)
+        let expected_score: duckblood.types.Value = if i % 17 == 0 { .Null } else { .Float(i.to_f64() * 0.5) }
+        assert duckblood.types.value_identical(scanned.columns[2].values[i], expected_score)
+    }
+    // Partial final row group and explicit UNCOMPRESSED with tiny row groups.
+    let small_opts = WriteOptions { row_group_size: 128, compression: .Uncompressed, write_bloom_filters: true }
+    let ub = write_result_with_options(rs.clone(), small_opts)?
+    let umeta = read_metadata_slice(ub.view_of())?
+    assert umeta.row_groups.len() == 3
+    assert umeta.row_groups[2].num_rows == 44
+    assert umeta.row_groups[0].columns[0].meta_data is .Some(_)
+    match umeta.row_groups[0].columns[0].meta_data {
+        .Some(cm) => {
+            assert cm.codec == .Uncompressed
+            assert cm.total_compressed_size == cm.total_uncompressed_size
+        },
+        .None => assert false,
+    }
+    let uscanned = read_table_slice(ub.view_of())?
+    assert uscanned.row_count == 300
+    assert duckblood.types.value_identical(uscanned.columns[0].values[0], .Int(0))
+    assert duckblood.types.value_identical(uscanned.columns[0].values[299], .Int(299))
+    assert duckblood.types.value_identical(uscanned.columns[2].values[299], .Float(149.5))
+}
+
+test "parquet writer validates options and handles empty multi row group output" {
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "x", table: "", ty: .Integer })
+    let rs = duckblood.types.ResultSet.empty(schema)
+    rs.chunk.push_row([duckblood.types.Value.Int(7)])?
+    let bad_size = try {
+        let _ = write_result_with_options(rs.clone(), WriteOptions { row_group_size: 0, compression: .Snappy, write_bloom_filters: true })?
+        false
+    } catch {
+        Error.InvalidPage => true,
+        _ => ?,
+    }
+    assert bad_size
+    let bad_codec = try {
+        let _ = write_result_with_options(rs.clone(), WriteOptions { row_group_size: 2, compression: .Gzip, write_bloom_filters: true })?
+        false
+    } catch {
+        Error.UnsupportedCodec { .. } => true,
+        _ => ?,
+    }
+    assert bad_codec
+    let empty = duckblood.types.ResultSet.empty(schema)
+    let eb = write_result_with_options(empty, WriteOptions { row_group_size: 4, compression: .Snappy, write_bloom_filters: true })?
+    let emeta = read_metadata_slice(eb.view_of())?
+    assert emeta.num_rows == 0
+    assert emeta.row_groups.len() == 1
+    assert emeta.row_groups[0].num_rows == 0
+    match emeta.row_groups[0].columns[0].meta_data {
+        .Some(cm) => assert cm.codec == .Snappy && cm.num_values == 0,
+        .None => assert false,
+    }
+    let es = read_table_slice(eb.view_of())?
+    assert es.row_count == 0
+    assert es.columns.len() == 1
+}
+
+test "parquet writer writes min max null-count statistics for pruning" {
+    let schema = duckblood.types.Schema.empty()
+    schema.fields.push(duckblood.types.Field { name: "id", table: "", ty: .Integer })
+    schema.fields.push(duckblood.types.Field { name: "name", table: "", ty: .Varchar })
+    schema.fields.push(duckblood.types.Field { name: "score", table: "", ty: .Double })
+    let rs = duckblood.types.ResultSet.empty(schema)
+    for i in 0..10 {
+        let nm = "name0${i}"
+        let sc: duckblood.types.Value = if i % 5 == 0 { duckblood.types.Value.Null } else { .Float(i.to_f64() * 1.5) }
+        rs.chunk.push_row([duckblood.types.Value.Int(i.to_i64()), .Text(nm), sc])?
+    }
+    let opts = WriteOptions { row_group_size: 4, compression: .Snappy, write_bloom_filters: true }
+    let bytes = write_result_with_options(rs.clone(), opts)?
+    let meta = read_metadata_slice(bytes.view_of())?
+    assert meta.row_groups.len() == 3
+    assert meta.leaves[0].has_type_defined_order
+    assert meta.leaves[1].has_type_defined_order
+    assert meta.leaves[2].has_type_defined_order
+    for g in 0..3 {
+        match meta.row_groups[g].columns[0].meta_data {
+            .Some(cm) => match cm.statistics {
+                .Some(st) => {
+                    assert st.has_min_value && st.has_max_value
+                    let mn = std.bytes.load_i64_le(st.min_value, 0)
+                    let mx = std.bytes.load_i64_le(st.max_value, 0)
+                    if g == 0 { assert mn == 0 && mx == 3 }
+                    if g == 1 { assert mn == 4 && mx == 7 }
+                    if g == 2 { assert mn == 8 && mx == 9 }
+                    assert st.null_count == .Some(0)
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        match meta.row_groups[g].columns[1].meta_data {
+            .Some(cm) => match cm.statistics {
+                .Some(st) => {
+                    assert st.has_min_value && st.has_max_value
+                    let mn = std.text.from_utf8_slice(st.min_value)?
+                    let mx = std.text.from_utf8_slice(st.max_value)?
+                    if g == 0 { assert mn == "name00" && mx == "name03" }
+                    if g == 1 { assert mn == "name04" && mx == "name07" }
+                    if g == 2 { assert mn == "name08" && mx == "name09" }
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        match meta.row_groups[g].columns[2].meta_data {
+            .Some(cm) => match cm.statistics {
+                .Some(st) => {
+                    let expected_nulls: i64 = if g == 0 || g == 1 { 1 } else { 0 }
+                    assert st.null_count == .Some(expected_nulls)
+                    assert st.has_min_value && st.has_max_value
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+    }
+    let eq9: Vec<Predicate> = [Predicate { col_index: 0, op: .Eq, value: PredValue.Int { v: 9 } }]
+    assert !row_group_can_match(meta, 0, eq9)?
+    assert !row_group_can_match(meta, 1, eq9)?
+    assert row_group_can_match(meta, 2, eq9)?
+    let projected = read_table_slice_projected(bytes.view_of(), [0], eq9)?
+    assert projected.row_count == 2
+    assert duckblood.types.value_identical(projected.columns[0].values[0], .Int(8))
+    assert duckblood.types.value_identical(projected.columns[0].values[1], .Int(9))
+    let gt8: Vec<Predicate> = [Predicate { col_index: 0, op: .Gt, value: PredValue.Int { v: 8 } }]
+    let pruned = read_table_slice_projected(bytes.view_of(), [0, 1], gt8)?
+    assert pruned.row_count == 2
+    assert duckblood.types.value_identical(pruned.columns[0].values[1], .Int(9))
+}

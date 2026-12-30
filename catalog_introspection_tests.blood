@@ -1,0 +1,113 @@
+namespace duckblood.catalog_introspection_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "catalog introspection tables report schemas tables views columns and indexes" {
+    let s = duckblood.executor.Session.new()
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM duckdb_schemas")?, 0) == "0"
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM duckdb_schemas()")?, 0) == "0"
+    let _ = exec_script(mut s, "CREATE SCHEMA s1; CREATE SCHEMA s1.child; CREATE TABLE s1.t(i INTEGER PRIMARY KEY, j VARCHAR); CREATE TABLE s1.child.deep(k INTEGER); INSERT INTO s1.t VALUES (1,'a'); CREATE TEMP TABLE tmp(z INTEGER); CREATE VIEW s1.v AS SELECT i FROM s1.t; CREATE UNIQUE INDEX idx_j ON s1.t(j);")?
+    let sc = q(mut s, "SELECT database_name, schema_name, parent_schema, internal FROM duckdb_schemas ORDER BY schema_name")?
+    assert sc.rows() == 2
+    assert row_str(sc, 0) == "memory|s1|NULL|false"
+    assert row_str(sc, 1) == "memory|s1.child|s1|false"
+    let nested = q(mut s, "SELECT c.schema_name, c.parent_schema_oid = p.schema_oid FROM duckdb_schemas c JOIN duckdb_schemas p ON c.parent_schema = p.schema_name WHERE c.schema_name = 's1.child'")?
+    assert row_str(nested, 0) == "s1.child|true"
+    let tb = q(mut s, "SELECT database_name, schema_name, table_name, temporary, internal, has_primary_key, column_count, index_count FROM duckdb_tables ORDER BY table_name")?
+    assert tb.rows() == 3
+    assert row_str(tb, 0) == "memory|s1.child|deep|false|false|false|1|0"
+    assert row_str(tb, 1) == "memory|s1|t|false|false|true|2|2"
+    assert row_str(tb, 2) == "temp|main|tmp|true|false|false|1|0"
+    let vw = q(mut s, "SELECT schema_name, view_name, temporary, internal, sql FROM duckdb_views() WHERE NOT internal")?
+    assert vw.rows() == 1
+    assert row_str(vw, 0) == "s1|v|false|false|CREATE VIEW s1.v AS SELECT i FROM s1.t"
+    let cols = q(mut s, "SELECT t.schema_name, t.table_name, c.column_name, c.column_index, c.data_type, c.is_nullable FROM duckdb_columns c JOIN duckdb_tables t USING (table_oid) ORDER BY t.schema_name, t.table_name, c.column_index")?
+    assert cols.rows() == 4
+    assert row_str(cols, 0) == "main|tmp|z|0|BIGINT|true"
+    assert row_str(cols, 1) == "s1|t|i|0|BIGINT|false"
+    assert row_str(cols, 2) == "s1|t|j|1|VARCHAR|true"
+    assert row_str(cols, 3) == "s1.child|deep|k|0|BIGINT|true"
+    let ix = q(mut s, "SELECT database_name, schema_name, table_name, index_name, is_unique, expressions, sql FROM duckdb_indexes()")?
+    assert ix.rows() == 1
+    assert row_str(ix, 0) == "memory|s1|t|idx_j|true|j|CREATE UNIQUE INDEX idx_j ON t(j)"
+    let alias = q(mut s, "SELECT c.column_name, c.table_name FROM duckdb_columns AS c JOIN duckdb_tables AS t USING (table_name) WHERE c.table_name = 'deep'")?
+    assert row_str(alias, 0) == "k|deep"
+    assert expect_error(mut s, "SELECT * FROM duckdb_tables(1)")
+    assert expect_error(mut s, "SELECT * FROM temp.duckdb_tables")
+}
+
+test "catalog introspection includes attached catalogs and current_database" {
+    let s = duckblood.executor.Session.new()
+    assert row_str(q(mut s, "SELECT current_database()")?, 0) == "memory"
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS cat2; CREATE SCHEMA cat2.a; CREATE TABLE cat2.a.t(x INTEGER); CREATE VIEW cat2.a.v AS SELECT x FROM cat2.a.t; CREATE INDEX cat2.a.idx ON cat2.a.t(x); USE cat2.a;")?
+    assert row_str(q(mut s, "SELECT current_database()")?, 0) == "cat2"
+    let db = q(mut s, "SELECT database_name, path, type, internal FROM duckdb_databases ORDER BY database_oid")?
+    assert db.rows() == 3
+    assert row_str(db, 0) == "memory|NULL|duckdb|false"
+    assert row_str(db, 1) == "temp|NULL|duckdb|true"
+    assert row_str(db, 2) == "cat2|:memory:|duckdb|false"
+    let sc = q(mut s, "SELECT database_name, schema_name FROM duckdb_schemas WHERE database_name = 'cat2'")?
+    assert row_str(sc, 0) == "cat2|a"
+    let tb = q(mut s, "SELECT database_name, schema_name, table_name FROM duckdb_tables WHERE database_name = 'cat2'")?
+    assert row_str(tb, 0) == "cat2|a|t"
+    let vw = q(mut s, "SELECT database_name, schema_name, view_name FROM duckdb_views WHERE database_name = 'cat2'")?
+    assert row_str(vw, 0) == "cat2|a|v"
+    let ix = q(mut s, "SELECT database_name, schema_name, index_name FROM duckdb_indexes WHERE database_name = 'cat2'")?
+    assert row_str(ix, 0) == "cat2|a|idx"
+    let _ = exec_script(mut s, "USE memory; DETACH cat2;")?
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_tables WHERE database_name = 'cat2'")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_databases")?.cell(0, 0).to_sql() == "2"
+}
+
+test "catalog introspection survives persistence and tracks DDL changes" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS c2; CREATE SCHEMA c2.s; CREATE TABLE c2.s.t(a INTEGER); CREATE INDEX c2.s.i ON c2.s.t(a); CREATE TABLE main.local(b VARCHAR);")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/cat.dbld")?
+        let loaded = duckblood.persist.load_database("/cat.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT database_name, schema_name, table_name FROM duckdb_tables ORDER BY table_name")?, 0) == "memory|main|local"
+        assert row_str(q(mut s2, "SELECT database_name, schema_name, table_name FROM duckdb_tables ORDER BY table_name")?, 1) == "c2|s|t"
+        assert row_str(q(mut s2, "SELECT column_name FROM duckdb_columns WHERE table_name = 't'")?, 0) == "a"
+        assert row_str(q(mut s2, "SELECT index_name FROM duckdb_indexes WHERE table_name = 't'")?, 0) == "i"
+        let _ = exec_script(mut s2, "DROP INDEX c2.s.i; DROP TABLE c2.s.t;")?
+    }
+}

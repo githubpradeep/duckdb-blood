@@ -1,0 +1,87 @@
+namespace duckblood.update_from_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "update from tables subqueries joins views generated and returning" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE uf_target(id INTEGER, a INTEGER, b VARCHAR); INSERT INTO uf_target VALUES (1, 10, 'x'), (2, 20, 'y'); CREATE TABLE uf_src(id INTEGER, a INTEGER); INSERT INTO uf_src VALUES (1, 100), (2, 200); CREATE VIEW uf_view AS SELECT id, a + 5 AS a FROM uf_src;")?
+    let _ = exec_script(mut s, "UPDATE uf_target SET a = uf_src.a FROM uf_src WHERE uf_target.id = uf_src.id;")?
+    let r1 = q(mut s, "SELECT id, a FROM uf_target ORDER BY id")?
+    assert r1.rows() == 2 && row_str(r1, 0) == "1|100" && row_str(r1, 1) == "2|200"
+    let _ = exec_script(mut s, "CREATE TABLE uf_flags(id INTEGER, label VARCHAR); INSERT INTO uf_flags VALUES (1, 'one'), (2, 'two'); UPDATE uf_target SET b = f.label FROM uf_src s JOIN uf_flags f ON s.id = f.id WHERE uf_target.id = s.id;")?
+    let r2 = q(mut s, "SELECT id, b FROM uf_target ORDER BY id")?
+    assert row_str(r2, 0) == "1|one" && row_str(r2, 1) == "2|two"
+    let _ = exec_script(mut s, "UPDATE uf_target SET a = uf_view.a FROM uf_view WHERE uf_target.id = uf_view.id;")?
+    let r3 = q(mut s, "SELECT id, a FROM uf_target ORDER BY id")?
+    assert row_str(r3, 0) == "1|105" && row_str(r3, 1) == "2|205"
+    let _ = exec_script(mut s, "CREATE TABLE uf_docs(id INTEGER, len INTEGER); INSERT INTO uf_docs VALUES (1, 0), (2, 0); CREATE TABLE uf_terms(docid INTEGER, term INTEGER); INSERT INTO uf_terms VALUES (1, 1), (2, 1), (2, 2), (2, 3); UPDATE uf_docs SET len = sq.len FROM (SELECT docid AS id, count(term) AS len FROM uf_terms GROUP BY docid) AS sq WHERE uf_docs.id = sq.id;")?
+    let r4 = q(mut s, "SELECT id, len FROM uf_docs ORDER BY id")?
+    assert row_str(r4, 0) == "1|1" && row_str(r4, 1) == "2|3"
+    let _ = exec_script(mut s, "CREATE TABLE uf_self(a INTEGER); INSERT INTO uf_self VALUES (3); CREATE TABLE uf_small(a INTEGER); INSERT INTO uf_small VALUES (2); UPDATE uf_self SET a = uf_self.a + t.a + uf_small.a FROM uf_self t, uf_small;")?
+    assert row_str(q(mut s, "SELECT a FROM uf_self")?, 0) == "8"
+    let _ = exec_script(mut s, "CREATE TABLE uf_gen(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2)); INSERT INTO uf_gen (id, a) VALUES (1, 3), (2, 4); UPDATE uf_gen SET a = uf_src.a FROM uf_src WHERE uf_gen.id = uf_src.id;")?
+    let g = q(mut s, "SELECT id, a, total FROM uf_gen ORDER BY id")?
+    assert row_str(g, 0) == "1|100|200" && row_str(g, 1) == "2|200|400"
+    let ret = q(mut s, "UPDATE uf_gen SET a = uf_gen.a + 1 FROM uf_src WHERE uf_gen.id = uf_src.id AND uf_src.id = 1 RETURNING id, a, total")?
+    assert ret.rows() == 1 && row_str(ret, 0) == "1|101|202"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_tables WHERE table_name = '__duckblood_update_target'")?.cell(0, 0).to_sql() == "0"
+}
+
+test "update from trigger old new snapshots generated and atomic failure" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE ut(id INTEGER, v INTEGER); INSERT INTO ut VALUES (1, 10), (2, 20); CREATE TABLE us(id INTEGER, v INTEGER); INSERT INTO us VALUES (1, 100), (2, 200), (3, 300); CREATE TABLE ut_log(tag VARCHAR, id INTEGER, ov INTEGER, nv INTEGER); CREATE TRIGGER ut_stmt AFTER UPDATE ON ut REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO ut_log SELECT 'stmt', n.id, o.v, n.v FROM o JOIN n ON o.id = n.id; CREATE TRIGGER ut_row AFTER UPDATE ON ut FOR EACH ROW INSERT INTO ut_log VALUES ('row', NEW.id, OLD.v, NEW.v); UPDATE ut SET v = us.v FROM us WHERE ut.id = us.id;")?
+    let l = q(mut s, "SELECT tag, id, ov, nv FROM ut_log ORDER BY tag, id")?
+    assert l.rows() == 4
+    assert row_str(l, 0) == "row|1|10|100"
+    assert row_str(l, 1) == "row|2|20|200"
+    assert row_str(l, 2) == "stmt|1|10|100"
+    assert row_str(l, 3) == "stmt|2|20|200"
+    let sr = q(mut s, "SELECT id, v FROM us ORDER BY id")?
+    assert row_str(sr, 0) == "1|100" && row_str(sr, 1) == "2|200" && row_str(sr, 2) == "3|300"
+    let _ = exec_script(mut s, "CREATE TABLE ug(x INTEGER, g2 INTEGER GENERATED ALWAYS AS (g1 + 1), g1 INTEGER GENERATED ALWAYS AS (x + 1)); INSERT INTO ug (x) VALUES (1); CREATE TABLE ug_src(x INTEGER); INSERT INTO ug_src VALUES (10); CREATE TABLE ug_log(a INTEGER, b INTEGER, c INTEGER); CREATE TRIGGER ug_tr AFTER UPDATE ON ug REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO ug_log SELECT o.g2, n.g1, n.g2 FROM o JOIN n ON true; UPDATE ug SET x = ug_src.x FROM ug_src;")?
+    assert row_str(q(mut s, "SELECT x, g2, g1 FROM ug")?, 0) == "10|12|11"
+    assert row_str(q(mut s, "SELECT a, b, c FROM ug_log")?, 0) == "3|11|12"
+    let _ = exec_script(mut s, "CREATE TABLE uf(id INTEGER, v INTEGER); INSERT INTO uf VALUES (1, 10); CREATE TABLE uf_src(id INTEGER, v INTEGER); INSERT INTO uf_src VALUES (1, 99); CREATE TABLE uf_uniq(v INTEGER UNIQUE); INSERT INTO uf_uniq VALUES (777); CREATE TRIGGER uf_fail AFTER UPDATE ON uf REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO uf_uniq SELECT 777 FROM n;")?
+    assert expect_error(mut s, "UPDATE uf SET v = uf_src.v FROM uf_src WHERE uf.id = uf_src.id")
+    assert row_str(q(mut s, "SELECT v FROM uf")?, 0) == "10"
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_tables WHERE table_name = '__duckblood_update_target'")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "UPDATE uf SET v = uf_src.v FROM uf_src WHERE uf.id = 999;")?
+    assert row_str(q(mut s, "SELECT v FROM uf")?, 0) == "10"
+}

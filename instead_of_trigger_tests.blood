@@ -1,0 +1,89 @@
+namespace duckblood.instead_of_trigger_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "instead of triggers intercept view insert update delete with new old returning and when" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE iob(id INTEGER, v INTEGER); INSERT INTO iob VALUES (1, 10), (2, 20); CREATE TABLE iolog(tag VARCHAR, id INTEGER, ov INTEGER, nv INTEGER); CREATE VIEW iov AS SELECT id, v FROM iob;")?
+    let _ = exec_script(mut s, "CREATE TRIGGER ioi INSTEAD OF INSERT ON iov FOR EACH ROW WHEN (NEW.v > 5) INSERT INTO iolog VALUES ('ins', NEW.id, NULL, struct_extract(NEW, 'v')); CREATE TRIGGER iou INSTEAD OF UPDATE ON iov FOR EACH ROW INSERT INTO iolog VALUES ('upd', struct_extract(NEW, 'id'), OLD.v, NEW.v); CREATE TRIGGER iod INSTEAD OF DELETE ON iov FOR EACH ROW INSERT INTO iolog VALUES ('del', OLD.id, OLD.v, NULL);")?
+    let ri = q(mut s, "INSERT INTO iov (id, v) VALUES (3, 7), (4, 2) RETURNING id, v")?
+    assert ri.rows() == 2 && row_str(ri, 0) == "3|7" && row_str(ri, 1) == "4|2"
+    assert row_str(q(mut s, "SELECT tag, id, ov, nv FROM iolog ORDER BY tag, id")?, 0) == "ins|3|NULL|7"
+    let ru = q(mut s, "UPDATE iov SET v = v + 5 WHERE id = 1 RETURNING id, v")?
+    assert ru.rows() == 1 && row_str(ru, 0) == "1|15"
+    let rd = q(mut s, "DELETE FROM iov WHERE id = 2 RETURNING id")?
+    assert rd.rows() == 1 && row_str(rd, 0) == "2"
+    let l = q(mut s, "SELECT tag, id, ov, nv FROM iolog ORDER BY tag, id, ov")?
+    assert l.rows() == 3
+    assert row_str(l, 0) == "del|2|20|NULL"
+    assert row_str(l, 1) == "ins|3|NULL|7"
+    assert row_str(l, 2) == "upd|1|10|15"
+    let base = q(mut s, "SELECT id, v FROM iob ORDER BY id")?
+    assert base.rows() == 2 && row_str(base, 0) == "1|10" && row_str(base, 1) == "2|20"
+    let _ = exec_script(mut s, "CREATE TABLE ios(id INTEGER); CREATE TABLE ioslog(tag VARCHAR, id INTEGER); CREATE VIEW iosv AS SELECT id FROM ios; CREATE TRIGGER ios_tr INSTEAD OF INSERT ON iosv REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO ioslog SELECT 'stmt', id FROM n; INSERT INTO iosv VALUES (8), (9);")?
+    let sl = q(mut s, "SELECT tag, id FROM ioslog ORDER BY id")?
+    assert sl.rows() == 2 && row_str(sl, 0) == "stmt|8" && row_str(sl, 1) == "stmt|9"
+    assert q(mut s, "SELECT COUNT(*) FROM ios")?.cell(0, 0).to_sql() == "0"
+}
+
+test "instead of trigger catalog persistence cleanup validation and atomic failure" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE our_base(id INTEGER, v INTEGER); CREATE TABLE our_log(tag VARCHAR, id INTEGER, v INTEGER); CREATE VIEW our_v AS SELECT id, v FROM our_base; CREATE TRIGGER our_tr INSTEAD OF INSERT ON our_v FOR EACH ROW INSERT INTO our_log VALUES ('ins', NEW.id, NEW.v);")?
+    assert row_str(q(mut s, "SELECT trigger_name, table_name, action_timing, event_manipulation, action_orientation FROM duckdb_triggers WHERE trigger_name = 'our_tr'")?, 0) == "our_tr|our_v|INSTEAD OF|INSERT|ROW"
+    let _ = exec_script(mut s, "CREATE OR REPLACE TRIGGER our_tr INSTEAD OF INSERT ON our_v FOR EACH ROW INSERT INTO our_log VALUES ('rep', NEW.id, NEW.v); INSERT INTO our_v VALUES (1, 10);")?
+    assert row_str(q(mut s, "SELECT tag, id, v FROM our_log")?, 0) == "rep|1|10"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/instead_tr.dbld")?
+        let loaded = duckblood.persist.load_database("/instead_tr.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "INSERT INTO our_v VALUES (2, 20);")?
+        assert row_str(q(mut s2, "SELECT tag, id, v FROM our_log ORDER BY id")?, 1) == "rep|2|20"
+    }
+    assert expect_error(mut s, "CREATE TRIGGER our_bad INSTEAD OF INSERT ON our_base FOR EACH ROW INSERT INTO our_log VALUES ('bad', 0, 0)")
+    assert expect_error(mut s, "CREATE TRIGGER our_missing INSTEAD OF INSERT ON no_such_view FOR EACH ROW INSERT INTO our_log VALUES ('bad', 0, 0)")
+    let _ = exec_script(mut s, "CREATE TABLE our_uniq(v INTEGER UNIQUE); INSERT INTO our_uniq VALUES (777); CREATE TRIGGER our_fail INSTEAD OF INSERT ON our_v FOR EACH ROW INSERT INTO our_uniq VALUES (NEW.id);")?
+    assert expect_error(mut s, "INSERT INTO our_v VALUES (777, 1), (778, 2)")
+    assert q(mut s, "SELECT COUNT(*) FROM our_uniq")?.cell(0, 0).to_sql() == "1"
+    let _ = exec_script(mut s, "DROP TRIGGER our_fail ON our_v; DROP TRIGGER our_tr ON our_v; DROP VIEW our_v;")?
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers WHERE table_name = 'our_v'")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE VIEW our_v2 AS SELECT id, v FROM our_base; CREATE TRIGGER our_tr2 INSTEAD OF INSERT ON our_v2 FOR EACH ROW INSERT INTO our_log VALUES ('x', NEW.id, NEW.v); DROP VIEW our_v2;")?
+    assert q(mut s, "SELECT COUNT(*) FROM duckdb_triggers WHERE table_name = 'our_v2'")?.cell(0, 0).to_sql() == "0"
+}

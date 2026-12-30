@@ -1,0 +1,4070 @@
+namespace duckblood.parser
+
+pub struct Parser {
+    pub tokens: Vec<duckblood.ast.Token>
+    pub pos: u64
+    pub sql: str
+}
+
+pub fn Parser.new(move tokens: Vec<duckblood.ast.Token>, sql: str) -> Parser {
+    Parser { tokens: tokens, pos: 0, sql: sql.clone() }
+}
+
+pub fn Parser.peek(p: Parser) -> duckblood.ast.Token {
+    p.tokens[p.pos].clone()
+}
+
+pub fn Parser.peek_at(p: Parser, ahead: u64) -> duckblood.ast.Token {
+    let i = p.pos + ahead
+    if i < p.tokens.len() {
+        p.tokens[i].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1].clone()
+    }
+}
+
+pub fn Parser.text(p: Parser) -> str {
+    p.tokens[p.pos].text.clone()
+}
+
+pub fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.tokens[p.pos]
+    t.kind == .Word && duckblood.types.eq_name(t.text, kw)
+}
+
+pub fn Parser.is_sym(p: Parser, sym: str) -> bool {
+    let t = p.tokens[p.pos]
+    t.kind == .Symbol && t.text == sym
+}
+
+pub fn Parser.eof(p: Parser) -> bool {
+    p.tokens[p.pos].kind == .Eof
+}
+
+pub fn Parser.advance(mut p: Parser) -> duckblood.ast.Token {
+    let t = p.tokens[p.pos].clone()
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    t
+}
+
+pub fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Parser.eat_sym(mut p: Parser, sym: str) -> bool {
+    if p.is_sym(sym) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Parser.expect_kw(mut p: Parser, kw: str) fails { duckblood.types.SqlError } {
+    if !p.eat_kw(kw) {
+        fail duckblood.types.SqlError { message: "expected keyword $kw, found '${p.text()}'" }
+    }
+}
+
+pub fn Parser.expect_sym(mut p: Parser, sym: str) fails { duckblood.types.SqlError } {
+    if !p.eat_sym(sym) {
+        fail duckblood.types.SqlError { message: "expected '$sym', found '${p.text()}'" }
+    }
+}
+
+pub fn Parser.expect_word(mut p: Parser) -> str fails { duckblood.types.SqlError } {
+    let t = p.peek()
+    if t.kind == .Word {
+        let _ = p.advance()
+        t.text
+    } else {
+        fail duckblood.types.SqlError { message: "expected an identifier, found '${t.text}'" }
+    }
+}
+
+fn is_clause_word(w: str) -> bool {
+    let x = duckblood.types.ascii_lower(w)
+    x == "from" || x == "where" || x == "using" || x == "group" || x == "having" || x == "qualify" || x == "returning" || x == "window" || x == "order" || x == "limit" || x == "offset" || x == "join" || x == "inner" || x == "left" || x == "right" || x == "full" || x == "cross" || x == "on" || x == "union" || x == "intersect" || x == "except" || x == "lateral" || x == "asc" || x == "desc" || x == "nulls" || x == "and" || x == "or" || x == "then" || x == "else" || x == "end" || x == "when" || x == "search" || x == "pivot" || x == "unpivot"
+}
+
+fn parse_type(mut p: Parser) -> duckblood.types.DataType fails { duckblood.types.SqlError } {
+    let raw = p.expect_word()?
+    let name = if duckblood.types.eq_name(raw, "double") {
+        let _ = p.eat_kw("PRECISION")
+        raw
+    } else if duckblood.types.eq_name(raw, "timestamp") && p.eat_kw("WITH") {
+        p.expect_kw("TIME")?
+        p.expect_kw("ZONE")?
+        "timestamptz"
+    } else {
+        raw
+    }
+    let base: duckblood.types.DataType = if duckblood.types.eq_name(name, "struct") || duckblood.types.eq_name(name, "row") || duckblood.types.eq_name(name, "tuple") {
+        if p.eat_sym("(") {
+            if !p.is_sym(")") {
+                loop {
+                    let _field_name = p.expect_word()?
+                    let _field_ty = parse_type(mut p)?
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+        }
+        duckblood.types.DataType.Struct
+    } else if duckblood.types.eq_name(name, "map") {
+        p.expect_sym("(")?
+        let _key_ty = parse_type(mut p)?
+        p.expect_sym(",")?
+        let _val_ty = parse_type(mut p)?
+        p.expect_sym(")")?
+        duckblood.types.DataType.Map
+    } else if duckblood.types.eq_name(name, "decimal") || duckblood.types.eq_name(name, "dec") || duckblood.types.eq_name(name, "numeric") {
+        let precision: i64 = 18i64
+        let scale: i64 = 3i64
+        if p.eat_sym("(") {
+            if !p.eat_sym(")") {
+                let ptok = p.peek()
+                if ptok.kind != .Number {
+                    fail duckblood.types.SqlError { message: "DECIMAL precision must be a number" }
+                }
+                let _ = p.advance()
+                precision = std.num.parse_i64(ptok.text) catch { _ => fail duckblood.types.SqlError { message: "invalid DECIMAL precision" } }
+                if p.eat_sym(",") {
+                    let stok = p.peek()
+                    if stok.kind != .Number {
+                        fail duckblood.types.SqlError { message: "DECIMAL scale must be a number" }
+                    }
+                    let _ = p.advance()
+                    scale = std.num.parse_i64(stok.text) catch { _ => fail duckblood.types.SqlError { message: "invalid DECIMAL scale" } }
+                } else {
+                    scale = 0i64
+                }
+                p.expect_sym(")")?
+            }
+        }
+        if precision < 1i64 || precision > 38i64 || scale < 0i64 || scale > precision {
+            fail duckblood.types.SqlError { message: "DECIMAL precision/scale out of range" }
+        }
+        duckblood.types.DataType.Decimal(precision, scale)
+    } else {
+        if p.is_sym("(") {
+            // Type modifiers such as VARCHAR(10) or DECIMAL(10, 2) do not change this core's duckblood.types.
+            let _ = p.advance()
+            let depth: u64 = 1
+            while depth > 0 {
+                if p.eof() {
+                    fail duckblood.types.SqlError { message: "unterminated type modifier" }
+                }
+                if p.eat_sym("(") {
+                    depth += 1
+                } else if p.eat_sym(")") {
+                    depth -= 1
+                } else {
+                    let _ = p.advance()
+                }
+            }
+        }
+        let base_opt = duckblood.types.DataType.from_sql(name)
+        match base_opt {
+            .Some(t) => t,
+            .None => fail duckblood.types.SqlError { message: "unknown type '$name'" },
+        }
+    }
+    if base == .Interval && p.peek().kind == .Word && duckblood.types.is_interval_unit_word(p.peek().text) {
+        let _ = p.advance()
+        if p.eat_kw("TO") {
+            let _ = p.expect_word()?
+        }
+    }
+    if p.eat_sym("[") {
+        p.expect_sym("]")?
+        let ty = duckblood.types.list_of(base)
+        while p.eat_sym("[") {
+            p.expect_sym("]")?
+            ty = duckblood.types.list_of(ty)
+        }
+        ty
+    } else {
+        base
+    }
+}
+
+/// Parse a standalone SQL type string (used by JSON `columns = {...}` reader options).
+pub fn parse_type_text(sql: str) -> duckblood.types.DataType fails { duckblood.types.SqlError } {
+    let tokens = duckblood.ast.lex_pub(sql)?
+    let p = Parser.new(tokens, sql)
+    let ty = parse_type(mut p)?
+    if !p.eof() {
+        fail duckblood.types.SqlError { message: "unexpected token '${p.text()}' in type '$sql'" }
+    }
+    ty
+}
+
+// ---------- Expressions ----------
+
+pub fn parse_expr(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    parse_or(mut p, mut a)?
+}
+
+fn parse_or(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_and(mut p, mut a)?
+    let cur = left
+    loop {
+        if p.eat_kw("OR") {
+            let right = parse_and(mut p, mut a)?
+            cur = a.binary(.Or, cur, right)
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_and(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_not(mut p, mut a)?
+    let cur = left
+    loop {
+        if p.eat_kw("AND") {
+            let right = parse_not(mut p, mut a)?
+            cur = a.binary(.And, cur, right)
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_not(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    if p.eat_kw("NOT") {
+        let arg = parse_not(mut p, mut a)?
+        a.add(duckblood.ast.ExprKind.Unary { op: .Not, arg: arg })
+    } else {
+        parse_comparison(mut p, mut a)?
+    }
+}
+
+fn parse_comparison(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_additive(mut p, mut a)?
+    let cur = left
+    loop {
+        if p.is_sym("=") || p.is_sym("==") {
+            let _ = p.advance()
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.Eq, cur, right)
+            continue
+        } else if p.eat_sym("<>") || p.eat_sym("!=") {
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.NotEq, cur, right)
+            continue
+        } else if p.eat_sym("<") {
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.Lt, cur, right)
+            continue
+        } else if p.eat_sym("<=") {
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.LtEq, cur, right)
+            continue
+        } else if p.eat_sym(">") {
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.Gt, cur, right)
+            continue
+        } else if p.eat_sym(">=") {
+            let right = parse_additive(mut p, mut a)?
+            cur = a.binary(.GtEq, cur, right)
+            continue
+        }
+        if p.eat_kw("IS") {
+            let neg = p.eat_kw("NOT")
+            if p.eat_kw("NULL") {
+                cur = a.add(duckblood.ast.ExprKind.IsNull { arg: cur, negated: neg })
+                continue
+            } else if p.eat_kw("TRUE") {
+                let t = a.add(duckblood.ast.ExprKind.BoolLit(true))
+                cur = a.binary(if neg { .NotEq } else { .Eq }, cur, t)
+                continue
+            } else if p.eat_kw("FALSE") {
+                let f = a.add(duckblood.ast.ExprKind.BoolLit(false))
+                cur = a.binary(if neg { .NotEq } else { .Eq }, cur, f)
+                continue
+            } else if p.eat_kw("DISTINCT") {
+                p.expect_kw("FROM")?
+                let right = parse_additive(mut p, mut a)?
+                let fname = if neg { "__is_not_distinct_from" } else { "__is_distinct_from" }
+                let args: Vec<u64> = [cur, right]
+                cur = a.add(duckblood.ast.ExprKind.Call { name: fname, args: args, star: false, distinct: false, filter: .None })
+                continue
+            } else {
+                fail duckblood.types.SqlError { message: "expected NULL, TRUE, FALSE or DISTINCT after IS" }
+            }
+        }
+        // Optional NOT prefix for IN / BETWEEN / LIKE.
+        let negated = false
+        let saw_not = false
+        if p.is_kw("NOT") && (p.peek_at(1).kind == .Word) {
+            let nxt = duckblood.types.ascii_lower(p.peek_at(1).text)
+            if nxt == "in" || nxt == "between" || nxt == "like" {
+                let _ = p.advance()
+                negated = true
+                saw_not = true
+            }
+        }
+        if p.eat_kw("IN") {
+            p.expect_sym("(")?
+            if p.is_kw("SELECT") || p.is_kw("WITH") {
+                let sq = duckblood.ast.QueryArena.new()
+                let qroot = parse_query(mut p, mut a, mut sq)?
+                p.expect_sym(")")?
+                cur = a.add(duckblood.ast.ExprKind.InSubquery { arg: cur, queries: sq, root: qroot, negated: negated })
+                continue
+            }
+            let list: Vec<u64> = []
+            if !p.is_sym(")") {
+                loop {
+                    list.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+            cur = a.add(duckblood.ast.ExprKind.InList { arg: cur, list: list, negated: negated })
+            continue
+        }
+        if p.eat_kw("BETWEEN") {
+            let lo = parse_additive(mut p, mut a)?
+            p.expect_kw("AND")?
+            let hi = parse_additive(mut p, mut a)?
+            cur = a.add(duckblood.ast.ExprKind.Between { arg: cur, lo: lo, hi: hi, negated: negated })
+            continue
+        }
+        if p.eat_kw("LIKE") {
+            let pat = parse_additive(mut p, mut a)?
+            cur = a.add(duckblood.ast.ExprKind.Like { arg: cur, pattern: pat, negated: negated })
+            continue
+        }
+        if saw_not {
+            fail duckblood.types.SqlError { message: "expected IN, BETWEEN or LIKE after NOT" }
+        }
+        break cur
+    }
+}
+
+fn parse_additive(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_multiplicative(mut p, mut a)?
+    let cur = left
+    loop {
+        if p.eat_sym("+") {
+            let right = parse_multiplicative(mut p, mut a)?
+            cur = a.binary(.Add, cur, right)
+            continue
+        } else if p.eat_sym("-") {
+            let right = parse_multiplicative(mut p, mut a)?
+            cur = a.binary(.Sub, cur, right)
+            continue
+        } else if p.eat_sym("||") {
+            let right = parse_multiplicative(mut p, mut a)?
+            cur = a.binary(.Concat, cur, right)
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_multiplicative(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_unary(mut p, mut a)?
+    let cur = left
+    loop {
+        if p.eat_sym("*") {
+            let right = parse_unary(mut p, mut a)?
+            cur = a.binary(.Mul, cur, right)
+            continue
+        } else if p.eat_sym("/") {
+            let right = parse_unary(mut p, mut a)?
+            cur = a.binary(.Div, cur, right)
+            continue
+        } else if p.eat_sym("//") {
+            let right = parse_unary(mut p, mut a)?
+            cur = a.binary(.IntDiv, cur, right)
+            continue
+        } else if p.eat_sym("%") {
+            let right = parse_unary(mut p, mut a)?
+            cur = a.binary(.Mod, cur, right)
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_unary(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    if p.eat_sym("-") {
+        let arg = parse_unary(mut p, mut a)?
+        match a.nodes[arg] {
+            .UIntLit(u) => {
+                if u == 9223372036854775808u64 {
+                    a.add(duckblood.ast.ExprKind.IntLit(0i64 - 9223372036854775807i64 - 1i64))
+                } else if u < 9223372036854775808u64 {
+                    a.add(duckblood.ast.ExprKind.IntLit(0i64 - u.to_i64()))
+                } else {
+                    a.add(duckblood.ast.ExprKind.Unary { op: .Neg, arg: arg })
+                }
+            },
+            _ => a.add(duckblood.ast.ExprKind.Unary { op: .Neg, arg: arg }),
+        }
+    } else if p.eat_sym("+") {
+        parse_unary(mut p, mut a)?
+    } else {
+        parse_postfix(mut p, mut a)?
+    }
+}
+
+fn parse_postfix(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let e = parse_primary(mut p, mut a)?
+    let cur = e
+    loop {
+        if p.eat_sym("::") {
+            let ty = parse_type(mut p)?
+            cur = a.add(duckblood.ast.ExprKind.Cast { arg: cur, ty: ty })
+            continue
+        }
+        if p.eat_kw("AT") {
+            p.expect_kw("TIME")?
+            p.expect_kw("ZONE")?
+            let zone = parse_primary(mut p, mut a)?
+            let args: Vec<u64> = [cur, zone]
+            cur = a.add(duckblood.ast.ExprKind.Call { name: "at_time_zone", args: args, star: false, distinct: false, filter: .None })
+            continue
+        }
+        if p.eat_sym("->>") {
+            let rhs = parse_primary(mut p, mut a)?
+            let args: Vec<u64> = [cur, rhs]
+            cur = a.add(duckblood.ast.ExprKind.Call { name: "json_extract_string", args: args, star: false, distinct: false, filter: .None })
+            continue
+        }
+        if p.eat_sym("->") {
+            let rhs = parse_primary(mut p, mut a)?
+            let args: Vec<u64> = [cur, rhs]
+            cur = a.add(duckblood.ast.ExprKind.Call { name: "json_extract", args: args, star: false, distinct: false, filter: .None })
+            continue
+        }
+        if p.eat_sym(".") {
+            let field = p.expect_word()?
+            let f = a.add(duckblood.ast.ExprKind.TextLit(field))
+            let args: Vec<u64> = [cur, f]
+            cur = a.add(duckblood.ast.ExprKind.Call { name: "struct_extract", args: args, star: false, distinct: false, filter: .None })
+            continue
+        }
+        if p.eat_sym("[") {
+            if p.eat_sym(":") {
+                let hi: u64 = if p.is_sym("]") || p.is_sym(":") {
+                    a.add(duckblood.ast.ExprKind.NullLit)
+                } else {
+                    parse_expr(mut p, mut a)?
+                }
+                let n = a.add(duckblood.ast.ExprKind.NullLit)
+                let step: Option<u64> = if p.eat_sym(":") {
+                    if p.is_sym("]") { .None } else { .Some(parse_expr(mut p, mut a)?) }
+                } else { .None }
+                p.expect_sym("]")?
+                let slice_args: Vec<u64> = match step {
+                    .Some(st) => {
+                        let args4: Vec<u64> = [cur, n, hi, st]
+                        args4
+                    },
+                    .None => {
+                        let args3: Vec<u64> = [cur, n, hi]
+                        args3
+                    },
+                }
+                cur = a.add(duckblood.ast.ExprKind.Call { name: "list_slice", args: slice_args, star: false, distinct: false, filter: .None })
+            } else {
+                let lo = parse_expr(mut p, mut a)?
+                if p.eat_sym(":") {
+                    let hi: u64 = if p.is_sym("]") || p.is_sym(":") {
+                        a.add(duckblood.ast.ExprKind.NullLit)
+                    } else {
+                        parse_expr(mut p, mut a)?
+                    }
+                    let step: Option<u64> = if p.eat_sym(":") {
+                        if p.is_sym("]") { .None } else { .Some(parse_expr(mut p, mut a)?) }
+                    } else { .None }
+                    p.expect_sym("]")?
+                    let slice_args2: Vec<u64> = match step {
+                        .Some(st) => {
+                            let args4: Vec<u64> = [cur, lo, hi, st]
+                            args4
+                        },
+                        .None => {
+                            let args3: Vec<u64> = [cur, lo, hi]
+                            args3
+                        },
+                    }
+                    cur = a.add(duckblood.ast.ExprKind.Call { name: "list_slice", args: slice_args2, star: false, distinct: false, filter: .None })
+                } else {
+                    p.expect_sym("]")?
+                    let args: Vec<u64> = [cur, lo]
+                    cur = a.add(duckblood.ast.ExprKind.Call { name: "list_extract", args: args, star: false, distinct: false, filter: .None })
+                }
+            }
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_case(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let operand: Option<u64> = if p.is_kw("WHEN") { .None } else { .Some(parse_expr(mut p, mut a)?) }
+    let whens: Vec<(u64, u64)> = []
+    while p.eat_kw("WHEN") {
+        let cond = parse_expr(mut p, mut a)?
+        p.expect_kw("THEN")?
+        let val = parse_expr(mut p, mut a)?
+        whens.push((cond, val))
+    }
+    if whens.len() == 0 {
+        fail duckblood.types.SqlError { message: "CASE requires at least one WHEN branch" }
+    }
+    let els: Option<u64> = if p.eat_kw("ELSE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    p.expect_kw("END")?
+    a.add(duckblood.ast.ExprKind.Case { operand: operand, whens: whens, els: els })
+}
+
+fn parse_frame_bound(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.FrameBound fails { duckblood.types.SqlError } {
+    if p.eat_kw("UNBOUNDED") {
+        if p.eat_kw("PRECEDING") {
+            return duckblood.ast.FrameBound { kind: .UnboundedPreceding, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: .None }
+        } else if p.eat_kw("FOLLOWING") {
+            return duckblood.ast.FrameBound { kind: .UnboundedFollowing, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: .None }
+        } else {
+            fail duckblood.types.SqlError { message: "expected PRECEDING or FOLLOWING after UNBOUNDED" }
+        }
+    }
+    if p.eat_kw("CURRENT") {
+        p.expect_kw("ROW")?
+        return duckblood.ast.FrameBound { kind: .CurrentRow, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: .None }
+    }
+    if p.eat_kw("INTERVAL") {
+        let tok = p.peek()
+        let parts: (i64, i64, i64) = if tok.kind == .String {
+            let _ = p.advance()
+            let amount = tok.text.clone()
+            let after = p.peek()
+            if after.kind == .Word && duckblood.types.is_interval_unit_word(after.text) {
+                let unit_tok = p.advance()
+                duckblood.types.parse_interval_with_unit(amount, unit_tok.text.clone())?
+            } else {
+                duckblood.types.parse_interval_text(amount)?
+            }
+        } else if tok.kind == .Number {
+            let _ = p.advance()
+            let unit = p.expect_word()?
+            duckblood.types.parse_interval_with_unit(tok.text.clone(), unit)?
+        } else {
+            fail duckblood.types.SqlError { message: "INTERVAL frame offset expects a string or numeric amount" }
+        }
+        if parts.0 < 0i64 || parts.1 < 0i64 || parts.2 < 0i64 {
+            fail duckblood.types.SqlError { message: "RANGE frame interval offset must be non-negative" }
+        }
+        if p.eat_kw("PRECEDING") {
+            return duckblood.ast.FrameBound { kind: .Preceding, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: true, offset_months: parts.0, offset_days: parts.1, offset_micros: parts.2, offset_expr: .None }
+        } else if p.eat_kw("FOLLOWING") {
+            return duckblood.ast.FrameBound { kind: .Following, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: true, offset_months: parts.0, offset_days: parts.1, offset_micros: parts.2, offset_expr: .None }
+        } else {
+            fail duckblood.types.SqlError { message: "expected PRECEDING or FOLLOWING after frame interval offset" }
+        }
+    }
+    let e = parse_expr(mut p, mut a)?
+    let n: u64 = 0
+    let frac: f64 = 0.0
+    let has_frac = false
+    let offset_expr: Option<u64> = .None
+    match a.nodes[e] {
+        .IntLit(iv) => {
+            if iv >= 0i64 {
+                n = iv.to_u64()
+                frac = iv.to_f64()
+            } else {
+                offset_expr = .Some(e)
+            }
+        },
+        .UIntLit(uv) => {
+            n = uv
+            frac = uv.to_f64()
+        },
+        .FloatLit(fv, _) => {
+            if std.f64.is_finite(fv) && fv >= 0.0 {
+                frac = fv
+                if fv.fract() == 0.0 && fv <= 9223372036854775807.0 {
+                    n = fv.to_i64().to_u64()
+                } else {
+                    has_frac = true
+                }
+            } else {
+                offset_expr = .Some(e)
+            }
+        },
+        _ => offset_expr = .Some(e),
+    }
+    if p.eat_kw("PRECEDING") {
+        duckblood.ast.FrameBound { kind: .Preceding, offset: n, offset_f64: frac, offset_is_fractional: has_frac, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: offset_expr }
+    } else if p.eat_kw("FOLLOWING") {
+        duckblood.ast.FrameBound { kind: .Following, offset: n, offset_f64: frac, offset_is_fractional: has_frac, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: offset_expr }
+    } else {
+        fail duckblood.types.SqlError { message: "expected PRECEDING or FOLLOWING after frame offset" }
+    }
+}
+
+fn parse_window_frame(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.WindowFrame fails { duckblood.types.SqlError } {
+    let unit: duckblood.ast.FrameUnit = if p.eat_kw("ROWS") {
+        .Rows
+    } else if p.eat_kw("RANGE") {
+        .Range
+    } else if p.eat_kw("GROUPS") {
+        .Groups
+    } else {
+        fail duckblood.types.SqlError { message: "expected ROWS, RANGE or GROUPS in window frame" }
+    }
+    let exclude: duckblood.ast.FrameExclude = .NoOthers
+    let frame: duckblood.ast.WindowFrame = if p.eat_kw("BETWEEN") {
+        let start = parse_frame_bound(mut p, mut a)?
+        p.expect_kw("AND")?
+        let end = parse_frame_bound(mut p, mut a)?
+        duckblood.ast.WindowFrame { unit: unit, start: start, end: end, exclude: .NoOthers }
+    } else {
+        let start = parse_frame_bound(mut p, mut a)?
+        duckblood.ast.WindowFrame { unit: unit, start: start, end: duckblood.ast.FrameBound { kind: .CurrentRow, offset: 0, offset_f64: 0.0, offset_is_fractional: false, offset_is_interval: false, offset_months: 0, offset_days: 0, offset_micros: 0, offset_expr: .None }, exclude: .NoOthers }
+    }
+    if p.eat_kw("EXCLUDE") {
+        if p.eat_kw("NO") {
+            p.expect_kw("OTHERS")?
+            exclude = .NoOthers
+        } else if p.eat_kw("CURRENT") {
+            p.expect_kw("ROW")?
+            exclude = .CurrentRow
+        } else if p.eat_kw("GROUP") {
+            exclude = .Group
+        } else if p.eat_kw("TIES") {
+            exclude = .Ties
+        } else {
+            fail duckblood.types.SqlError { message: "expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE" }
+        }
+    }
+    frame.exclude = exclude
+    frame
+}
+
+fn parse_struct_literal(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    p.expect_sym("{")?
+    let names: Vec<str> = []
+    let values: Vec<u64> = []
+    if !p.is_sym("}") {
+        loop {
+            let t = p.peek()
+            if t.kind != .String && t.kind != .Word {
+                fail duckblood.types.SqlError { message: "expected a struct field name, found '${t.text}'" }
+            }
+            let _ = p.advance()
+            names.push(t.text.clone())
+            p.expect_sym(":")?
+            values.push(parse_expr(mut p, mut a)?)
+            if p.eat_sym(",") {
+                continue
+            }
+            break
+        }
+    }
+    p.expect_sym("}")?
+    a.add(duckblood.ast.ExprKind.StructLit { names: names, values: values })
+}
+
+fn parse_map_literal(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    p.expect_sym("{")?
+    let keys: Vec<u64> = []
+    let values: Vec<u64> = []
+    if !p.is_sym("}") {
+        loop {
+            keys.push(parse_expr(mut p, mut a)?)
+            p.expect_sym(":")?
+            values.push(parse_expr(mut p, mut a)?)
+            if p.eat_sym(",") {
+                continue
+            }
+            break
+        }
+    }
+    p.expect_sym("}")?
+    a.add(duckblood.ast.ExprKind.MapLit { keys: keys, values: values })
+}
+
+fn qualified_call_name(p: Parser) -> Option<(str, u64)> {
+    let i = p.pos
+    if i >= p.tokens.len() || p.tokens[i].kind != .Word {
+        return .None
+    }
+    let j = i + 1u64
+    if j + 1u64 >= p.tokens.len() || p.tokens[j].text != "." || p.tokens[j + 1u64].kind != .Word {
+        return .None
+    }
+    let name = p.tokens[i].text.clone()
+    let k = j
+    let count = 1u64
+    while k + 1u64 < p.tokens.len() && p.tokens[k].text == "." && p.tokens[k + 1u64].kind == .Word {
+        name.push(".")
+        name.push(p.tokens[k + 1u64].text.clone())
+        count += 1u64
+        k += 2u64
+    }
+    if count > 1u64 && k < p.tokens.len() && p.tokens[k].text == "(" {
+        return .Some((name, k - i))
+    }
+    .None
+}
+
+fn parse_primary(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { duckblood.types.SqlError } {
+    if p.eat_kw("DEFAULT") {
+        let no_args: Vec<u64> = []
+        return a.add(duckblood.ast.ExprKind.Call { name: "__default__", args: no_args, star: false, distinct: false, filter: .None })
+    }
+    let t = p.peek()
+    if t.kind == .Number {
+        let _ = p.advance()
+        let text = t.text.clone()
+        let is_float = text.contains(".") || text.contains("e") || text.contains("E")
+        if is_float {
+            let f = std.num.parse_f64(text) catch { _ => fail duckblood.types.SqlError { message: "invalid numeric literal '${t.text}'" } }
+            return a.add(duckblood.ast.ExprKind.FloatLit(f, text.clone()))
+        }
+        let as_int: Option<i64> = try { .Some(std.num.parse_i64(text.clone())?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+        if as_int is .Some(i) {
+            a.add(duckblood.ast.ExprKind.IntLit(i))
+        } else {
+            let as_uint: Option<u64> = try { .Some(std.num.parse_u64(text.clone())?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+            if as_uint is .Some(u) {
+                a.add(duckblood.ast.ExprKind.UIntLit(u))
+            } else {
+                let f = std.num.parse_f64(text) catch { _ => fail duckblood.types.SqlError { message: "numeric literal out of range '${t.text}'" } }
+                a.add(duckblood.ast.ExprKind.FloatLit(f, text.clone()))
+            }
+        }
+    } else if t.kind == .String {
+        let _ = p.advance()
+        let s = t.text.clone()
+        a.add(duckblood.ast.ExprKind.TextLit(s))
+    } else if p.eat_sym("[") {
+        let items: Vec<u64> = []
+        if !p.is_sym("]") {
+            loop {
+                items.push(parse_expr(mut p, mut a)?)
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+        }
+        p.expect_sym("]")?
+        a.add(duckblood.ast.ExprKind.ListLit(items))
+    } else if p.is_sym("{") {
+        parse_struct_literal(mut p, mut a)?
+    } else if p.eat_sym("(") {
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            let sq = duckblood.ast.QueryArena.new()
+            let qroot = parse_query(mut p, mut a, mut sq)?
+            p.expect_sym(")")?
+            a.add(duckblood.ast.ExprKind.ScalarSubquery { queries: sq, root: qroot })
+        } else {
+            let e = parse_expr(mut p, mut a)?
+            if p.eat_sym(",") {
+                let names: Vec<str> = ["v1"]
+                let values: Vec<u64> = [e]
+                loop {
+                    values.push(parse_expr(mut p, mut a)?)
+                    names.push("v${values.len()}")
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+                p.expect_sym(")")?
+                a.add(duckblood.ast.ExprKind.StructLit { names: names, values: values })
+            } else {
+                p.expect_sym(")")?
+                e
+            }
+        }
+    } else if t.kind == .Word {
+        if duckblood.types.eq_name(t.text, "MAP") && p.peek_at(1).text == "{" {
+            let _ = p.advance()
+            parse_map_literal(mut p, mut a)?
+        } else if (duckblood.types.eq_name(t.text, "ARRAY") || duckblood.types.eq_name(t.text, "LIST")) && p.peek_at(1).text == "[" {
+            let _ = p.advance()
+            let _ = p.advance()
+            let items: Vec<u64> = []
+            if !p.is_sym("]") {
+                loop {
+                    items.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            p.expect_sym("]")?
+            a.add(duckblood.ast.ExprKind.ListLit(items))
+        } else if duckblood.types.eq_name(t.text, "NULL") {
+            let _ = p.advance()
+            a.add(duckblood.ast.ExprKind.NullLit)
+        } else if duckblood.types.eq_name(t.text, "TRUE") {
+            let _ = p.advance()
+            a.add(duckblood.ast.ExprKind.BoolLit(true))
+        } else if duckblood.types.eq_name(t.text, "FALSE") {
+            let _ = p.advance()
+            a.add(duckblood.ast.ExprKind.BoolLit(false))
+        } else if duckblood.types.eq_name(t.text, "INTERVAL") {
+            let _ = p.advance()
+            let next_tok = p.peek()
+            let args: Vec<u64> = []
+            if next_tok.kind == .String {
+                let _ = p.advance()
+                let s_lit = a.add(duckblood.ast.ExprKind.TextLit(next_tok.text.clone()))
+                args.push(s_lit)
+                let after = p.peek()
+                if after.kind == .Word && duckblood.types.is_interval_unit_word(after.text) {
+                    let _ = p.advance()
+                    let u_lit = a.add(duckblood.ast.ExprKind.TextLit(after.text.clone()))
+                    args.push(u_lit)
+                    if p.eat_kw("TO") {
+                        let _ = p.expect_word()?
+                    }
+                }
+            } else if next_tok.kind == .Number {
+                let _ = p.advance()
+                let n_lit = a.add(duckblood.ast.ExprKind.TextLit(next_tok.text.clone()))
+                let unit = p.expect_word()?
+                let u_lit = a.add(duckblood.ast.ExprKind.TextLit(unit))
+                args.push(n_lit)
+                args.push(u_lit)
+            } else {
+                fail duckblood.types.SqlError { message: "INTERVAL expects a string or numeric amount" }
+            }
+            a.add(duckblood.ast.ExprKind.Call { name: "interval_literal", args: args, star: false, distinct: false, filter: .None })
+        } else if (duckblood.types.eq_name(t.text, "DATE") || duckblood.types.eq_name(t.text, "TIMESTAMP") || duckblood.types.eq_name(t.text, "TIMESTAMPTZ") || duckblood.types.eq_name(t.text, "DATETIME") || duckblood.types.eq_name(t.text, "TIME")) && p.peek_at(1).kind == .String {
+            let ty: duckblood.types.DataType = if duckblood.types.eq_name(t.text, "DATE") { .Date } else if duckblood.types.eq_name(t.text, "TIMESTAMPTZ") { .TimestampTz } else if duckblood.types.eq_name(t.text, "TIME") { .Time } else { .Timestamp }
+            let _ = p.advance()
+            let str_tok = p.advance()
+            let lit = a.add(duckblood.ast.ExprKind.TextLit(str_tok.text.clone()))
+            a.add(duckblood.ast.ExprKind.Cast { arg: lit, ty: ty })
+        } else if duckblood.types.eq_name(t.text, "CASE") {
+            let _ = p.advance()
+            parse_case(mut p, mut a)?
+        } else if duckblood.types.eq_name(t.text, "CAST") {
+            let _ = p.advance()
+            p.expect_sym("(")?
+            let arg = parse_expr(mut p, mut a)?
+            p.expect_kw("AS")?
+            let ty = parse_type(mut p)?
+            p.expect_sym(")")?
+            a.add(duckblood.ast.ExprKind.Cast { arg: arg, ty: ty })
+        } else if duckblood.types.eq_name(t.text, "TRY_CAST") {
+            let _ = p.advance()
+            p.expect_sym("(")?
+            let arg = parse_expr(mut p, mut a)?
+            p.expect_kw("AS")?
+            let ty = parse_type(mut p)?
+            p.expect_sym(")")?
+            let cast_node = a.add(duckblood.ast.ExprKind.Cast { arg: arg, ty: ty })
+            let try_args: Vec<u64> = [cast_node]
+            a.add(duckblood.ast.ExprKind.Call { name: "try", args: try_args, star: false, distinct: false, filter: .None })
+        } else if duckblood.types.eq_name(t.text, "EXISTS") && p.peek_at(1).text == "(" {
+            let _ = p.advance()
+            let _ = p.advance()
+            let sq = duckblood.ast.QueryArena.new()
+            let qroot = parse_query(mut p, mut a, mut sq)?
+            p.expect_sym(")")?
+            a.add(duckblood.ast.ExprKind.Exists { queries: sq, root: qroot })
+        } else if is_clause_word(t.text) || duckblood.types.eq_name(t.text, "select") || duckblood.types.eq_name(t.text, "as") || duckblood.types.eq_name(t.text, "by") {
+            fail duckblood.types.SqlError { message: "unexpected keyword '${t.text}' where an expression is required" }
+        } else if p.peek_at(1).kind == .Symbol && p.peek_at(1).text == "(" && (duckblood.types.eq_name(t.text, "struct_pack") || duckblood.types.eq_name(t.text, "row")) {
+            let _ = p.advance()
+            let fname = t.text.clone()
+            let _ = p.advance() // (
+            if duckblood.types.eq_name(fname, "struct_pack") {
+                let names: Vec<str> = []
+                let values: Vec<u64> = []
+                if !p.is_sym(")") {
+                    loop {
+                        let key = p.expect_word()?
+                        p.expect_sym(":=")?
+                        names.push(key)
+                        values.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") {
+                            continue
+                        }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+                a.add(duckblood.ast.ExprKind.StructLit { names: names, values: values })
+            } else {
+                let names: Vec<str> = []
+                let values: Vec<u64> = []
+                if !p.is_sym(")") {
+                    let idx: u64 = 1
+                    loop {
+                        names.push("v${idx}")
+                        idx += 1
+                        values.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") {
+                            continue
+                        }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+                a.add(duckblood.ast.ExprKind.StructLit { names: names, values: values })
+            }
+        } else if duckblood.types.eq_name(t.text, "EXTRACT") && p.peek_at(1).kind == .Symbol && p.peek_at(1).text == "(" {
+            let _ = p.advance()
+            let _ = p.advance()
+            let field = p.expect_word()?
+            p.expect_kw("FROM")?
+            let expr = parse_expr(mut p, mut a)?
+            p.expect_sym(")")?
+            let f_lit = a.add(duckblood.ast.ExprKind.TextLit(field))
+            let args: Vec<u64> = [f_lit, expr]
+            a.add(duckblood.ast.ExprKind.Call { name: "extract", args: args, star: false, distinct: false, filter: .None })
+        } else if (qualified_call_name(p) is .Some(_)) {
+            let info = qualified_call_name(p) ?? ("", 0u64)
+            let name = info.0
+            p.pos += info.1
+            let _ = p.advance() // (
+            let args: Vec<u64> = []
+            let named_args: Vec<(str, u64)> = []
+            if !p.is_sym(")") {
+                loop {
+                    if p.peek().kind == .Word && (p.peek_at(1).text == ":=" || p.peek_at(1).text == "=") {
+                        let aname = duckblood.types.ascii_lower(p.expect_word()?)
+                        let _ = p.advance()
+                        let aval = parse_expr(mut p, mut a)?
+                        args.push(aval)
+                        named_args.push((aname, aval))
+                    } else {
+                        args.push(parse_expr(mut p, mut a)?)
+                    }
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+            let cid = a.add(duckblood.ast.ExprKind.Call { name: name, args: args, star: false, distinct: false, filter: .None })
+            if named_args.len() > 0u64 {
+                a.set_call_named(cid, named_args)
+            }
+            cid
+        } else if p.peek_at(1).kind == .Symbol && p.peek_at(1).text == "(" {
+            let _ = p.advance()
+            let name = t.text.clone()
+            let _ = p.advance() // (
+            let args: Vec<u64> = []
+            let named_args: Vec<(str, u64)> = []
+            let star = false
+            let distinct = false
+            if p.eat_sym("*") {
+                star = true
+            } else if !p.is_sym(")") {
+                distinct = p.eat_kw("DISTINCT")
+                loop {
+                    if p.peek().kind == .Word && (p.peek_at(1).text == ":=" || p.peek_at(1).text == "=") {
+                        let aname = duckblood.types.ascii_lower(p.expect_word()?)
+                        let _ = p.advance()
+                        let aval = parse_expr(mut p, mut a)?
+                        args.push(aval)
+                        named_args.push((aname, aval))
+                    } else {
+                        args.push(parse_expr(mut p, mut a)?)
+                    }
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            let arg_order: Vec<duckblood.ast.OrderItem> = []
+            let ignore_nulls = false
+            if p.eat_kw("ORDER") {
+                p.expect_kw("BY")?
+                loop {
+                    let oe = parse_expr(mut p, mut a)?
+                    let desc = false
+                    if p.eat_kw("DESC") {
+                        desc = true
+                    } else {
+                        let _ = p.eat_kw("ASC")
+                    }
+                    let nulls_first: Option<bool> = .None
+                    if p.eat_kw("NULLS") {
+                        if p.eat_kw("FIRST") {
+                            nulls_first = .Some(true)
+                        } else if p.eat_kw("LAST") {
+                            nulls_first = .Some(false)
+                        } else {
+                            fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" }
+                        }
+                    }
+                    arg_order.push(duckblood.ast.OrderItem { expr: oe, desc: desc, nulls_first: nulls_first })
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            if p.eat_kw("IGNORE") {
+                p.expect_kw("NULLS")?
+                ignore_nulls = true
+            } else if p.eat_kw("RESPECT") {
+                p.expect_kw("NULLS")?
+                ignore_nulls = false
+            }
+            p.expect_sym(")")?
+            let filter: Option<u64> = if p.eat_kw("FILTER") {
+                p.expect_sym("(")?
+                let _ = p.eat_kw("WHERE")
+                let f = parse_expr(mut p, mut a)?
+                p.expect_sym(")")?
+                .Some(f)
+            } else {
+                .None
+            }
+            if p.eat_kw("OVER") {
+                let partition_by: Vec<u64> = []
+                let order_by: Vec<duckblood.ast.OrderItem> = []
+                let frame: Option<duckblood.ast.WindowFrame> = .None
+                let ref_name = ""
+                if p.is_sym("(") {
+                    p.expect_sym("(")?
+                    if p.eat_kw("PARTITION") {
+                    p.expect_kw("BY")?
+                    loop {
+                        partition_by.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") {
+                            continue
+                        }
+                        break
+                    }
+                }
+                    if p.eat_kw("ORDER") {
+                        p.expect_kw("BY")?
+                        loop {
+                            let oe = parse_expr(mut p, mut a)?
+                        let desc = false
+                        if p.eat_kw("DESC") {
+                            desc = true
+                        } else {
+                            let _ = p.eat_kw("ASC")
+                        }
+                        let nulls_first: Option<bool> = .None
+                        if p.eat_kw("NULLS") {
+                            if p.eat_kw("FIRST") {
+                                nulls_first = .Some(true)
+                            } else if p.eat_kw("LAST") {
+                                nulls_first = .Some(false)
+                            } else {
+                                fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" }
+                            }
+                        }
+                        order_by.push(duckblood.ast.OrderItem { expr: oe, desc: desc, nulls_first: nulls_first })
+                        if p.eat_sym(",") {
+                            continue
+                        }
+                        break
+                    }
+                }
+                    frame = if p.is_kw("ROWS") || p.is_kw("RANGE") || p.is_kw("GROUPS") {
+                        .Some(parse_window_frame(mut p, mut a)?)
+                    } else {
+                        .None
+                    }
+                    p.expect_sym(")")?
+                } else {
+                    ref_name = p.expect_word()?
+                }
+                a.add(duckblood.ast.ExprKind.Window { name: name, args: args, star: star, distinct: distinct, partition_by: partition_by, order_by: order_by, frame: frame, ref_name: ref_name, filter: filter, arg_order: arg_order, ignore_nulls: ignore_nulls })
+            } else {
+                if arg_order.len() > 0u64 || ignore_nulls {
+                    fail duckblood.types.SqlError { message: "ORDER BY / IGNORE NULLS in function arguments is only supported for window functions" }
+                }
+                let cid = a.add(duckblood.ast.ExprKind.Call { name: name, args: args, star: star, distinct: distinct, filter: filter })
+                if named_args.len() > 0u64 {
+                    a.set_call_named(cid, named_args)
+                }
+                cid
+            }
+        } else {
+            let _ = p.advance()
+            let first = t.text.clone()
+            if p.eat_sym(".") {
+                let second = p.expect_word()?
+                a.add(duckblood.ast.ExprKind.Column { table: first, name: second })
+            } else {
+                a.add(duckblood.ast.ExprKind.Column { table: "", name: first })
+            }
+        }
+    } else {
+        fail duckblood.types.SqlError { message: "expected an expression, found '${t.text}'" }
+    }
+}
+
+// ---------- SELECT ----------
+
+fn parse_optional_alias(mut p: Parser, fallback: str) -> str fails { duckblood.types.SqlError } {
+    if p.eat_kw("AS") {
+        p.expect_word()?
+    } else if p.peek().kind == .Word && !is_clause_word(p.peek().text) && !duckblood.types.eq_name(p.peek().text, "set") && !duckblood.types.eq_name(p.peek().text, "values") {
+        p.expect_word()?
+    } else {
+        fallback
+    }
+}
+
+fn parse_alias_token(mut p: Parser) -> str fails { duckblood.types.SqlError } {
+    let t = p.peek()
+    if t.kind == .Word || t.kind == .String {
+        let _ = p.advance()
+        t.text
+    } else {
+        fail duckblood.types.SqlError { message: "expected an identifier, found '${t.text}'" }
+    }
+}
+
+fn parse_pivot_in_items(mut p: Parser, mut a: duckblood.ast.ExprArena) -> Vec<duckblood.ast.PivotInItem> fails { duckblood.types.SqlError } {
+    let items: Vec<duckblood.ast.PivotInItem> = []
+    p.expect_sym("(")?
+    if !p.is_sym(")") {
+        loop {
+            let vals: Vec<u64> = []
+            if p.eat_sym("(") {
+                if !p.is_sym(")") {
+                    loop {
+                        vals.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+            } else {
+                vals.push(parse_expr(mut p, mut a)?)
+            }
+            let alias = ""
+            if p.eat_kw("AS") {
+                alias = parse_alias_token(mut p)?
+            }
+            items.push(duckblood.ast.PivotInItem { values: vals, alias: alias })
+            if p.eat_sym(",") { continue }
+            break
+        }
+    }
+    p.expect_sym(")")?
+    items
+}
+
+fn parse_pivot_spec_after_open(mut p: Parser, mut a: duckblood.ast.ExprArena, shorthand: bool) -> duckblood.ast.PivotSpec fails { duckblood.types.SqlError } {
+    let aggs: Vec<duckblood.ast.PivotAgg> = []
+    let on_cols: Vec<u64> = []
+    let in_items: Vec<duckblood.ast.PivotInItem> = []
+    let has_in = false
+    let group_by: Vec<u64> = []
+    let group_by_present = false
+    if shorthand {
+        if p.eat_kw("ON") {
+            if p.eat_sym("(") {
+                if !p.is_sym(")") {
+                    loop {
+                        on_cols.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+            } else {
+                loop {
+                    on_cols.push(parse_additive(mut p, mut a)?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+        }
+        if p.eat_kw("IN") {
+            has_in = true
+            for x in parse_pivot_in_items(mut p, mut a)? { in_items.push(x.clone()) }
+        }
+        if p.eat_kw("USING") {
+            loop {
+                let e = parse_expr(mut p, mut a)?
+                let alias = ""
+                if p.eat_kw("AS") { alias = parse_alias_token(mut p)? }
+                aggs.push(duckblood.ast.PivotAgg { expr: e, alias: alias })
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+        if p.eat_kw("GROUP") {
+            p.expect_kw("BY")?
+            group_by_present = true
+            if p.eat_sym("(") {
+                if !p.is_sym(")") {
+                    loop {
+                        group_by.push(parse_expr(mut p, mut a)?)
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+            } else {
+                loop {
+                    group_by.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+        }
+    } else {
+        loop {
+            let e = parse_expr(mut p, mut a)?
+            let alias = ""
+            if p.eat_kw("AS") { alias = parse_alias_token(mut p)? }
+            aggs.push(duckblood.ast.PivotAgg { expr: e, alias: alias })
+            if p.is_kw("FOR") || p.is_kw("IN") || p.is_kw("USING") { break }
+            if p.eat_sym(",") { continue }
+            break
+        }
+        if p.eat_kw("FOR") {
+            if p.eat_sym("(") {
+                if !p.is_sym(")") {
+                    loop {
+                        on_cols.push(parse_additive(mut p, mut a)?)
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+            } else {
+                on_cols.push(parse_additive(mut p, mut a)?)
+            }
+        }
+        if p.eat_kw("IN") {
+            has_in = true
+            for x in parse_pivot_in_items(mut p, mut a)? { in_items.push(x.clone()) }
+        }
+        if p.eat_kw("GROUP") {
+            p.expect_kw("BY")?
+            group_by_present = true
+            loop {
+                group_by.push(parse_expr(mut p, mut a)?)
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+    }
+    duckblood.ast.PivotSpec { aggs: aggs, on_cols: on_cols, in_items: in_items, has_in: has_in, group_by: group_by, group_by_present: group_by_present }
+}
+
+fn parse_unpivot_spec_after_open(mut p: Parser) -> duckblood.ast.UnpivotSpec fails { duckblood.types.SqlError } {
+    let value_names: Vec<str> = []
+    if p.eat_sym("(") {
+        if !p.is_sym(")") {
+            loop {
+                value_names.push(p.expect_word()?)
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+        p.expect_sym(")")?
+    } else {
+        value_names.push(p.expect_word()?)
+    }
+    p.expect_kw("FOR")?
+    if p.is_sym("(") {
+        fail duckblood.types.SqlError { message: "UNPIVOT requires a single column name" }
+    }
+    let name_col = p.expect_word()?
+    p.expect_kw("IN")?
+    p.expect_sym("(")?
+    if p.is_sym(")") {
+        fail duckblood.types.SqlError { message: "syntax error: empty UNPIVOT IN list" }
+    }
+    let in_items: Vec<duckblood.ast.UnpivotInItem> = []
+    loop {
+        let cols: Vec<str> = []
+        if p.eat_sym("(") {
+            if !p.is_sym(")") {
+                loop {
+                    cols.push(parse_alias_token(mut p)?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+        } else {
+            cols.push(parse_alias_token(mut p)?)
+        }
+        let alias = ""
+        if p.eat_kw("AS") { alias = parse_alias_token(mut p)? }
+        in_items.push(duckblood.ast.UnpivotInItem { cols: cols, alias: alias })
+        if p.eat_sym(",") { continue }
+        break
+    }
+    p.expect_sym(")")?
+    duckblood.ast.UnpivotSpec { value_names: value_names, name_col: name_col, in_items: in_items, include_nulls: false, exclude_nulls: false }
+}
+
+fn parse_table_postfix(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, base_ref: duckblood.ast.TableRef) -> duckblood.ast.TableRef fails { duckblood.types.SqlError } {
+    let tr = base_ref.clone()
+    loop {
+        if p.eat_kw("PIVOT") {
+            p.expect_sym("(")?
+            let spec = parse_pivot_spec_after_open(mut p, mut a, false)?
+            p.expect_sym(")")?
+            tr.post.push(duckblood.ast.TablePostOp.Pivot(spec))
+        } else if p.eat_kw("UNPIVOT") {
+            let include_nulls = false
+            let exclude_nulls = false
+            loop {
+                if p.eat_kw("INCLUDE") {
+                    p.expect_kw("NULLS")?
+                    include_nulls = true
+                } else if p.eat_kw("EXCLUDE") {
+                    p.expect_kw("NULLS")?
+                    exclude_nulls = true
+                } else {
+                    break
+                }
+            }
+            p.expect_sym("(")?
+            let spec0 = parse_unpivot_spec_after_open(mut p)?
+            let spec = duckblood.ast.UnpivotSpec { value_names: spec0.value_names, name_col: spec0.name_col, in_items: spec0.in_items, include_nulls: include_nulls, exclude_nulls: exclude_nulls }
+            p.expect_sym(")")?
+            tr.post.push(duckblood.ast.TablePostOp.Unpivot(spec))
+        } else {
+            break
+        }
+        if p.eat_kw("AS") {
+            tr.alias = parse_alias_token(mut p)?
+            if p.is_sym("(") {
+                tr.column_aliases = parse_ident_list(mut p)?
+            }
+        } else if p.peek().kind == .Word && !is_clause_word(p.peek().text) && !duckblood.types.eq_name(p.peek().text, "into") && !duckblood.types.eq_name(p.peek().text, "using") && !duckblood.types.eq_name(p.peek().text, "where") && !duckblood.types.eq_name(p.peek().text, "group") && !duckblood.types.eq_name(p.peek().text, "order") {
+            tr.alias = parse_alias_token(mut p)?
+            if p.is_sym("(") {
+                tr.column_aliases = parse_ident_list(mut p)?
+            }
+        }
+    }
+    tr.clone()
+}
+
+fn parse_limit_offset_value(mut p: Parser) -> u64 fails { duckblood.types.SqlError } {
+    let t = p.peek()
+    if t.kind == .Number {
+        let _ = p.advance()
+        return std.num.parse_u64(t.text) catch { _ => fail duckblood.types.SqlError { message: "invalid LIMIT/OFFSET value '${t.text}'" } }
+    }
+    if t.kind == .Word && duckblood.types.eq_name(t.text, "__prepared_param") && p.peek_at(1).text == "(" {
+        let _ = p.advance()
+        p.expect_sym("(")?
+        p.expect_sym(")")?
+        return 1u64
+    }
+    fail duckblood.types.SqlError { message: "LIMIT/OFFSET expects a non-negative integer literal" }
+}
+
+fn parse_tail_order_limit(mut p: Parser, mut a: duckblood.ast.ExprArena) -> (Vec<duckblood.ast.OrderItem>, Option<u64>, Option<u64>) fails { duckblood.types.SqlError } {
+    let order_by: Vec<duckblood.ast.OrderItem> = []
+    let limit: Option<u64> = .None
+    let offset: Option<u64> = .None
+    if p.eat_kw("ORDER") {
+        p.expect_kw("BY")?
+        loop {
+            let e = parse_expr(mut p, mut a)?
+            let desc = false
+            if p.eat_kw("DESC") { desc = true } else { let _ = p.eat_kw("ASC") }
+            let nulls_first: Option<bool> = .None
+            if p.eat_kw("NULLS") {
+                if p.eat_kw("FIRST") { nulls_first = .Some(true) } else if p.eat_kw("LAST") { nulls_first = .Some(false) } else { fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" } }
+            }
+            order_by.push(duckblood.ast.OrderItem { expr: e, desc: desc, nulls_first: nulls_first })
+            if p.eat_sym(",") { continue }
+            break
+        }
+    }
+    let limit_seen = false
+    let offset_seen = false
+    loop {
+        if !limit_seen && p.eat_kw("LIMIT") {
+            limit = .Some(parse_limit_offset_value(mut p)?)
+            limit_seen = true
+            continue
+        }
+        if !offset_seen && p.eat_kw("OFFSET") {
+            offset = .Some(parse_limit_offset_value(mut p)?)
+            offset_seen = true
+            continue
+        }
+        break
+    }
+    (order_by, limit, offset)
+}
+
+fn parse_pivot_shorthand_query(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    p.expect_kw("PIVOT")?
+    let mut_base = parse_table_ref(mut p, mut a, mut q)?
+    let spec = parse_pivot_spec_after_open(mut p, mut a, true)?
+    mut_base.post.push(duckblood.ast.TablePostOp.Pivot(spec))
+    let tail = parse_tail_order_limit(mut p, mut a)?
+    let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+    let items: Vec<duckblood.ast.SelectItem> = [duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: "", exclude: [], replace: [] }]
+    let sel = duckblood.ast.SelectStmt { distinct: false, items: items, from: .Some(mut_base.clone()), joins: [], where_expr: .None, group_by: [], group_by_all: false, grouping_sets: [], having: .None, named_windows: [], qualify: .None, order_by: tail.0, order_by_all: false, limit: tail.1, offset: tail.2 }
+    q.add([], duckblood.ast.QueryKind.Select(sel))
+}
+
+fn parse_unpivot_shorthand_query(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    p.expect_kw("UNPIVOT")?
+    let mut_base = parse_table_ref(mut p, mut a, mut q)?
+    p.expect_kw("ON")?
+    let cols: Vec<str> = []
+    while !p.is_kw("INTO") && !p.eof() && !p.is_sym(";") {
+        if p.eat_sym(",") { continue }
+        cols.push(parse_alias_token(mut p)?)
+    }
+    p.expect_kw("INTO")?
+    p.expect_kw("NAME")?
+    let name_col = parse_alias_token(mut p)?
+    p.expect_kw("VALUE")?
+    let value_names: Vec<str> = []
+    if p.eat_sym("(") {
+        loop {
+            value_names.push(parse_alias_token(mut p)?)
+            if p.eat_sym(",") { continue }
+            break
+        }
+        p.expect_sym(")")?
+    } else {
+        value_names.push(parse_alias_token(mut p)?)
+        while p.eat_sym(",") {
+            value_names.push(parse_alias_token(mut p)?)
+        }
+    }
+    let in_items: Vec<duckblood.ast.UnpivotInItem> = []
+    for c in cols {
+        let one: Vec<str> = [c.clone()]
+        in_items.push(duckblood.ast.UnpivotInItem { cols: one, alias: "" })
+    }
+    let spec = duckblood.ast.UnpivotSpec { value_names: value_names, name_col: name_col, in_items: in_items, include_nulls: false, exclude_nulls: false }
+    mut_base.post.push(duckblood.ast.TablePostOp.Unpivot(spec))
+    let tail = parse_tail_order_limit(mut p, mut a)?
+    let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+    let items: Vec<duckblood.ast.SelectItem> = [duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: "", exclude: [], replace: [] }]
+    let sel = duckblood.ast.SelectStmt { distinct: false, items: items, from: .Some(mut_base.clone()), joins: [], where_expr: .None, group_by: [], group_by_all: false, grouping_sets: [], having: .None, named_windows: [], qualify: .None, order_by: tail.0, order_by_all: false, limit: tail.1, offset: tail.2 }
+    q.add([], duckblood.ast.QueryKind.Select(sel))
+}
+
+fn last_name_component(name: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            last = i
+            found = true
+        }
+    }
+    if found { name[last + 1u64..name.len()].clone() } else { name.clone() }
+}
+
+fn parse_qualified_name(mut p: Parser) -> str fails { duckblood.types.SqlError } {
+    let name = p.expect_word()?
+    while p.eat_sym(".") {
+        name.push(".")
+        name.push(p.expect_word()?)
+    }
+    name
+}
+
+fn parse_table_ref(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> duckblood.ast.TableRef fails { duckblood.types.SqlError } {
+    let lateral = p.eat_kw("LATERAL")
+    if p.is_sym("(") {
+        let _ = p.eat_sym("(")
+        let root = parse_query(mut p, mut a, mut q)?
+        p.expect_sym(")")?
+        let alias = parse_optional_alias(mut p, "subquery")?
+        let col_aliases: Vec<str> = if p.is_sym("(") { parse_ident_list(mut p)? } else { [] }
+        let base = duckblood.ast.TableRef { name: "", alias: alias, query: .Some(root), function_args: [], named_args: [], lateral: lateral, column_aliases: col_aliases, post: [] }
+        return parse_table_postfix(mut p, mut a, mut q, base.clone())?
+    }
+    let name = parse_qualified_name(mut p)?
+    let function_args: Vec<u64> = []
+    let named_args: Vec<(str, u64)> = []
+    if p.eat_sym("(") {
+        if !p.is_sym(")") {
+            loop {
+                if p.peek().kind == .Word && (p.peek_at(1).text == "=" || p.peek_at(1).text == ":=") {
+                    let arg_name = duckblood.types.ascii_lower(p.expect_word()?)
+                    let _ = p.advance()
+                    let arg_val = parse_expr(mut p, mut a)?
+                    named_args.push((arg_name, arg_val))
+                } else {
+                    function_args.push(parse_expr(mut p, mut a)?)
+                }
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+        }
+        p.expect_sym(")")?
+    }
+    let alias = parse_optional_alias(mut p, last_name_component(name.clone()))?
+    let col_aliases: Vec<str> = if p.is_sym("(") { parse_ident_list(mut p)? } else { [] }
+    let base = duckblood.ast.TableRef { name: name, alias: alias, query: .None, function_args: function_args, named_args: named_args, lateral: lateral, column_aliases: col_aliases, post: [] }
+    parse_table_postfix(mut p, mut a, mut q, base.clone())?
+}
+
+fn parse_group_unit(mut p: Parser, mut a: duckblood.ast.ExprArena) -> Vec<u64> fails { duckblood.types.SqlError } {
+    let parts: Vec<u64> = []
+    if p.eat_sym("(") {
+        if p.eat_sym(")") {
+            return parts
+        }
+        loop {
+            parts.push(parse_expr(mut p, mut a)?)
+            if p.eat_sym(",") {
+                continue
+            }
+            break
+        }
+        p.expect_sym(")")?
+        return parts
+    }
+    parts.push(parse_expr(mut p, mut a)?)
+    parts
+}
+
+fn concat_group_sets(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+fn cross_grouping_sets(left: Vec<Vec<u64>>, right: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for l in left {
+        for r in right {
+            out.push(concat_group_sets(l, r))
+        }
+    }
+    out
+}
+
+fn parse_group_item(mut p: Parser, mut a: duckblood.ast.ExprArena) -> Vec<Vec<u64>> fails { duckblood.types.SqlError } {
+    if p.is_kw("GROUPING") && p.peek_at(1).kind == .Word && duckblood.types.eq_name(p.peek_at(1).text, "SETS") {
+        let _ = p.advance()
+        let _ = p.advance()
+        p.expect_sym("(")?
+        let sets: Vec<Vec<u64>> = []
+        if !p.is_sym(")") {
+            loop {
+                let sub = parse_group_item(mut p, mut a)?
+                for s in sub {
+                    sets.push(s.clone())
+                }
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+        }
+        p.expect_sym(")")?
+        if sets.len() > 65535u64 {
+            fail duckblood.types.SqlError { message: "Maximum grouping set count of 65535 exceeded" }
+        }
+        return sets
+    }
+    if p.is_kw("ROLLUP") || p.is_kw("CUBE") {
+        let is_cube = p.is_kw("CUBE")
+        let _ = p.advance()
+        p.expect_sym("(")?
+        let units: Vec<Vec<u64>> = []
+        if !p.is_sym(")") {
+            loop {
+                units.push(parse_group_unit(mut p, mut a)?)
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+        }
+        p.expect_sym(")")?
+        let out: Vec<Vec<u64>> = []
+        let n = units.len()
+        if is_cube {
+            if n >= 16u64 {
+                fail duckblood.types.SqlError { message: "Maximum grouping set count of 65535 exceeded" }
+            }
+            let total: u64 = 1u64 << n.to_u32()
+            for mask in 0..total {
+                let s: Vec<u64> = []
+                for ui in 0..n {
+                    if ((mask >> ui.to_u32()) & 1u64) != 0u64 {
+                        for x in units[ui].clone() {
+                            s.push(x)
+                        }
+                    }
+                }
+                out.push(s)
+            }
+        } else {
+            for cut in 0..=n {
+                let count = n - cut
+                let s: Vec<u64> = []
+                for ui in 0..count {
+                    for x in units[ui].clone() {
+                        s.push(x)
+                    }
+                }
+                out.push(s)
+            }
+        }
+        if out.len() > 65535u64 {
+            fail duckblood.types.SqlError { message: "Maximum grouping set count of 65535 exceeded" }
+        }
+        return out
+    }
+    let set = parse_group_unit(mut p, mut a)?
+    return [set]
+}
+
+fn parse_select(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> duckblood.ast.SelectStmt fails { duckblood.types.SqlError } {
+    p.expect_kw("SELECT")?
+    let distinct = p.eat_kw("DISTINCT")
+    if !distinct {
+        let _ = p.eat_kw("ALL")
+    }
+    let items: Vec<duckblood.ast.SelectItem> = []
+    loop {
+        if p.eat_sym("*") {
+            let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+            let mods = parse_returning_modifiers(mut p, mut a)?
+            items.push(duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: "", exclude: mods.0, replace: mods.1 })
+        } else if p.peek().kind == .Word && p.peek_at(1).text == "." && p.peek_at(2).text == "*" {
+            let tbl = p.expect_word()?
+            let _ = p.advance()
+            let _ = p.advance()
+            let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+            let mods = parse_returning_modifiers(mut p, mut a)?
+            items.push(duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: tbl, exclude: mods.0, replace: mods.1 })
+        } else {
+            let e = parse_expr(mut p, mut a)?
+            let alias = ""
+            if p.eat_kw("AS") {
+                alias = p.expect_word()?
+            } else if p.peek().kind == .Word && !is_clause_word(p.peek().text) {
+                alias = p.expect_word()?
+            }
+            items.push(duckblood.ast.SelectItem { expr: e, alias: alias, star: false, star_table: "", exclude: [], replace: [] })
+        }
+        if p.eat_sym(",") {
+            if p.eof() || p.is_sym(")") || (p.peek().kind == .Word && is_clause_word(p.peek().text)) {
+                break
+            }
+            continue
+        }
+        break
+    }
+    let from: Option<duckblood.ast.TableRef> = if p.eat_kw("FROM") { .Some(parse_table_ref(mut p, mut a, mut q)?) } else { .None }
+    let joins: Vec<duckblood.ast.JoinClause> = []
+    loop {
+        if p.eat_sym(",") {
+            let tr = parse_table_ref(mut p, mut a, mut q)?
+            joins.push(duckblood.ast.JoinClause { kind: .Cross, table: tr, on: .None, using_cols: [] })
+            continue
+        }
+        let kind: Option<duckblood.ast.JoinKind> = .None
+        if p.eat_kw("JOIN") {
+            kind = .Some(.Inner)
+        } else if p.eat_kw("INNER") {
+            p.expect_kw("JOIN")?
+            kind = .Some(.Inner)
+        } else if p.eat_kw("LEFT") {
+            let _ = p.eat_kw("OUTER")
+            p.expect_kw("JOIN")?
+            kind = .Some(.Left)
+        } else if p.eat_kw("RIGHT") {
+            let _ = p.eat_kw("OUTER")
+            p.expect_kw("JOIN")?
+            kind = .Some(.Right)
+        } else if p.eat_kw("FULL") {
+            let _ = p.eat_kw("OUTER")
+            p.expect_kw("JOIN")?
+            kind = .Some(.Full)
+        } else if p.eat_kw("CROSS") {
+            p.expect_kw("JOIN")?
+            kind = .Some(.Cross)
+        }
+        if kind is .Some(k) {
+            let kk = k
+            let tr = parse_table_ref(mut p, mut a, mut q)?
+            let on: Option<u64> = .None
+            let using_cols: Vec<str> = []
+            if kk != .Cross {
+                if p.eat_kw("USING") {
+                    using_cols = parse_ident_list(mut p)?
+                    if using_cols.len() == 0u64 {
+                        fail duckblood.types.SqlError { message: "USING requires at least one column" }
+                    }
+                } else {
+                    p.expect_kw("ON")?
+                    on = .Some(parse_expr(mut p, mut a)?)
+                }
+            }
+            joins.push(duckblood.ast.JoinClause { kind: kk, table: tr, on: on, using_cols: using_cols })
+            continue
+        }
+        break
+    }
+    let where_expr: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let group_by: Vec<u64> = []
+    let group_by_all = false
+    let grouping_sets: Vec<Vec<u64>> = []
+    if p.eat_kw("GROUP") {
+        p.expect_kw("BY")?
+        if p.eat_kw("ALL") {
+            group_by_all = true
+        } else {
+            let combined: Vec<Vec<u64>> = [[]]
+            let special = false
+            loop {
+                let pk = p.peek()
+                if (pk.kind == .Symbol && pk.text == "(") ||
+                   (pk.kind == .Word && (duckblood.types.eq_name(pk.text, "GROUPING") || duckblood.types.eq_name(pk.text, "ROLLUP") || duckblood.types.eq_name(pk.text, "CUBE"))) {
+                    special = true
+                }
+                let item = parse_group_item(mut p, mut a)?
+                combined = cross_grouping_sets(combined, item)
+                if combined.len() > 65535u64 {
+                    fail duckblood.types.SqlError { message: "Maximum grouping set count of 65535 exceeded" }
+                }
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+            if special {
+                for st in combined.clone() {
+                    grouping_sets.push(st.clone())
+                }
+                for st in combined {
+                    for e in st {
+                        let found = false
+                        for g in group_by {
+                            if duckblood.ast.expr_equal(a, g, e) {
+                                found = true
+                            }
+                        }
+                        if !found {
+                            group_by.push(e)
+                        }
+                    }
+                }
+            } else if combined.len() == 1u64 {
+                for e in combined[0].clone() {
+                    group_by.push(e)
+                }
+            }
+        }
+    }
+    let having: Option<u64> = if p.eat_kw("HAVING") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let named_windows: Vec<duckblood.ast.NamedWindow> = []
+    if p.eat_kw("WINDOW") {
+        loop {
+            let wname = p.expect_word()?
+            p.expect_kw("AS")?
+            p.expect_sym("(")?
+            let wparts: Vec<u64> = []
+            if p.eat_kw("PARTITION") {
+                p.expect_kw("BY")?
+                loop {
+                    wparts.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            let worder: Vec<duckblood.ast.OrderItem> = []
+            if p.eat_kw("ORDER") {
+                p.expect_kw("BY")?
+                loop {
+                    let oe = parse_expr(mut p, mut a)?
+                    let desc = false
+                    if p.eat_kw("DESC") { desc = true } else { let _ = p.eat_kw("ASC") }
+                    let nulls_first: Option<bool> = .None
+                    if p.eat_kw("NULLS") {
+                        if p.eat_kw("FIRST") { nulls_first = .Some(true) } else if p.eat_kw("LAST") { nulls_first = .Some(false) } else { fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" } }
+                    }
+                    worder.push(duckblood.ast.OrderItem { expr: oe, desc: desc, nulls_first: nulls_first })
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            let wframe: Option<duckblood.ast.WindowFrame> = if p.is_kw("ROWS") || p.is_kw("RANGE") || p.is_kw("GROUPS") {
+                .Some(parse_window_frame(mut p, mut a)?)
+            } else {
+                .None
+            }
+            p.expect_sym(")")?
+            named_windows.push(duckblood.ast.NamedWindow { name: wname, partition_by: wparts, order_by: worder, frame: wframe })
+            if p.eat_sym(",") { continue }
+            break
+        }
+    }
+    let qualify: Option<u64> = if p.eat_kw("QUALIFY") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let order_by: Vec<duckblood.ast.OrderItem> = []
+    let order_by_all = false
+    if p.eat_kw("ORDER") {
+        p.expect_kw("BY")?
+        if p.eat_kw("ALL") {
+            order_by_all = true
+        } else {
+            loop {
+                let e = parse_expr(mut p, mut a)?
+                let desc = false
+                if p.eat_kw("DESC") {
+                    desc = true
+                } else {
+                    let _ = p.eat_kw("ASC")
+                }
+                let nulls_first: Option<bool> = .None
+                if p.eat_kw("NULLS") {
+                    if p.eat_kw("FIRST") {
+                        nulls_first = .Some(true)
+                    } else if p.eat_kw("LAST") {
+                        nulls_first = .Some(false)
+                    } else {
+                        fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" }
+                    }
+                }
+                order_by.push(duckblood.ast.OrderItem { expr: e, desc: desc, nulls_first: nulls_first })
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: Option<u64> = .None
+    let limit_seen = false
+    let offset_seen = false
+    loop {
+        if !limit_seen && p.eat_kw("LIMIT") {
+            limit = .Some(parse_limit_offset_value(mut p)?)
+            limit_seen = true
+            continue
+        }
+        if !offset_seen && p.eat_kw("OFFSET") {
+            offset = .Some(parse_limit_offset_value(mut p)?)
+            offset_seen = true
+            continue
+        }
+        break
+    }
+    duckblood.ast.SelectStmt {
+        distinct: distinct,
+        items: items,
+        from: from,
+        joins: joins,
+        where_expr: where_expr,
+        group_by: group_by,
+        group_by_all: group_by_all,
+        grouping_sets: grouping_sets,
+        having: having,
+        named_windows: named_windows,
+        qualify: qualify,
+        order_by: order_by,
+        order_by_all: order_by_all,
+        limit: limit,
+        offset: offset,
+    }
+}
+
+// ---------- Queries: WITH, set operations, parentheses, tail modifiers ----------
+
+fn parse_set_quantifier(mut p: Parser) -> bool {
+    let all = p.eat_kw("ALL")
+    if !all {
+        let _ = p.eat_kw("DISTINCT")
+    }
+    all
+}
+
+fn parse_bool_literal(mut p: Parser, what: str) -> bool fails { duckblood.types.SqlError } {
+    if p.eat_kw("TRUE") {
+        true
+    } else if p.eat_kw("FALSE") {
+        false
+    } else {
+        fail duckblood.types.SqlError { message: "$what expects TRUE or FALSE" }
+    }
+}
+
+fn parse_cte_name_list(mut p: Parser) -> Vec<str> fails { duckblood.types.SqlError } {
+    if p.is_sym("(") {
+        return parse_ident_list(mut p)?
+    }
+    let cols: Vec<str> = []
+    loop {
+        cols.push(p.expect_word()?)
+        if p.eat_sym(",") {
+            continue
+        }
+        break
+    }
+    cols
+}
+
+fn parse_with(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> Vec<duckblood.ast.CteDef> fails { duckblood.types.SqlError } {
+    let recursive = p.eat_kw("RECURSIVE")
+    let ctes: Vec<duckblood.ast.CteDef> = []
+    loop {
+        let name = p.expect_word()?
+        let columns: Vec<str> = []
+        if p.eat_sym("(") {
+            loop {
+                columns.push(p.expect_word()?)
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+            p.expect_sym(")")?
+        }
+        p.expect_kw("AS")?
+        if p.eat_kw("NOT") {
+            p.expect_kw("MATERIALIZED")?
+        } else {
+            let _ = p.eat_kw("MATERIALIZED")
+        }
+        p.expect_sym("(")?
+        let dml_body = p.is_kw("INSERT") || p.is_kw("UPDATE") || p.is_kw("DELETE")
+        let body_sql = ""
+        let dml_sql = ""
+        let root: u64 = 0u64
+        if dml_body {
+            if recursive {
+                fail duckblood.types.SqlError { message: "Recursive CTEs with DML statements are not supported" }
+            }
+            let bstart = p.peek().pos
+            let _ = parse_statement(mut p)?
+            let bend = p.peek().pos
+            body_sql = p.sql[bstart..bend].trim()
+            dml_sql = body_sql.clone()
+            root = q.add([], duckblood.ast.QueryKind.Materialized { names: [], types: [], rows: [] })
+        } else {
+            let bstart = p.peek().pos
+            root = parse_query(mut p, mut a, mut q)?
+            let bend = p.peek().pos
+            body_sql = p.sql[bstart..bend].trim()
+        }
+        p.expect_sym(")")?
+        let search: Option<duckblood.ast.CteSearch> = .None
+        let cycle: Option<duckblood.ast.CteCycle> = .None
+        loop {
+            if p.eat_kw("SEARCH") {
+                if search is .Some(_) {
+                    fail duckblood.types.SqlError { message: "duplicate SEARCH clause on CTE '$name'" }
+                }
+                let breadth_first = if p.eat_kw("DEPTH") {
+                    p.expect_kw("FIRST")?
+                    false
+                } else if p.eat_kw("BREADTH") {
+                    p.expect_kw("FIRST")?
+                    true
+                } else {
+                    fail duckblood.types.SqlError { message: "SEARCH expects DEPTH FIRST or BREADTH FIRST" }
+                }
+                p.expect_kw("BY")?
+                let scols = parse_cte_name_list(mut p)?
+                if scols.len() == 0 {
+                    fail duckblood.types.SqlError { message: "SEARCH BY requires at least one column" }
+                }
+                p.expect_kw("SET")?
+                let order_col = p.expect_word()?
+                search = .Some(duckblood.ast.CteSearch { breadth_first: breadth_first, columns: scols, order_column: order_col })
+            } else if p.eat_kw("CYCLE") {
+                if cycle is .Some(_) {
+                    fail duckblood.types.SqlError { message: "duplicate CYCLE clause on CTE '$name'" }
+                }
+                let ccols = parse_cte_name_list(mut p)?
+                if ccols.len() == 0 {
+                    fail duckblood.types.SqlError { message: "CYCLE requires at least one column" }
+                }
+                p.expect_kw("SET")?
+                let set_col = p.expect_word()?
+                p.expect_kw("TO")?
+                let to_val = parse_bool_literal(mut p, "CYCLE SET ... TO")?
+                p.expect_kw("DEFAULT")?
+                let def_val = parse_bool_literal(mut p, "CYCLE DEFAULT")?
+                p.expect_kw("USING")?
+                let path_col = p.expect_word()?
+                cycle = .Some(duckblood.ast.CteCycle { columns: ccols, set_column: set_col, to_value: to_val, default_value: def_val, path_column: path_col })
+            } else {
+                break
+            }
+        }
+        ctes.push(duckblood.ast.CteDef { name: name, columns: columns, query: root, recursive: recursive, search: search, cycle: cycle, body_sql: body_sql.clone(), dml_sql: dml_sql.clone() })
+        if p.eat_sym(",") {
+            continue
+        }
+        break
+    }
+    ctes
+}
+
+fn parse_query_primary(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    if p.eat_sym("(") {
+        let inner = parse_query(mut p, mut a, mut q)?
+        p.expect_sym(")")?
+        q.add([], duckblood.ast.QueryKind.Paren(inner))
+    } else if p.is_kw("PIVOT") {
+        parse_pivot_shorthand_query(mut p, mut a, mut q)?
+    } else if p.is_kw("UNPIVOT") {
+        parse_unpivot_shorthand_query(mut p, mut a, mut q)?
+    } else if p.eat_kw("VALUES") {
+        let rows: Vec<Vec<u64>> = []
+        loop {
+            p.expect_sym("(")?
+            let row: Vec<u64> = []
+            if !p.is_sym(")") {
+                loop {
+                    row.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") {
+                        continue
+                    }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+            rows.push(row)
+            if p.eat_sym(",") {
+                continue
+            }
+            break
+        }
+        q.add([], duckblood.ast.QueryKind.Values { rows: rows })
+    } else {
+        let sel = parse_select(mut p, mut a, mut q)?
+        q.add([], duckblood.ast.QueryKind.Select(sel))
+    }
+}
+
+fn parse_set_intersect(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    let left = parse_query_primary(mut p, mut a, mut q)?
+    let cur = left
+    loop {
+        if p.eat_kw("INTERSECT") {
+            let all = parse_set_quantifier(mut p)
+            let right = parse_query_primary(mut p, mut a, mut q)?
+            cur = q.add([], duckblood.ast.QueryKind.SetOp { op: .Intersect, all: all, left: cur, right: right })
+            continue
+        }
+        break cur
+    }
+}
+
+fn parse_query(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    let ctes: Vec<duckblood.ast.CteDef> = if p.eat_kw("WITH") { parse_with(mut p, mut a, mut q)? } else { [] }
+    parse_query_with_ctes(mut p, mut a, mut q, ctes)?
+}
+
+fn parse_query_with_ctes(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, ctes: Vec<duckblood.ast.CteDef>) -> u64 fails { duckblood.types.SqlError } {
+    let root = parse_set_intersect(mut p, mut a, mut q)?
+    let cur = root
+    let saw_setop = false
+    loop {
+        if p.eat_kw("UNION") {
+            let all = parse_set_quantifier(mut p)
+            let right = parse_set_intersect(mut p, mut a, mut q)?
+            cur = q.add([], duckblood.ast.QueryKind.SetOp { op: .Union, all: all, left: cur, right: right })
+            saw_setop = true
+            continue
+        } else if p.eat_kw("EXCEPT") {
+            let all = parse_set_quantifier(mut p)
+            let right = parse_set_intersect(mut p, mut a, mut q)?
+            cur = q.add([], duckblood.ast.QueryKind.SetOp { op: .Except, all: all, left: cur, right: right })
+            saw_setop = true
+            continue
+        }
+        break
+    }
+    if ctes.len() > 0 {
+        q.nodes[cur].ctes = ctes.clone()
+    }
+    if saw_setop {
+        let tail = take_right_tail(mut q, cur)
+        if tail.has {
+            q.add([], duckblood.ast.QueryKind.Ordered { input: cur, order_by: tail.order_by, limit: tail.limit, offset: tail.offset })
+        } else {
+            cur
+        }
+    } else {
+        cur
+    }
+}
+
+struct QueryTail {
+    order_by: Vec<duckblood.ast.OrderItem>
+    limit: Option<u64>
+    offset: Option<u64>
+    has: bool
+}
+
+/// Move ORDER BY/LIMIT written after the final branch of a set operation onto the whole set
+/// result, as SQL requires. Parenthesized branches keep their own modifiers.
+fn take_right_tail(mut q: duckblood.ast.QueryArena, id: u64) -> QueryTail {
+    let empty_tail = QueryTail { order_by: [], limit: .None, offset: .None, has: false }
+    match q.nodes[id].kind.clone() {
+        .SetOp { right, .. } => take_right_tail(mut q, right),
+        .Select(sel) => {
+            if sel.order_by.len() == 0 && sel.limit is .None && sel.offset is .None {
+                empty_tail
+            } else {
+                let clean = sel.clone()
+                clean.order_by = []
+                clean.limit = .None
+                clean.offset = .None
+                q.nodes[id].kind = duckblood.ast.QueryKind.Select(clean)
+                QueryTail { order_by: sel.order_by.clone(), limit: sel.limit, offset: sel.offset, has: true }
+            }
+        },
+        _ => empty_tail,
+    }
+}
+
+// ---------- Statements ----------
+
+struct TableBody {
+    columns: Vec<duckblood.ast.ColDef>
+    constraints: Vec<duckblood.ast.TableConstraint>
+}
+
+fn parse_ident_list(mut p: Parser) -> Vec<str> fails { duckblood.types.SqlError } {
+    let names: Vec<str> = []
+    p.expect_sym("(")?
+    if p.eat_sym(")") {
+        return names
+    }
+    loop {
+        names.push(p.expect_word()?)
+        if p.eat_sym(",") {
+            continue
+        }
+        break
+    }
+    p.expect_sym(")")?
+    names
+}
+
+fn parse_fk_action(mut p: Parser) -> str fails { duckblood.types.SqlError } {
+    if p.eat_kw("CASCADE") {
+        "cascade"
+    } else if p.eat_kw("RESTRICT") {
+        "restrict"
+    } else if p.eat_kw("NO") {
+        p.expect_kw("ACTION")?
+        "no action"
+    } else if p.eat_kw("SET") {
+        if p.eat_kw("NULL") {
+            "set null"
+        } else {
+            fail duckblood.types.SqlError { message: "only ON DELETE/UPDATE SET NULL is supported (SET DEFAULT is not)" }
+        }
+    } else {
+        fail duckblood.types.SqlError { message: "expected CASCADE, RESTRICT, NO ACTION or SET NULL in foreign key action, found '${p.text()}'" }
+    }
+}
+
+fn parse_fk_actions(mut p: Parser) -> (str, str) fails { duckblood.types.SqlError } {
+    let on_delete = "no action"
+    let on_update = "no action"
+    while p.eat_kw("ON") {
+        if p.eat_kw("DELETE") {
+            on_delete = parse_fk_action(mut p)?
+        } else if p.eat_kw("UPDATE") {
+            on_update = parse_fk_action(mut p)?
+        } else {
+            fail duckblood.types.SqlError { message: "expected DELETE or UPDATE after ON in foreign key" }
+        }
+    }
+    (on_delete, on_update)
+}
+
+fn parse_column_defs(mut p: Parser, mut a: duckblood.ast.ExprArena) -> TableBody fails { duckblood.types.SqlError } {
+    let cols: Vec<duckblood.ast.ColDef> = []
+    let constraints: Vec<duckblood.ast.TableConstraint> = []
+    p.expect_sym("(")?
+    if p.eat_sym(")") {
+        return TableBody { columns: cols, constraints: constraints }
+    }
+    loop {
+        // Table-level constraints start with a keyword instead of a column name.
+        if p.is_kw("CONSTRAINT") || p.is_kw("PRIMARY") || p.is_kw("UNIQUE") || p.is_kw("FOREIGN") || p.is_kw("CHECK") {
+            let cname = if p.eat_kw("CONSTRAINT") { p.expect_word()? } else { "" }
+            if p.eat_kw("PRIMARY") {
+                p.expect_kw("KEY")?
+                let names = parse_ident_list(mut p)?
+                constraints.push(duckblood.ast.TableConstraint { name: cname, columns: names, kind: .PrimaryKey, ref_table: "", ref_columns: [], on_delete: "", on_update: "", expr_sql: "" })
+            } else if p.eat_kw("UNIQUE") {
+                let names = parse_ident_list(mut p)?
+                constraints.push(duckblood.ast.TableConstraint { name: cname, columns: names, kind: .Unique, ref_table: "", ref_columns: [], on_delete: "", on_update: "", expr_sql: "" })
+            } else if p.eat_kw("CHECK") {
+                p.expect_sym("(")?
+                let cstart = p.peek().pos
+                let _ = parse_expr(mut p, mut a)?
+                let cend = p.peek().pos
+                p.expect_sym(")")?
+                constraints.push(duckblood.ast.TableConstraint { name: cname, columns: [], kind: .Check, ref_table: "", ref_columns: [], on_delete: "", on_update: "", expr_sql: p.sql[cstart..cend].trim() })
+            } else if p.eat_kw("FOREIGN") {
+                p.expect_kw("KEY")?
+                let names = parse_ident_list(mut p)?
+                p.expect_kw("REFERENCES")?
+                let reft = parse_qualified_name(mut p)?
+                let refcols: Vec<str> = if p.is_sym("(") { parse_ident_list(mut p)? } else { [] }
+                let (on_del, on_upd) = parse_fk_actions(mut p)?
+                constraints.push(duckblood.ast.TableConstraint { name: cname, columns: names, kind: .ForeignKey, ref_table: reft, ref_columns: refcols, on_delete: on_del.clone(), on_update: on_upd.clone(), expr_sql: "" })
+            } else {
+                fail duckblood.types.SqlError { message: "unsupported table constraint '${p.text()}'" }
+            }
+        } else {
+            let name = p.expect_word()?
+            let ty: duckblood.types.DataType = if p.is_kw("GENERATED") || p.is_kw("AS") { .Any } else { parse_type(mut p)? }
+            let not_null = false
+            let primary_key = false
+            let unique = false
+            let generated_sql = ""
+            let default_sql = ""
+            let has_default = false
+            let has_ref = false
+            let ref_table = ""
+            let ref_columns: Vec<str> = []
+            let ref_on_delete = ""
+            let ref_on_update = ""
+            loop {
+                if p.is_sym(",") || p.is_sym(")") {
+                    break
+                }
+                if p.eat_kw("CONSTRAINT") {
+                    let _ = p.expect_word()?
+                } else if p.eat_kw("NOT") {
+                    p.expect_kw("NULL")?
+                    not_null = true
+                } else if p.eat_kw("NULL") {
+                    // explicit nullable
+                } else if p.eat_kw("PRIMARY") {
+                    p.expect_kw("KEY")?
+                    primary_key = true
+                    not_null = true
+                } else if p.eat_kw("UNIQUE") {
+                    unique = true
+                } else if p.eat_kw("REFERENCES") {
+                    has_ref = true
+                    ref_table = parse_qualified_name(mut p)?
+                    if p.is_sym("(") {
+                        ref_columns = parse_ident_list(mut p)?
+                    }
+                    let (od, ou) = parse_fk_actions(mut p)?
+                    ref_on_delete = od
+                    ref_on_update = ou
+                } else if p.eat_kw("DEFAULT") {
+                    has_default = true
+                    let dstart = p.peek().pos
+                    let _ = parse_expr(mut p, mut a)?
+                    let dend = p.peek().pos
+                    default_sql = p.sql[dstart..dend].trim()
+                } else if p.eat_kw("CHECK") {
+                    p.expect_sym("(")?
+                    let cstart = p.peek().pos
+                    let _ = parse_expr(mut p, mut a)?
+                    let cend = p.peek().pos
+                    p.expect_sym(")")?
+                    let ccols: Vec<str> = [name.clone()]
+                    constraints.push(duckblood.ast.TableConstraint { name: "", columns: ccols, kind: .Check, ref_table: "", ref_columns: [], on_delete: "", on_update: "", expr_sql: p.sql[cstart..cend].trim() })
+                } else if p.eat_kw("GENERATED") {
+                    if has_default {
+                        fail duckblood.types.SqlError { message: "generated column cannot have a DEFAULT constraint" }
+                    }
+                    p.expect_kw("ALWAYS")?
+                    p.expect_kw("AS")?
+                    p.expect_sym("(")?
+                    let gstart = p.peek().pos
+                    let _ = parse_expr(mut p, mut a)?
+                    let gend = p.peek().pos
+                    p.expect_sym(")")?
+                    generated_sql = p.sql[gstart..gend].trim()
+                    if p.eat_kw("VIRTUAL") {
+                    } else {
+                        let _ = p.eat_kw("STORED")
+                    }
+                } else if p.eat_kw("AS") {
+                    if has_default {
+                        fail duckblood.types.SqlError { message: "generated column cannot have a DEFAULT constraint" }
+                    }
+                    p.expect_sym("(")?
+                    let gstart = p.peek().pos
+                    let _ = parse_expr(mut p, mut a)?
+                    let gend = p.peek().pos
+                    p.expect_sym(")")?
+                    generated_sql = p.sql[gstart..gend].trim()
+                    if p.eat_kw("VIRTUAL") {
+                    } else {
+                        let _ = p.eat_kw("STORED")
+                    }
+                } else {
+                    fail duckblood.types.SqlError { message: "unsupported column constraint '${p.text()}'" }
+                }
+            }
+            cols.push(duckblood.ast.ColDef { name: name.clone(), ty: ty, not_null: not_null, primary_key: primary_key, unique: unique, generated_sql: generated_sql, default_sql: default_sql })
+            if has_ref {
+                let child_cols: Vec<str> = [name.clone()]
+                constraints.push(duckblood.ast.TableConstraint { name: "", columns: child_cols, kind: .ForeignKey, ref_table: ref_table.clone(), ref_columns: ref_columns.clone(), on_delete: ref_on_delete.clone(), on_update: ref_on_update.clone(), expr_sql: "" })
+            }
+        }
+        if p.eat_sym(",") {
+            if p.is_sym(")") { break }
+            continue
+        }
+        break
+    }
+    p.expect_sym(")")?
+    TableBody { columns: cols, constraints: constraints }
+}
+
+fn parse_returning_modifiers(mut p: Parser, mut a: duckblood.ast.ExprArena) -> (Vec<str>, Vec<(u64, str)>) fails { duckblood.types.SqlError } {
+    let exclude: Vec<str> = []
+    let replace: Vec<(u64, str)> = []
+    loop {
+        if p.eat_kw("EXCLUDE") {
+            if p.eat_sym("(") {
+                if !p.is_sym(")") {
+                    loop {
+                        exclude.push(p.expect_word()?)
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+                p.expect_sym(")")?
+            } else {
+                exclude.push(p.expect_word()?)
+            }
+        } else if p.eat_kw("REPLACE") {
+            p.expect_sym("(")?
+            if !p.is_sym(")") {
+                loop {
+                    let e = parse_expr(mut p, mut a)?
+                    p.expect_kw("AS")?
+                    let col = p.expect_word()?
+                    replace.push((e, col))
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+        } else {
+            break
+        }
+    }
+    (exclude, replace)
+}
+
+fn parse_returning_list(mut p: Parser, mut a: duckblood.ast.ExprArena) -> Vec<duckblood.ast.SelectItem> fails { duckblood.types.SqlError } {
+    let items: Vec<duckblood.ast.SelectItem> = []
+    loop {
+        if p.eat_sym("*") {
+            let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+            let mods = parse_returning_modifiers(mut p, mut a)?
+            items.push(duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: "", exclude: mods.0, replace: mods.1 })
+        } else if p.peek().kind == .Word && p.peek_at(1).text == "." && p.peek_at(2).text == "*" {
+            let tbl = p.expect_word()?
+            let _ = p.advance()
+            let _ = p.advance()
+            let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+            let mods = parse_returning_modifiers(mut p, mut a)?
+            items.push(duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: tbl, exclude: mods.0, replace: mods.1 })
+        } else {
+            let e = parse_expr(mut p, mut a)?
+            let alias = ""
+            if p.eat_kw("AS") {
+                alias = p.expect_word()?
+            } else if p.peek().kind == .Word && !is_clause_word(p.peek().text) {
+                alias = p.expect_word()?
+            }
+            items.push(duckblood.ast.SelectItem { expr: e, alias: alias, star: false, star_table: "", exclude: [], replace: [] })
+        }
+        if p.eat_sym(",") { continue }
+        break
+    }
+    items
+}
+
+fn parse_on_conflict(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.ConflictClause fails { duckblood.types.SqlError } {
+    p.expect_kw("CONFLICT")?
+    let target_columns: Vec<str> = []
+    let constraint_name = ""
+    if p.eat_kw("ON") {
+        p.expect_kw("CONSTRAINT")?
+        constraint_name = p.expect_word()?
+    } else if p.eat_sym("(") {
+        if !p.is_sym(")") {
+            loop {
+                target_columns.push(p.expect_word()?)
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+        p.expect_sym(")")?
+    }
+    let target_where: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    p.expect_kw("DO")?
+    if p.eat_kw("NOTHING") {
+        if target_where is .Some(_) {
+            fail duckblood.types.SqlError { message: "ON CONFLICT WHERE clause is only supported in DO UPDATE SET" }
+        }
+        return duckblood.ast.ConflictClause { target_columns: target_columns, constraint_name: constraint_name, do_update: false, assignments: [], where_expr: .None, replace_all: false }
+    }
+    if !p.eat_kw("UPDATE") {
+        fail duckblood.types.SqlError { message: "expected NOTHING or UPDATE after ON CONFLICT DO" }
+    }
+    p.expect_kw("SET")?
+    let assignments: Vec<duckblood.ast.Assignment> = []
+    loop {
+        let column = p.expect_word()?
+        p.expect_sym("=")?
+        let value = parse_expr(mut p, mut a)?
+        assignments.push(duckblood.ast.Assignment { column: column, value: value })
+        if p.eat_sym(",") { continue }
+        break
+    }
+    let where_expr: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    duckblood.ast.ConflictClause { target_columns: target_columns, constraint_name: constraint_name, do_update: true, assignments: assignments, where_expr: where_expr, replace_all: false }
+}
+
+fn parse_insert(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, ctes: Vec<duckblood.ast.CteDef>) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("INSERT")?
+    let or_action = ""
+    if p.eat_kw("OR") {
+        if p.eat_kw("IGNORE") {
+            or_action = "IGNORE"
+        } else if p.eat_kw("REPLACE") {
+            or_action = "REPLACE"
+        } else {
+            fail duckblood.types.SqlError { message: "expected IGNORE or REPLACE after INSERT OR" }
+        }
+    }
+    p.expect_kw("INTO")?
+    let table = parse_qualified_name(mut p)?
+    let alias = ""
+    if p.eat_kw("AS") {
+        alias = p.expect_word()?
+    }
+    let by_name = false
+    if p.eat_kw("BY") {
+        if p.eat_kw("NAME") {
+            by_name = true
+        } else if p.eat_kw("POSITION") {
+            by_name = false
+        } else {
+            fail duckblood.types.SqlError { message: "expected NAME or POSITION after INSERT BY" }
+        }
+    }
+    let columns: Vec<str> = []
+    let paren_query = p.is_sym("(") && ((p.peek_at(1).kind == .Word && (duckblood.types.eq_name(p.peek_at(1).text.clone(), "SELECT") || duckblood.types.eq_name(p.peek_at(1).text.clone(), "WITH") || duckblood.types.eq_name(p.peek_at(1).text.clone(), "VALUES") || duckblood.types.eq_name(p.peek_at(1).text.clone(), "PIVOT") || duckblood.types.eq_name(p.peek_at(1).text.clone(), "UNPIVOT"))) || p.peek_at(1).text == "(")
+    if p.is_sym("(") && !paren_query {
+        let _ = p.advance()
+        if !p.is_sym(")") {
+            loop {
+                columns.push(p.expect_word()?)
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+        p.expect_sym(")")?
+    }
+    let overriding = false
+    if p.eat_kw("OVERRIDING") {
+        if p.eat_kw("SYSTEM") || p.eat_kw("USER") {
+            p.expect_kw("VALUE")?
+            overriding = true
+        } else {
+            fail duckblood.types.SqlError { message: "expected SYSTEM or USER VALUE after OVERRIDING" }
+        }
+    }
+    let values: Vec<Vec<u64>> = []
+    let query_root: Option<u64> = .None
+    let default_values = false
+    if p.eat_kw("DEFAULT") {
+        if columns.len() > 0u64 {
+            fail duckblood.types.SqlError { message: "Parser Error: column list cannot be combined with DEFAULT VALUES" }
+        }
+        if overriding {
+            fail duckblood.types.SqlError { message: "OVERRIDING SYSTEM|USER VALUE can not be combined with DEFAULT VALUES" }
+        }
+        p.expect_kw("VALUES")?
+        default_values = true
+    } else if p.eat_kw("VALUES") {
+        loop {
+            p.expect_sym("(")?
+            let row: Vec<u64> = []
+            if !p.is_sym(")") {
+                loop {
+                    row.push(parse_expr(mut p, mut a)?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+            values.push(row)
+            if p.eat_sym(",") {
+                if p.is_sym(")") || p.eof() || p.is_sym(";") { break }
+                continue
+            }
+            break
+        }
+    } else if p.is_kw("SELECT") || p.is_kw("WITH") || p.is_kw("VALUES") || p.is_sym("(") {
+        query_root = .Some(parse_query(mut p, mut a, mut q)?)
+    } else {
+        fail duckblood.types.SqlError { message: "expected VALUES or SELECT after INSERT INTO $table" }
+    }
+    let mut_conflict: Option<duckblood.ast.ConflictClause> = if p.eat_kw("ON") { .Some(parse_on_conflict(mut p, mut a)?) } else { .None }
+    if or_action.len() > 0u64 {
+        if mut_conflict is .Some(_) {
+            fail duckblood.types.SqlError { message: "Parser Error: You can not provide both OR REPLACE/IGNORE and ON CONFLICT" }
+        }
+        if or_action == "IGNORE" {
+            mut_conflict = .Some(duckblood.ast.ConflictClause { target_columns: [], constraint_name: "", do_update: false, assignments: [], where_expr: .None, replace_all: false })
+        } else {
+            mut_conflict = .Some(duckblood.ast.ConflictClause { target_columns: [], constraint_name: "", do_update: true, assignments: [], where_expr: .None, replace_all: true })
+        }
+    }
+    let conflict = mut_conflict
+    if alias.len() > 0u64 && duckblood.types.eq_name(alias.clone(), "excluded") && conflict is .Some(_) {
+        fail duckblood.types.SqlError { message: "Binder Error: Ambiguous reference to table \"excluded\"" }
+    }
+    let returning: Vec<duckblood.ast.SelectItem> = if p.eat_kw("RETURNING") { parse_returning_list(mut p, mut a)? } else { [] }
+    if by_name && columns.len() > 0u64 {
+        fail duckblood.types.SqlError { message: "INSERT BY NAME cannot be used with an explicit column list" }
+    }
+    match query_root {
+        .Some(root) => return duckblood.ast.StatementKind.InsertQuery { table: table, alias: alias, by_name: by_name, columns: columns, query: root, ctes: ctes.clone(), returning: returning, conflict: conflict },
+        .None => (),
+    }
+    if by_name {
+        fail duckblood.types.SqlError { message: "INSERT BY NAME requires a SELECT query" }
+    }
+    let _ = default_values
+    duckblood.ast.StatementKind.Insert { table: table, alias: alias, by_name: by_name, columns: columns, values: values, ctes: ctes.clone(), returning: returning, conflict: conflict }
+}
+
+fn parse_attach_bool(value: str, what: str) -> bool fails { duckblood.types.SqlError } {
+    let low = duckblood.types.ascii_lower(value.trim())
+    if low == "1" || low == "true" || low == "t" || low == "on" || low == "yes" {
+        true
+    } else if low == "0" || low == "false" || low == "f" || low == "off" || low == "no" {
+        false
+    } else {
+        fail duckblood.types.SqlError { message: "Binder Error: \"${value}\" is not a valid boolean for $what" }
+    }
+}
+
+fn parse_attach(mut p: Parser) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("ATTACH")?
+    let or_replace = false
+    let if_not_exists = false
+    loop {
+        if p.eat_kw("OR") {
+            p.expect_kw("REPLACE")?
+            or_replace = true
+        } else if p.eat_kw("IF") {
+            p.expect_kw("NOT")?
+            p.expect_kw("EXISTS")?
+            if_not_exists = true
+        } else {
+            break
+        }
+    }
+    if or_replace && if_not_exists {
+        fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single attach statement" }
+    }
+    let _ = p.eat_kw("DATABASE")
+    let path_tok = p.peek()
+    if path_tok.kind != .String {
+        fail duckblood.types.SqlError { message: "ATTACH expects a string path or database name" }
+    }
+    let _ = p.advance()
+    let path = path_tok.text.clone()
+    let name = ""
+    if p.eat_kw("AS") {
+        name = p.expect_word()?
+    } else if p.peek().kind == .Word && (p.peek().text == "(" || p.is_kw("TYPE") || p.is_kw("READONLY")) {
+        // handled below
+    } else if p.peek().kind == .Word && !(p.peek().text == ")" || p.peek().text == "," || p.peek().text == ";") {
+        fail duckblood.types.SqlError { message: "the name of an attached database follows AS and its options go in parentheses: ATTACH 'file' AS name (READ_ONLY)" }
+    } else {
+        let slash: u64 = 0
+        let found = false
+        for i in 0..path.len() {
+            if path.byte(i) == '/' || path.byte(i) == '\\' { slash = i; found = true }
+        }
+        let base = if found { path[slash + 1u64..path.len()].clone() } else { path.clone() }
+        name = if base.ends_with(".db") { base[0..base.len() - 3u64].clone() } else { base }
+    }
+    if name.len() == 0u64 {
+        fail duckblood.types.SqlError { message: "ATTACH requires a catalog alias" }
+    }
+    let db_type = "duckdb"
+    let readonly = false
+    let seen: Vec<str> = []
+    if p.eat_sym("(") {
+        if !p.eat_sym(")") {
+            loop {
+                let raw_name = p.expect_word()?
+                let low = duckblood.types.ascii_lower(raw_name.clone())
+                let key = if low == "read_only" { "readonly" } else if low == "read_write" { "read_write" } else { low.clone() }
+                for s0 in seen.clone() {
+                    if duckblood.types.eq_name(s0, key) {
+                        fail duckblood.types.SqlError { message: "duplicate option \"${raw_name}\" in ATTACH" }
+                    }
+                }
+                seen.push(key.clone())
+                let val = ""
+                if !p.is_sym(",") && !p.is_sym(")") {
+                    let vtok = p.advance()
+                    val = vtok.text.clone()
+                    if p.is_sym("(") {
+                        let depth = 1u64
+                        val.push("(")
+                        while !p.eof() && depth > 0u64 {
+                            let nt = p.advance()
+                            if nt.text == "(" { depth += 1u64 }
+                            if nt.text == ")" { depth -= 1u64 }
+                            val.push(nt.text.clone())
+                        }
+                    }
+                }
+                if key == "type" {
+                    let tv = val.trim()
+                    let stripped = if tv.len() >= 2u64 && ((tv.byte(0) == '\'' && tv.byte(tv.len() - 1u64) == '\'') || (tv.byte(0) == '"' && tv.byte(tv.len() - 1u64) == '"')) {
+                        tv[1u64..tv.len() - 1u64].clone()
+                    } else {
+                        tv.clone()
+                    }
+                    if stripped.len() == 0u64 {
+                        fail duckblood.types.SqlError { message: "Binder Error: TYPE option requires a value" }
+                    }
+                    let tlow = duckblood.types.ascii_lower(stripped)
+                    if tlow == "null" {
+                        fail duckblood.types.SqlError { message: "NULL is not supported as an ATTACH type" }
+                    }
+                    db_type = tlow
+                } else if key == "readonly" {
+                    if val.len() == 0u64 {
+                        readonly = true
+                    } else {
+                        readonly = parse_attach_bool(val, "READONLY")?
+                    }
+                } else if key == "read_write" {
+                    if val.len() == 0u64 {
+                        readonly = false
+                    } else {
+                        readonly = !parse_attach_bool(val, "READ_WRITE")?
+                    }
+                } else if key == "io_mode" || key == "storage_version" || key == "hidden" || key == "encryption_key" {
+                    // accepted storage/attach options; currently informational only
+                } else {
+                    fail duckblood.types.SqlError { message: "Binder Error: Unrecognized option for attach \"${raw_name}\"" }
+                }
+                if p.eat_sym(",") {
+                    continue
+                }
+                break
+            }
+            p.expect_sym(")")?
+        }
+    }
+    duckblood.ast.StatementKind.Attach { path: path, name: name, db_type: db_type, readonly: readonly, if_not_exists: if_not_exists, or_replace: or_replace }
+}
+
+fn parse_update(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, ctes: Vec<duckblood.ast.CteDef>) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("UPDATE")?
+    let table = parse_qualified_name(mut p)?
+    let alias = last_name_component(table.clone())
+    if p.eat_kw("AS") {
+        alias = p.expect_word()?
+    } else if p.peek().kind == .Word && !duckblood.types.eq_name(p.peek().text, "SET") {
+        alias = p.expect_word()?
+    }
+    p.expect_kw("SET")?
+    let assignments: Vec<duckblood.ast.Assignment> = []
+    loop {
+        let column = p.expect_word()?
+        p.expect_sym("=")?
+        let value = parse_expr(mut p, mut a)?
+        assignments.push(duckblood.ast.Assignment { column: column, value: value })
+        if p.eat_sym(",") {
+            continue
+        }
+        break
+    }
+    let from_tables: Vec<duckblood.ast.JoinClause> = []
+    if p.eat_kw("FROM") {
+        let first = parse_table_ref(mut p, mut a, mut q)?
+        from_tables.push(duckblood.ast.JoinClause { kind: .Cross, table: first, on: .None, using_cols: [] })
+        loop {
+            if p.eat_sym(",") {
+                let tr = parse_table_ref(mut p, mut a, mut q)?
+                from_tables.push(duckblood.ast.JoinClause { kind: .Cross, table: tr, on: .None, using_cols: [] })
+                continue
+            }
+            let kind: Option<duckblood.ast.JoinKind> = .None
+            if p.eat_kw("JOIN") {
+                kind = .Some(.Inner)
+            } else if p.eat_kw("INNER") {
+                p.expect_kw("JOIN")?
+                kind = .Some(.Inner)
+            } else if p.eat_kw("LEFT") {
+                let _ = p.eat_kw("OUTER")
+                p.expect_kw("JOIN")?
+                kind = .Some(.Left)
+            } else if p.eat_kw("RIGHT") {
+                let _ = p.eat_kw("OUTER")
+                p.expect_kw("JOIN")?
+                kind = .Some(.Right)
+            } else if p.eat_kw("FULL") {
+                let _ = p.eat_kw("OUTER")
+                p.expect_kw("JOIN")?
+                kind = .Some(.Full)
+            } else if p.eat_kw("CROSS") {
+                p.expect_kw("JOIN")?
+                kind = .Some(.Cross)
+            }
+            if kind is .Some(k) {
+                let kk = k
+                let tr = parse_table_ref(mut p, mut a, mut q)?
+                let on: Option<u64> = .None
+                let using_cols: Vec<str> = []
+                if kk != .Cross {
+                    if p.eat_kw("USING") {
+                        using_cols = parse_ident_list(mut p)?
+                        if using_cols.len() == 0u64 {
+                            fail duckblood.types.SqlError { message: "USING requires at least one column" }
+                        }
+                    } else {
+                        p.expect_kw("ON")?
+                        on = .Some(parse_expr(mut p, mut a)?)
+                    }
+                }
+                from_tables.push(duckblood.ast.JoinClause { kind: kk, table: tr, on: on, using_cols: using_cols })
+                continue
+            }
+            break
+        }
+    }
+    let where_expr: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let returning: Vec<duckblood.ast.SelectItem> = if p.eat_kw("RETURNING") { parse_returning_list(mut p, mut a)? } else { [] }
+    duckblood.ast.StatementKind.Update { table: table, alias: alias, assignments: assignments, where_expr: where_expr, from: from_tables, ctes: ctes.clone(), returning: returning }
+}
+
+fn parse_merge_value_list(mut p: Parser, mut a: duckblood.ast.ExprArena) -> Vec<u64> fails { duckblood.types.SqlError } {
+    p.expect_sym("(")?
+    let vals: Vec<u64> = []
+    if !p.is_sym(")") {
+        loop {
+            vals.push(parse_expr(mut p, mut a)?)
+            if p.eat_sym(",") { continue }
+            break
+        }
+    }
+    p.expect_sym(")")?
+    vals
+}
+
+fn parse_merge(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, ctes: Vec<duckblood.ast.CteDef>) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("MERGE")?
+    p.expect_kw("INTO")?
+    let table = parse_qualified_name(mut p)?
+    let alias = last_name_component(table.clone())
+    if p.eat_kw("AS") {
+        alias = p.expect_word()?
+    } else if p.peek().kind == .Word && !p.is_kw("USING") && !p.is_kw("ON") {
+        alias = p.expect_word()?
+    }
+    p.expect_kw("USING")?
+    let using = parse_table_ref(mut p, mut a, mut q)?
+    let using_cols: Vec<str> = if p.eat_kw("USING") { parse_ident_list(mut p)? } else { [] }
+    let on_expr: Option<u64> = if p.eat_kw("ON") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    if using_cols.len() == 0u64 && on_expr is .None {
+        fail duckblood.types.SqlError { message: "MERGE requires an ON condition or USING columns" }
+    }
+    let clauses: Vec<duckblood.ast.MergeClause> = []
+    let seen_unconditional_not_matched = false
+    loop {
+        if !p.eat_kw("WHEN") { break }
+        let match_kind = duckblood.ast.MergeMatchKind.Matched
+        if p.eat_kw("NOT") {
+            p.expect_kw("MATCHED")?
+            if p.eat_kw("BY") {
+                if p.eat_kw("SOURCE") {
+                    match_kind = duckblood.ast.MergeMatchKind.NotMatchedBySource
+                } else if p.eat_kw("TARGET") {
+                    match_kind = duckblood.ast.MergeMatchKind.NotMatched
+                } else {
+                    fail duckblood.types.SqlError { message: "expected SOURCE or TARGET after NOT MATCHED BY" }
+                }
+            } else {
+                match_kind = duckblood.ast.MergeMatchKind.NotMatched
+            }
+        } else {
+            p.expect_kw("MATCHED")?
+            match_kind = duckblood.ast.MergeMatchKind.Matched
+        }
+        let condition: Option<u64> = if p.eat_kw("AND") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+        if match_kind == .NotMatched && condition is .None {
+            if seen_unconditional_not_matched {
+                fail duckblood.types.SqlError { message: "Unconditional WHEN NOT MATCHED clause was already defined" }
+            }
+            seen_unconditional_not_matched = true
+        }
+        p.expect_kw("THEN")?
+        let action: duckblood.ast.MergeAction = if p.eat_kw("DO") {
+            p.expect_kw("NOTHING")?
+            duckblood.ast.MergeAction.DoNothing
+        } else if p.eat_kw("DELETE") {
+            duckblood.ast.MergeAction.Delete
+        } else if p.eat_kw("ERROR") {
+            let msg: Option<u64> = if !p.eof() && !p.is_sym(";") && !p.is_sym(")") && !p.is_kw("WHEN") && !p.is_kw("RETURNING") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+            duckblood.ast.MergeAction.Error { message: msg }
+        } else if p.eat_kw("UPDATE") {
+            let set_star = false
+            let by_name = false
+            let assigns: Vec<duckblood.ast.Assignment> = []
+            if p.eat_kw("SET") {
+                if p.eat_sym("*") {
+                    set_star = true
+                } else {
+                    loop {
+                        let col = p.expect_word()?
+                        p.expect_sym("=")?
+                        let val = parse_expr(mut p, mut a)?
+                        assigns.push(duckblood.ast.Assignment { column: col, value: val })
+                        if p.eat_sym(",") { continue }
+                        break
+                    }
+                }
+            } else if p.eat_kw("BY") {
+                p.expect_kw("NAME")?
+                by_name = true
+            } else {
+                by_name = true
+            }
+            duckblood.ast.MergeAction.Update { assignments: assigns, set_star: set_star, by_name: by_name }
+        } else if p.eat_kw("INSERT") {
+            let cols: Vec<str> = []
+            let vals: Vec<u64> = []
+            let has_values = false
+            let star = false
+            let by_name = false
+            let default_values = false
+            if p.eat_kw("DEFAULT") {
+                p.expect_kw("VALUES")?
+                default_values = true
+            } else if p.eat_sym("*") {
+                star = true
+            } else if p.eat_kw("BY") {
+                p.expect_kw("NAME")?
+                by_name = true
+            } else if p.is_sym("(") {
+                cols = parse_ident_list(mut p)?
+                p.expect_kw("VALUES")?
+                vals = parse_merge_value_list(mut p, mut a)?
+                has_values = true
+            } else if p.eat_kw("VALUES") {
+                vals = parse_merge_value_list(mut p, mut a)?
+                has_values = true
+            }
+            duckblood.ast.MergeAction.Insert { columns: cols, values: vals, has_values: has_values, star: star, by_name: by_name, default_values: default_values }
+        } else {
+            fail duckblood.types.SqlError { message: "expected UPDATE, DELETE, INSERT, DO NOTHING or ERROR in MERGE WHEN clause" }
+        }
+        clauses.push(duckblood.ast.MergeClause { match_kind: match_kind, condition: condition, action: action })
+    }
+    if clauses.len() == 0u64 {
+        fail duckblood.types.SqlError { message: "Parser Error: MERGE requires at least one WHEN clause" }
+    }
+    let returning: Vec<duckblood.ast.SelectItem> = if p.eat_kw("RETURNING") { parse_returning_list(mut p, mut a)? } else { [] }
+    duckblood.ast.StatementKind.Merge { table: table, alias: alias, using: using, using_cols: using_cols, on_expr: on_expr, clauses: clauses, ctes: ctes.clone(), returning: returning }
+}
+
+fn parse_prepare(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("PREPARE")?
+    let name = p.expect_word()?
+    if p.eat_sym("(") {
+        let depth = 1u64
+        while depth > 0u64 {
+            if p.eof() {
+                fail duckblood.types.SqlError { message: "unterminated PREPARE parameter type list" }
+            }
+            let t = p.advance()
+            if t.text == "(" { depth += 1u64 }
+            if t.text == ")" { depth -= 1u64 }
+        }
+    }
+    p.expect_kw("AS")?
+    let start = p.peek().pos
+    while !p.eof() && !p.is_sym(";") {
+        let _ = p.advance()
+    }
+    let end = p.peek().pos
+    let body = p.sql[start..end].trim()
+    if body.len() == 0u64 {
+        fail duckblood.types.SqlError { message: "PREPARE requires a statement body" }
+    }
+    duckblood.ast.StatementKind.Prepare { name: name, sql: body }
+}
+
+fn parse_execute(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("EXECUTE")?
+    let name = p.expect_word()?
+    let args: Vec<u64> = []
+    let arg_names: Vec<str> = []
+    if p.eat_sym("(") {
+        if !p.is_sym(")") {
+            loop {
+                if p.peek().kind == .Word && p.peek_at(1).text == ":=" {
+                    arg_names.push(p.expect_word()?)
+                    p.expect_sym(":=")?
+                } else {
+                    arg_names.push("")
+                }
+                args.push(parse_expr(mut p, mut a)?)
+                if p.eat_sym(",") { continue }
+                break
+            }
+        }
+        p.expect_sym(")")?
+    }
+    duckblood.ast.StatementKind.Execute { name: name, args: args, arg_names: arg_names }
+}
+
+fn parse_pragma(mut p: Parser) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("PRAGMA")?
+    let name = p.expect_word()?
+    let value = ""
+    if p.eat_sym("=") {
+        let start = p.peek().pos
+        while !p.eof() && !p.is_sym(";") {
+            let _ = p.advance()
+        }
+        let end = p.peek().pos
+        value = p.sql[start..end].trim()
+    } else if p.eat_sym("(") {
+        let start = p.peek().pos
+        let depth = 1u64
+        while depth > 0u64 {
+            if p.eof() {
+                fail duckblood.types.SqlError { message: "unterminated PRAGMA argument list" }
+            }
+            if p.eat_sym("(") {
+                depth += 1u64
+            } else if p.eat_sym(")") {
+                depth -= 1u64
+            } else {
+                let _ = p.advance()
+            }
+        }
+        let end = p.peek().pos
+        if end > start {
+            value = p.sql[start..end - 1u64].trim()
+        }
+    }
+    duckblood.ast.StatementKind.Set { name: name, value: value }
+}
+
+fn parse_deallocate(mut p: Parser) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("DEALLOCATE")?
+    let _ = p.eat_kw("PREPARE")
+    let name = p.expect_word()?
+    duckblood.ast.StatementKind.Deallocate { name: name }
+}
+
+fn parse_truncate(mut p: Parser) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("TRUNCATE")?
+    let _ = p.eat_kw("TABLE")
+    let table = parse_qualified_name(mut p)?
+    let alias = ""
+    if p.eat_kw("AS") {
+        alias = parse_alias_token(mut p)?
+    } else if p.peek().kind == .String {
+        alias = parse_alias_token(mut p)?
+    } else if p.peek().kind == .Word {
+        let is_quoted_ident = p.peek().pos < p.sql.len() && p.sql.byte(p.peek().pos) == '"'
+        if is_quoted_ident || (!p.is_kw("RESTRICT") && !p.is_kw("CASCADE")) {
+            alias = p.expect_word()?
+        }
+    }
+    let cascade = false
+    let next_quoted = p.peek().kind == .Word && p.peek().pos < p.sql.len() && p.sql.byte(p.peek().pos) == '"'
+    if !next_quoted && p.eat_kw("CASCADE") {
+        cascade = true
+    } else if !next_quoted {
+        let _ = p.eat_kw("RESTRICT")
+    }
+    duckblood.ast.StatementKind.Truncate { table: table, alias: alias, cascade: cascade }
+}
+
+fn parse_delete(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena, ctes: Vec<duckblood.ast.CteDef>) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("DELETE")?
+    p.expect_kw("FROM")?
+    let table = parse_qualified_name(mut p)?
+    let alias = last_name_component(table.clone())
+    if p.eat_kw("AS") {
+        alias = p.expect_word()?
+    } else if p.peek().kind == .Word && !duckblood.types.eq_name(p.peek().text, "WHERE") && !duckblood.types.eq_name(p.peek().text, "RETURNING") {
+        alias = p.expect_word()?
+    }
+    let where_expr: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let returning: Vec<duckblood.ast.SelectItem> = if p.eat_kw("RETURNING") { parse_returning_list(mut p, mut a)? } else { [] }
+    duckblood.ast.StatementKind.Delete { table: table, alias: alias, where_expr: where_expr, ctes: ctes.clone(), returning: returning }
+}
+
+fn parse_create_index_body(mut p: Parser) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    let unique = p.eat_kw("UNIQUE")
+    p.expect_kw("INDEX")?
+    let if_not_exists = false
+    if p.eat_kw("IF") {
+        p.expect_kw("NOT")?
+        p.expect_kw("EXISTS")?
+        if_not_exists = true
+    }
+    let name = parse_qualified_name(mut p)?
+    p.expect_kw("ON")?
+    let table = parse_qualified_name(mut p)?
+    if p.eat_kw("USING") {
+        let method = p.expect_word()?
+        let m = duckblood.types.ascii_lower(method)
+        if m != "art" && m != "btree" && m != "bplus" {
+            fail duckblood.types.SqlError { message: "unsupported index method '$method' (expected ART or BTREE)" }
+        }
+    }
+    let columns = parse_ident_list(mut p)?
+    if columns.len() == 0 {
+        fail duckblood.types.SqlError { message: "CREATE INDEX '$name' must name at least one column" }
+    }
+    duckblood.ast.StatementKind.CreateIndex { name: name, table: table, columns: columns, unique: unique, if_not_exists: if_not_exists }
+}
+
+fn schema_path_text(name: str) -> str {
+    let t = name.trim()
+    let low = duckblood.types.ascii_lower(t)
+    if low.starts_with("memory.") && t.len() > 7u64 {
+        t[7u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+fn parse_on_commit(mut p: Parser) -> (bool, bool) fails { duckblood.types.SqlError } {
+    if !p.eat_kw("ON") {
+        return (false, false)
+    }
+    p.expect_kw("COMMIT")?
+    if p.eat_kw("PRESERVE") {
+        p.expect_kw("ROWS")?
+        (true, false)
+    } else if p.eat_kw("DELETE") {
+        p.expect_kw("ROWS")?
+        (true, true)
+    } else if p.eat_kw("DROP") {
+        fail duckblood.types.SqlError { message: "ON COMMIT DROP is not supported" }
+    } else {
+        fail duckblood.types.SqlError { message: "expected PRESERVE ROWS or DELETE ROWS after ON COMMIT" }
+    }
+}
+
+fn parse_seq_int(mut p: Parser) -> i64 fails { duckblood.types.SqlError } {
+    let neg = false
+    if p.eat_sym("-") {
+        neg = true
+    } else {
+        let _ = p.eat_sym("+")
+    }
+    let tok = p.peek()
+    if tok.kind != .Number {
+        fail duckblood.types.SqlError { message: "expected integer in SEQUENCE option, found '${tok.text}'" }
+    }
+    let _ = p.advance()
+    let base = std.num.parse_i64(tok.text.clone()) catch { _ => fail duckblood.types.SqlError { message: "invalid integer '${tok.text}' in SEQUENCE option" } }
+    if neg { 0i64 - base } else { base }
+}
+
+fn parse_macro_params(mut p: Parser, mut a: duckblood.ast.ExprArena) -> (Vec<str>, Vec<str>) fails { duckblood.types.SqlError } {
+    let names: Vec<str> = []
+    let defaults: Vec<str> = []
+    p.expect_sym("(")?
+    if p.eat_sym(")") {
+        let t = (names, defaults)
+        return t
+    }
+    loop {
+        let name = p.expect_word()?
+        if p.peek().kind == .Word && !duckblood.types.eq_name(p.peek().text, "DEFAULT") {
+            let _ = parse_type(mut p)?
+        }
+        let def = ""
+        if p.eat_sym(":=") || p.eat_sym("=") || p.eat_kw("DEFAULT") {
+            let start = p.peek().pos
+            let _ = parse_expr(mut p, mut a)?
+            let end = p.peek().pos
+            def = p.sql[start..end].trim()
+        }
+        names.push(name)
+        defaults.push(def.clone())
+        if p.eat_sym(",") {
+            continue
+        }
+        break
+    }
+    p.expect_sym(")")?
+    (names, defaults)
+}
+
+fn parse_create(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("CREATE")?
+    let or_replace = false
+    if p.eat_kw("OR") {
+        p.expect_kw("REPLACE")?
+        or_replace = true
+    }
+    let temporary = false
+    if p.eat_kw("TEMP") || p.eat_kw("TEMPORARY") {
+        temporary = true
+    }
+    if p.is_kw("UNIQUE") || p.is_kw("INDEX") {
+        if temporary {
+            fail duckblood.types.SqlError { message: "Temporary indexes are not supported" }
+        }
+        return parse_create_index_body(mut p)?
+    }
+    if p.eat_kw("MACRO") {
+        let name = parse_qualified_name(mut p)?
+        let params = parse_macro_params(mut p, mut a)?
+        let parameters = params.0
+        let parameter_defaults = params.1
+        p.expect_kw("AS")?
+        if p.eat_kw("TABLE") {
+            let start = p.peek().pos
+            let _ = parse_query(mut p, mut a, mut q)?
+            let end = p.peek().pos
+            let body = p.sql[start..end].trim()
+            return duckblood.ast.StatementKind.CreateMacro { name: name, parameters: parameters, parameter_defaults: parameter_defaults, sql: body.clone(), or_replace: or_replace, temporary: temporary, table: true }
+        }
+        let start = p.peek().pos
+        let _ = parse_expr(mut p, mut a)?
+        let end = p.peek().pos
+        let body = p.sql[start..end].trim()
+        return duckblood.ast.StatementKind.CreateMacro { name: name, parameters: parameters, parameter_defaults: parameter_defaults, sql: body.clone(), or_replace: or_replace, temporary: temporary, table: false }
+    }
+    if p.eat_kw("TRIGGER") {
+        if temporary {
+            fail duckblood.types.SqlError { message: "Temporary triggers are not supported" }
+        }
+        let if_not_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("NOT")?
+            p.expect_kw("EXISTS")?
+            if_not_exists = true
+        }
+        if or_replace && if_not_exists {
+            fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement" }
+        }
+        let name = parse_qualified_name(mut p)?
+        if name.contains(".") {
+            fail duckblood.types.SqlError { message: "syntax error: trigger name cannot be schema-qualified" }
+        }
+        let timing = ""
+        if p.eat_kw("BEFORE") {
+            timing = "BEFORE"
+        } else if p.eat_kw("AFTER") {
+            timing = "AFTER"
+        } else if p.eat_kw("INSTEAD") {
+            p.expect_kw("OF")?
+            timing = "INSTEAD OF"
+        } else {
+            fail duckblood.types.SqlError { message: "syntax error: expected BEFORE or AFTER in CREATE TRIGGER" }
+        }
+        let event = ""
+        let update_columns: Vec<str> = []
+        if p.eat_kw("INSERT") {
+            event = "INSERT"
+        } else if p.eat_kw("UPDATE") {
+            event = "UPDATE"
+            if p.eat_kw("OF") {
+                loop {
+                    update_columns.push(p.expect_word()?)
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+        } else if p.eat_kw("DELETE") {
+            event = "DELETE"
+        } else {
+            fail duckblood.types.SqlError { message: "syntax error: expected INSERT, UPDATE or DELETE in CREATE TRIGGER" }
+        }
+        p.expect_kw("ON")?
+        let table_name = parse_qualified_name(mut p)?
+        let old_alias = ""
+        let new_alias = ""
+        let for_each = "STATEMENT"
+        let when_sql = ""
+        loop {
+            if p.eat_kw("REFERENCING") {
+                loop {
+                    if p.eat_kw("OLD") {
+                        if old_alias.len() > 0u64 {
+                            fail duckblood.types.SqlError { message: "Parser Error: OLD TABLE cannot be specified multiple times in REFERENCING clause" }
+                        }
+                        p.expect_kw("TABLE")?
+                        let _ = p.eat_kw("AS")
+                        old_alias = p.expect_word()?
+                    } else if p.eat_kw("NEW") {
+                        if new_alias.len() > 0u64 {
+                            fail duckblood.types.SqlError { message: "Parser Error: NEW TABLE cannot be specified multiple times in REFERENCING clause" }
+                        }
+                        p.expect_kw("TABLE")?
+                        let _ = p.eat_kw("AS")
+                        new_alias = p.expect_word()?
+                    } else {
+                        break
+                    }
+                }
+                if old_alias.len() > 0u64 && new_alias.len() > 0u64 && duckblood.types.eq_name(old_alias.clone(), new_alias.clone()) {
+                    fail duckblood.types.SqlError { message: "Parser Error: REFERENCING aliases must be distinct" }
+                }
+            } else if p.eat_kw("FOR") {
+                p.expect_kw("EACH")?
+                if p.eat_kw("ROW") {
+                    for_each = "ROW"
+                } else if p.eat_kw("STATEMENT") {
+                    for_each = "STATEMENT"
+                } else {
+                    fail duckblood.types.SqlError { message: "expected ROW or STATEMENT after FOR EACH" }
+                }
+            } else if p.eat_kw("WHEN") {
+                if when_sql.len() > 0u64 {
+                    fail duckblood.types.SqlError { message: "WHEN clause specified more than once in CREATE TRIGGER" }
+                }
+                p.expect_sym("(")?
+                let wstart = p.peek().pos
+                let _ = parse_expr(mut p, mut a)?
+                let wend = p.peek().pos
+                p.expect_sym(")")?
+                when_sql = p.sql[wstart..wend].trim()
+                if when_sql.len() == 0u64 {
+                    fail duckblood.types.SqlError { message: "empty WHEN condition in CREATE TRIGGER" }
+                }
+            } else {
+                break
+            }
+        }
+        if old_alias.len() > 0u64 || new_alias.len() > 0u64 {
+            if duckblood.types.eq_name(timing.clone(), "BEFORE") {
+                fail duckblood.types.SqlError { message: "Binder Error: Transition tables can only be specified for AFTER triggers" }
+            }
+            if update_columns.len() > 0u64 {
+                fail duckblood.types.SqlError { message: "Binder Error: UPDATE OF is not valid with transition tables" }
+            }
+            if old_alias.len() > 0u64 && duckblood.types.eq_name(event.clone(), "INSERT") {
+                fail duckblood.types.SqlError { message: "Binder Error: REFERENCING OLD TABLE AS is not valid for AFTER INSERT triggers" }
+            }
+            if new_alias.len() > 0u64 && duckblood.types.eq_name(event.clone(), "DELETE") {
+                fail duckblood.types.SqlError { message: "Binder Error: REFERENCING NEW TABLE AS is not valid for AFTER DELETE triggers" }
+            }
+        }
+        let start = p.peek().pos
+        let body_stmt = parse_statement(mut p)?
+        let end = p.peek().pos
+        let body = p.sql[start..end].trim()
+        let is_merge_body = false
+        let is_update_body = false
+        match body_stmt.kind {
+            .Insert { .. } | .InsertQuery { .. } | .Delete { .. } => (),
+            .Update { .. } => is_update_body = true,
+            .Merge { .. } => is_merge_body = true,
+            _ => fail duckblood.types.SqlError { message: "trigger body must be an INSERT, UPDATE, DELETE or MERGE statement" },
+        }
+        if duckblood.types.eq_name(for_each.clone(), "ROW") {
+            if duckblood.types.eq_name(timing.clone(), "BEFORE") {
+                fail duckblood.types.SqlError { message: "Not implemented Error: BEFORE FOR EACH ROW triggers are not yet supported" }
+            }
+            if old_alias.len() > 0u64 || new_alias.len() > 0u64 {
+                fail duckblood.types.SqlError { message: "Binder Error: REFERENCING is not valid for FOR EACH ROW triggers" }
+            }
+            if is_update_body {
+                fail duckblood.types.SqlError { message: "Not implemented Error: UPDATE trigger bodies in FOR EACH ROW triggers are not yet supported" }
+            }
+            let refs_row = false
+            if !is_merge_body {
+                let toks = duckblood.ast.lex_pub(body.clone())?
+                for tok in toks {
+                    if tok.kind == .Word && (duckblood.types.eq_name(tok.text, "NEW") || duckblood.types.eq_name(tok.text, "OLD")) {
+                        refs_row = true
+                    }
+                }
+            }
+            if !refs_row {
+                fail duckblood.types.SqlError { message: "Binder Error: FOR EACH ROW trigger \"${name}\" on table \"${table_name}\" must reference at least one NEW or OLD column" }
+            }
+        }
+        return duckblood.ast.StatementKind.CreateTrigger { name: name, if_not_exists: if_not_exists, or_replace: or_replace, table: table_name, timing: timing, event: event, update_columns: update_columns, for_each: for_each, old_alias: old_alias, new_alias: new_alias, when_sql: when_sql, body_sql: body.clone() }
+    }
+    if p.eat_kw("SEQUENCE") {
+        let if_not_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("NOT")?
+            p.expect_kw("EXISTS")?
+            if_not_exists = true
+        }
+        if or_replace && if_not_exists {
+            fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement" }
+        }
+        let name = parse_qualified_name(mut p)?
+        let increment: Option<i64> = .None
+        let start: Option<i64> = .None
+        let min_value: Option<i64> = .None
+        let max_value: Option<i64> = .None
+        let cycle = false
+        loop {
+            if p.eof() || p.is_sym(";") {
+                break
+            }
+            if p.eat_kw("INCREMENT") {
+                let _ = p.eat_kw("BY")
+                increment = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("MINVALUE") {
+                min_value = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("MAXVALUE") {
+                max_value = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("START") {
+                let _ = p.eat_kw("WITH")
+                start = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("CYCLE") {
+                cycle = true
+            } else if p.eat_kw("NO") {
+                if p.eat_kw("MINVALUE") {
+                    min_value = .None
+                } else if p.eat_kw("MAXVALUE") {
+                    max_value = .None
+                } else if p.eat_kw("CYCLE") {
+                    cycle = false
+                } else {
+                    fail duckblood.types.SqlError { message: "expected MINVALUE, MAXVALUE or CYCLE after NO" }
+                }
+            } else {
+                fail duckblood.types.SqlError { message: "unexpected token '${p.peek().text}' in CREATE SEQUENCE" }
+            }
+        }
+        return duckblood.ast.StatementKind.CreateSequence { name: name, if_not_exists: if_not_exists, or_replace: or_replace, temporary: temporary, increment: increment, start: start, min_value: min_value, max_value: max_value, cycle: cycle }
+    }
+    if p.eat_kw("SCHEMA") {
+        let if_not_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("NOT")?
+            p.expect_kw("EXISTS")?
+            if_not_exists = true
+        }
+        if or_replace && if_not_exists {
+            fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement" }
+        }
+        let name = schema_path_text(parse_qualified_name(mut p)? )
+        return duckblood.ast.StatementKind.CreateSchema { name: name, if_not_exists: if_not_exists, or_replace: or_replace, temporary: temporary }
+    }
+    if p.eat_kw("TYPE") {
+        let name = parse_qualified_name(mut p)?
+        p.expect_kw("AS")?
+        if p.eat_kw("ENUM") {
+            p.expect_sym("(")?
+            if !p.is_sym(")") {
+                loop {
+                    let tok = p.peek()
+                    if tok.kind != .String { fail duckblood.types.SqlError { message: "ENUM values must be string literals" } }
+                    let _ = p.advance()
+                    if p.eat_sym(",") { continue }
+                    break
+                }
+            }
+            p.expect_sym(")")?
+        } else {
+            let _ = parse_type(mut p)?
+        }
+        return duckblood.ast.StatementKind.CreateType { name: name }
+    }
+    let materialized = p.eat_kw("MATERIALIZED")
+    if materialized || p.eat_kw("VIEW") {
+        if materialized {
+            p.expect_kw("VIEW")?
+        }
+        let if_not_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("NOT")?
+            p.expect_kw("EXISTS")?
+            if_not_exists = true
+        }
+        if or_replace && if_not_exists {
+            fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement" }
+        }
+        let name = parse_qualified_name(mut p)?
+        let columns: Vec<str> = []
+        if p.is_sym("(") {
+            columns = parse_ident_list(mut p)?
+        }
+        p.expect_kw("AS")?
+        let start = p.peek().pos
+        let _ = parse_query(mut p, mut a, mut q)?
+        let end = p.peek().pos
+        let def = p.sql[start..end].trim()
+        return duckblood.ast.StatementKind.CreateView { name: name, if_not_exists: if_not_exists, columns: columns, sql: def.clone(), or_replace: or_replace, temporary: temporary, materialized: materialized }
+    }
+    p.expect_kw("TABLE")?
+    let if_not_exists = false
+    if p.eat_kw("IF") {
+        p.expect_kw("NOT")?
+        p.expect_kw("EXISTS")?
+        if_not_exists = true
+    }
+    if or_replace && if_not_exists {
+        fail duckblood.types.SqlError { message: "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement" }
+    }
+    let name = parse_qualified_name(mut p)?
+    let (pre_oc, pre_del) = parse_on_commit(mut p)?
+    if p.eat_kw("AS") {
+        let root = parse_query(mut p, mut a, mut q)?
+        let (post_oc, post_del) = parse_on_commit(mut p)?
+        let oc_specified = pre_oc || post_oc
+        let oc_delete = pre_del || post_del
+        if oc_specified && !temporary {
+            fail duckblood.types.SqlError { message: "ON COMMIT can only be used with temporary tables" }
+        }
+        return duckblood.ast.StatementKind.CreateTableAs { name: name, if_not_exists: if_not_exists, query: root, or_replace: or_replace, temporary: temporary, on_commit_delete: oc_delete }
+    }
+    let body = parse_column_defs(mut p, mut a)?
+    let (post_oc, post_del) = parse_on_commit(mut p)?
+    let oc_specified = pre_oc || post_oc
+    let oc_delete = pre_del || post_del
+    if oc_specified && !temporary {
+        fail duckblood.types.SqlError { message: "ON COMMIT can only be used with temporary tables" }
+    }
+    duckblood.ast.StatementKind.CreateTable { name: name, if_not_exists: if_not_exists, columns: body.columns.clone(), constraints: body.constraints.clone(), or_replace: or_replace, temporary: temporary, on_commit_delete: oc_delete }
+}
+
+fn parse_copy(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("COPY")?
+    let table = ""
+    let query: Option<u64> = .None
+    if p.eat_sym("(") {
+        let root = parse_query(mut p, mut a, mut q)?
+        p.expect_sym(")")?
+        query = .Some(root)
+    } else {
+        table = parse_qualified_name(mut p)?
+    }
+    let is_from = false
+    if p.eat_kw("FROM") {
+        is_from = true
+        if query is .Some(_) {
+            fail duckblood.types.SqlError { message: "COPY FROM requires a table name" }
+        }
+    } else {
+        p.expect_kw("TO")?
+    }
+    let path_tok = p.peek()
+    if path_tok.kind != .String {
+        fail duckblood.types.SqlError { message: "COPY expects a string path literal, found '${path_tok.text}'" }
+    }
+    let _ = p.advance()
+    let path = path_tok.text.clone()
+    let format = "csv"
+    let header = true
+    let compression = ""
+    let row_group_size: u64 = 0
+    let write_bloom_filter = true
+    let json_array = false
+    let dictionary = false
+    if p.eat_sym("(") {
+        loop {
+            if p.eat_kw("FORMAT") {
+                format = duckblood.types.ascii_lower(p.expect_word()?)
+            } else if p.eat_kw("HEADER") {
+                if p.eat_kw("TRUE") {
+                    header = true
+                } else if p.eat_kw("FALSE") {
+                    header = false
+                } else {
+                    fail duckblood.types.SqlError { message: "COPY HEADER expects TRUE or FALSE" }
+                }
+            } else if p.eat_kw("COMPRESSION") {
+                let tok = p.peek()
+                if tok.kind != .Word && tok.kind != .String {
+                    fail duckblood.types.SqlError { message: "COPY COMPRESSION expects SNAPPY or UNCOMPRESSED" }
+                }
+                let _ = p.advance()
+                compression = duckblood.types.ascii_lower(tok.text.clone())
+            } else if p.eat_kw("ROW_GROUP_SIZE") {
+                let tok = p.peek()
+                if tok.kind != .Number {
+                    fail duckblood.types.SqlError { message: "COPY ROW_GROUP_SIZE expects a positive integer literal" }
+                }
+                let _ = p.advance()
+                let n = std.num.parse_u64(tok.text) catch { _ => fail duckblood.types.SqlError { message: "invalid COPY ROW_GROUP_SIZE value '${tok.text}'" } }
+                if n == 0 {
+                    fail duckblood.types.SqlError { message: "COPY ROW_GROUP_SIZE must be positive" }
+                }
+                row_group_size = n
+            } else if p.eat_kw("WRITE_BLOOM_FILTER") {
+                if p.eat_kw("TRUE") {
+                    write_bloom_filter = true
+                } else if p.eat_kw("FALSE") {
+                    write_bloom_filter = false
+                } else {
+                    fail duckblood.types.SqlError { message: "COPY WRITE_BLOOM_FILTER expects TRUE or FALSE" }
+                }
+            } else if p.eat_kw("ARRAY") {
+                if p.is_sym(",") || p.is_sym(")") {
+                    json_array = true
+                } else if p.eat_kw("TRUE") {
+                    json_array = true
+                } else if p.eat_kw("FALSE") {
+                    json_array = false
+                } else {
+                    fail duckblood.types.SqlError { message: "COPY ARRAY expects TRUE or FALSE" }
+                }
+            } else if p.eat_kw("DICTIONARY") {
+                if p.eat_kw("TRUE") {
+                    dictionary = true
+                } else if p.eat_kw("FALSE") {
+                    dictionary = false
+                } else {
+                    fail duckblood.types.SqlError { message: "COPY DICTIONARY expects TRUE or FALSE" }
+                }
+            } else {
+                fail duckblood.types.SqlError { message: "unsupported COPY option '${p.text()}'" }
+            }
+            if p.eat_sym(",") {
+                continue
+            }
+            break
+        }
+        p.expect_sym(")")?
+    }
+    if is_from {
+        return duckblood.ast.StatementKind.CopyFrom { table: table, path: path, format: format, header: header }
+    }
+    duckblood.ast.StatementKind.CopyTo { table: table, query: query, path: path, format: format, header: header, compression: compression, row_group_size: row_group_size, write_bloom_filter: write_bloom_filter, json_array: json_array, dictionary: dictionary }
+}
+
+fn parse_alter(mut p: Parser, mut a: duckblood.ast.ExprArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    p.expect_kw("ALTER")?
+    if p.eat_kw("SEQUENCE") {
+        let if_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("EXISTS")?
+            if_exists = true
+        }
+        let name = parse_qualified_name(mut p)?
+        let increment: Option<i64> = .None
+        let start: Option<i64> = .None
+        let min_value: Option<i64> = .None
+        let max_value: Option<i64> = .None
+        let min_reset = false
+        let max_reset = false
+        let cycle: Option<bool> = .None
+        let restart = false
+        let restart_value: Option<i64> = .None
+        let rename_to = ""
+        loop {
+            if p.eof() || p.is_sym(";") { break }
+            if p.eat_kw("INCREMENT") {
+                let _ = p.eat_kw("BY")
+                increment = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("MINVALUE") {
+                min_value = .Some(parse_seq_int(mut p)?)
+                min_reset = false
+            } else if p.eat_kw("MAXVALUE") {
+                max_value = .Some(parse_seq_int(mut p)?)
+                max_reset = false
+            } else if p.eat_kw("START") {
+                let _ = p.eat_kw("WITH")
+                start = .Some(parse_seq_int(mut p)?)
+            } else if p.eat_kw("RESTART") {
+                restart = true
+                let _ = p.eat_kw("WITH")
+                if p.peek().kind == .Number || p.is_sym("-") || p.is_sym("+") {
+                    restart_value = .Some(parse_seq_int(mut p)?)
+                }
+            } else if p.eat_kw("CYCLE") {
+                cycle = .Some(true)
+            } else if p.eat_kw("NO") {
+                if p.eat_kw("MINVALUE") {
+                    min_value = .None
+                    min_reset = true
+                } else if p.eat_kw("MAXVALUE") {
+                    max_value = .None
+                    max_reset = true
+                } else if p.eat_kw("CYCLE") {
+                    cycle = .Some(false)
+                } else {
+                    fail duckblood.types.SqlError { message: "expected MINVALUE, MAXVALUE or CYCLE after NO" }
+                }
+            } else if p.eat_kw("RENAME") {
+                p.expect_kw("TO")?
+                rename_to = p.expect_word()?
+            } else if p.eat_kw("OWNED") {
+                fail duckblood.types.SqlError { message: "ALTER SEQUENCE OWNED BY is not supported" }
+            } else {
+                fail duckblood.types.SqlError { message: "unexpected token '${p.peek().text}' in ALTER SEQUENCE" }
+            }
+        }
+        return duckblood.ast.StatementKind.AlterSequence { name: name, if_exists: if_exists, increment: increment, start: start, min_value: min_value, max_value: max_value, min_reset: min_reset, max_reset: max_reset, cycle: cycle, restart: restart, restart_value: restart_value, rename_to: rename_to }
+    }
+    p.expect_kw("TABLE")?
+    let name = parse_qualified_name(mut p)?
+    if p.eat_kw("RENAME") {
+        if p.eat_kw("COLUMN") {
+            let old_name = p.expect_word()?
+            p.expect_kw("TO")?
+            let new_name = p.expect_word()?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.RenameColumn { old_name: old_name, new_name: new_name } }
+        } else {
+            p.expect_kw("TO")?
+            let new_name = p.expect_word()?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.RenameTable { new_name: new_name } }
+        }
+    } else if p.eat_kw("ADD") {
+        if p.eat_kw("PRIMARY") {
+            p.expect_kw("KEY")?
+            let cols = parse_ident_list(mut p)?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AddConstraint { is_primary: true, columns: cols } }
+        } else if p.eat_kw("UNIQUE") {
+            let cols = parse_ident_list(mut p)?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AddConstraint { is_primary: false, columns: cols } }
+        } else if p.eat_kw("COLUMN") {
+            let if_not_exists = false
+            if p.eat_kw("IF") {
+                p.expect_kw("NOT")?
+                p.expect_kw("EXISTS")?
+                if_not_exists = true
+            }
+            let col = p.expect_word()?
+            let ty = parse_type(mut p)?
+            let not_null = false
+            let unique = false
+            let default_expr: Option<u64> = .None
+            let default_sql = ""
+            loop {
+                if p.is_sym(";") || p.eof() {
+                    break
+                }
+                if p.eat_kw("NOT") {
+                    p.expect_kw("NULL")?
+                    not_null = true
+                } else if p.eat_kw("UNIQUE") {
+                    unique = true
+                } else if p.eat_kw("DEFAULT") {
+                    let dstart = p.peek().pos
+                    default_expr = .Some(parse_expr(mut p, mut a)?)
+                    let dend = p.peek().pos
+                    default_sql = p.sql[dstart..dend].trim()
+                } else {
+                    break
+                }
+            }
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AddColumn { name: col, ty: ty, not_null: not_null, unique: unique, if_not_exists: if_not_exists, default_expr: default_expr, default_sql: default_sql } }
+        } else {
+            fail duckblood.types.SqlError { message: "unsupported ALTER TABLE ADD option '${p.text()}'" }
+        }
+    } else if p.eat_kw("DROP") {
+        if p.eat_kw("COLUMN") {
+            let if_exists = false
+            if p.eat_kw("IF") {
+                p.expect_kw("EXISTS")?
+                if_exists = true
+            }
+            let col = p.expect_word()?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.DropColumn { name: col, if_exists: if_exists } }
+        } else {
+            fail duckblood.types.SqlError { message: "No support for that ALTER TABLE option yet!" }
+        }
+    } else if p.eat_kw("ALTER") {
+        let _ = p.eat_kw("COLUMN")
+        let col = p.expect_word()?
+        if p.eat_kw("SET") {
+            if p.eat_kw("NOT") {
+                p.expect_kw("NULL")?
+                duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AlterColumnNullability { column: col, not_null: true } }
+            } else if p.eat_kw("DATA") {
+                p.expect_kw("TYPE")?
+                let ty = parse_type(mut p)?
+                let using_expr: Option<u64> = if p.eat_kw("USING") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+                duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AlterColumnType { column: col, new_ty: ty, using_expr: using_expr } }
+            } else {
+                fail duckblood.types.SqlError { message: "No support for that ALTER TABLE option yet!" }
+            }
+        } else if p.eat_kw("DROP") {
+            p.expect_kw("NOT")?
+            p.expect_kw("NULL")?
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AlterColumnNullability { column: col, not_null: false } }
+        } else if p.eat_kw("TYPE") {
+            let ty = parse_type(mut p)?
+            let using_expr: Option<u64> = if p.eat_kw("USING") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+            duckblood.ast.StatementKind.AlterTable { table: name, action: duckblood.ast.AlterAction.AlterColumnType { column: col, new_ty: ty, using_expr: using_expr } }
+        } else {
+            fail duckblood.types.SqlError { message: "No support for that ALTER TABLE option yet!" }
+        }
+    } else {
+        fail duckblood.types.SqlError { message: "No support for that ALTER TABLE option yet!" }
+    }
+}
+
+fn parse_from_first_query(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> u64 fails { duckblood.types.SqlError } {
+    p.expect_kw("FROM")?
+    let from = parse_table_ref(mut p, mut a, mut q)?
+    let joins: Vec<duckblood.ast.JoinClause> = []
+    loop {
+        if p.eat_sym(",") {
+            let tr = parse_table_ref(mut p, mut a, mut q)?
+            joins.push(duckblood.ast.JoinClause { kind: .Cross, table: tr, on: .None, using_cols: [] })
+            continue
+        }
+        break
+    }
+    let where_expr: Option<u64> = if p.eat_kw("WHERE") { .Some(parse_expr(mut p, mut a)?) } else { .None }
+    let order_by: Vec<duckblood.ast.OrderItem> = []
+    let order_by_all = false
+    if p.eat_kw("ORDER") {
+        p.expect_kw("BY")?
+        if p.eat_kw("ALL") {
+            order_by_all = true
+        } else {
+        loop {
+            let e = parse_expr(mut p, mut a)?
+            let desc = false
+            if p.eat_kw("DESC") { desc = true } else { let _ = p.eat_kw("ASC") }
+            let nulls_first: Option<bool> = .None
+            if p.eat_kw("NULLS") {
+                if p.eat_kw("FIRST") { nulls_first = .Some(true) } else if p.eat_kw("LAST") { nulls_first = .Some(false) } else { fail duckblood.types.SqlError { message: "expected FIRST or LAST after NULLS" } }
+            }
+            order_by.push(duckblood.ast.OrderItem { expr: e, desc: desc, nulls_first: nulls_first })
+            if p.eat_sym(",") { continue }
+            break
+        }
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: Option<u64> = .None
+    let limit_seen = false
+    let offset_seen = false
+    loop {
+        if !limit_seen && p.eat_kw("LIMIT") {
+            limit = .Some(parse_limit_offset_value(mut p)?)
+            limit_seen = true
+            continue
+        }
+        if !offset_seen && p.eat_kw("OFFSET") {
+            offset = .Some(parse_limit_offset_value(mut p)?)
+            offset_seen = true
+            continue
+        }
+        break
+    }
+    let star_expr = a.add(duckblood.ast.ExprKind.NullLit)
+    let star_item = duckblood.ast.SelectItem { expr: star_expr, alias: "", star: true, star_table: "", exclude: [], replace: [] }
+    let sel = duckblood.ast.SelectStmt { distinct: false, items: [star_item], from: .Some(from), joins: joins, where_expr: where_expr, group_by: [], group_by_all: false, grouping_sets: [], having: .None, named_windows: [], qualify: .None, order_by: order_by, order_by_all: order_by_all, limit: limit, offset: offset }
+    q.add([], duckblood.ast.QueryKind.Select(sel))
+}
+
+fn parse_describe(mut p: Parser, mut a: duckblood.ast.ExprArena, mut q: duckblood.ast.QueryArena) -> duckblood.ast.StatementKind fails { duckblood.types.SqlError } {
+    let summarize = if p.eat_kw("SUMMARIZE") { true } else { p.expect_kw("DESCRIBE")?; false }
+    let root = parse_query(mut p, mut a, mut q)?
+    duckblood.ast.StatementKind.Describe { query: root, summarize: summarize }
+}
+
+fn parse_statement(mut p: Parser) -> duckblood.ast.ParsedStatement fails { duckblood.types.SqlError } {
+    let explain = p.eat_kw("EXPLAIN")
+    let a = duckblood.ast.ExprArena.new()
+    let q = duckblood.ast.QueryArena.new()
+    let kind = if p.eat_kw("WITH") {
+        let ctes = parse_with(mut p, mut a, mut q)?
+        if p.is_kw("UPDATE") {
+            parse_update(mut p, mut a, mut q, ctes)?
+        } else if p.is_kw("INSERT") {
+            parse_insert(mut p, mut a, mut q, ctes)?
+        } else if p.is_kw("DELETE") {
+            parse_delete(mut p, mut a, mut q, ctes)?
+        } else if p.is_kw("MERGE") {
+            parse_merge(mut p, mut a, mut q, ctes)?
+        } else if p.is_kw("FROM") {
+            let root = parse_from_first_query(mut p, mut a, mut q)?
+            q.nodes[root].ctes = ctes.clone()
+            duckblood.ast.StatementKind.Query(root)
+        } else {
+            let root = parse_query_with_ctes(mut p, mut a, mut q, ctes)?
+            duckblood.ast.StatementKind.Query(root)
+        }
+    } else if p.is_kw("DESCRIBE") || p.is_kw("SUMMARIZE") {
+        parse_describe(mut p, mut a, mut q)?
+    } else if p.is_sym("(") && p.peek_at(1).kind == .Word && (duckblood.types.eq_name(p.peek_at(1).text.clone(), "DESCRIBE") || duckblood.types.eq_name(p.peek_at(1).text.clone(), "SUMMARIZE")) {
+        let _ = p.advance()
+        let kind = parse_describe(mut p, mut a, mut q)?
+        p.expect_sym(")")?
+        kind
+    } else if p.is_kw("SELECT") || p.is_kw("VALUES") || p.is_kw("PIVOT") || p.is_kw("UNPIVOT") || p.is_sym("(") {
+        let root = parse_query(mut p, mut a, mut q)?
+        duckblood.ast.StatementKind.Query(root)
+    } else if p.is_kw("CREATE") {
+        parse_create(mut p, mut a, mut q)?
+    } else if p.is_kw("INSERT") {
+        parse_insert(mut p, mut a, mut q, [])?
+    } else if p.is_kw("UPDATE") {
+        parse_update(mut p, mut a, mut q, [])?
+    } else if p.is_kw("DELETE") {
+        parse_delete(mut p, mut a, mut q, [])?
+    } else if p.is_kw("TRUNCATE") {
+        parse_truncate(mut p)?
+    } else if p.is_kw("MERGE") {
+        parse_merge(mut p, mut a, mut q, [])?
+    } else if p.is_kw("FROM") {
+        let root = parse_from_first_query(mut p, mut a, mut q)?
+        duckblood.ast.StatementKind.Query(root)
+    } else if p.eat_kw("DROP") {
+        let is_schema = p.eat_kw("SCHEMA")
+        let is_matview = if !is_schema { p.eat_kw("MATERIALIZED") } else { false }
+        let is_view = if is_matview { p.expect_kw("VIEW")?; true } else if !is_schema { p.eat_kw("VIEW") } else { false }
+        let is_index = if !is_schema && !is_view { p.eat_kw("INDEX") } else { false }
+        let is_macro = if !is_schema && !is_view && !is_index { p.eat_kw("MACRO") } else { false }
+        let macro_table = false
+        if is_macro && p.eat_kw("TABLE") { macro_table = true }
+        let is_sequence = if !is_schema && !is_view && !is_index && !is_macro { p.eat_kw("SEQUENCE") } else { false }
+        let is_trigger = if !is_schema && !is_view && !is_index && !is_macro && !is_sequence { p.eat_kw("TRIGGER") } else { false }
+        if !is_schema && !is_view && !is_index && !is_macro && !is_sequence && !is_trigger {
+            p.expect_kw("TABLE")?
+        }
+        let if_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("EXISTS")?
+            if_exists = true
+        }
+        let raw_name = parse_qualified_name(mut p)?
+        if is_macro && p.is_sym(",") {
+            fail duckblood.types.SqlError { message: "Can only drop one object at a time" }
+        }
+        if is_trigger && raw_name.contains(".") {
+            fail duckblood.types.SqlError { message: "syntax error: trigger name cannot be schema-qualified" }
+        }
+        let name = if is_schema { schema_path_text(raw_name) } else { raw_name }
+        let trigger_table = ""
+        if is_trigger {
+            p.expect_kw("ON")?
+            trigger_table = parse_qualified_name(mut p)?
+            if p.eat_kw("CASCADE") {
+                ()
+            } else {
+                let _ = p.eat_kw("RESTRICT")
+            }
+        }
+        if is_schema {
+            let cascade = false
+            if p.eat_kw("CASCADE") {
+                cascade = true
+            } else {
+                let _ = p.eat_kw("RESTRICT")
+            }
+            duckblood.ast.StatementKind.DropSchema { name: name, if_exists: if_exists, cascade: cascade }
+        } else {
+            if p.eat_kw("CASCADE") {
+            } else {
+                let _ = p.eat_kw("RESTRICT")
+            }
+            if is_view {
+                duckblood.ast.StatementKind.DropView { name: name, if_exists: if_exists, materialized: is_matview }
+            } else if is_index {
+                duckblood.ast.StatementKind.DropIndex { name: name, if_exists: if_exists }
+            } else if is_macro {
+                duckblood.ast.StatementKind.DropMacro { name: name, if_exists: if_exists, table: macro_table }
+            } else if is_sequence {
+                duckblood.ast.StatementKind.DropSequence { name: name, if_exists: if_exists }
+            } else if is_trigger {
+                duckblood.ast.StatementKind.DropTrigger { name: name, table: trigger_table, if_exists: if_exists }
+            } else {
+                duckblood.ast.StatementKind.DropTable { name: name, if_exists: if_exists }
+            }
+        }
+    } else if p.eat_kw("BEGIN") {
+        let _ = p.eat_kw("TRANSACTION")
+        duckblood.ast.StatementKind.Begin
+    } else if p.eat_kw("COMMIT") {
+        let _ = p.eat_kw("TRANSACTION")
+        duckblood.ast.StatementKind.Commit
+    } else if p.eat_kw("ROLLBACK") {
+        let _ = p.eat_kw("TRANSACTION")
+        duckblood.ast.StatementKind.Rollback
+    } else if p.is_kw("ALTER") {
+        parse_alter(mut p, mut a)?
+    } else if p.eat_kw("REFRESH") {
+        p.expect_kw("MATERIALIZED")?
+        p.expect_kw("VIEW")?
+        let name = parse_qualified_name(mut p)?
+        duckblood.ast.StatementKind.RefreshMaterializedView { name: name }
+    } else if p.eat_kw("SHOW") {
+        p.expect_kw("TABLES")?
+        duckblood.ast.StatementKind.ShowTables
+    } else if p.is_kw("ATTACH") {
+        parse_attach(mut p)?
+    } else if p.eat_kw("DETACH") {
+        let _ = p.eat_kw("DATABASE")
+        let if_exists = false
+        if p.eat_kw("IF") {
+            p.expect_kw("EXISTS")?
+            if_exists = true
+        }
+        let name = p.expect_word()?
+        duckblood.ast.StatementKind.Detach { name: name, if_exists: if_exists }
+    } else if p.eat_kw("USE") {
+        let name = parse_qualified_name(mut p)?
+        duckblood.ast.StatementKind.Use { name: name }
+    } else if p.eat_kw("RESET") {
+        let vname = p.expect_word()?
+        while !p.eof() && !p.is_sym(";") {
+            let _ = p.advance()
+        }
+        duckblood.ast.StatementKind.Set { name: vname, value: "" }
+    } else if p.eat_kw("SET") {
+        let vname = p.expect_word()?
+        let _ = p.eat_sym("=")
+        let vvalue = ""
+        while !p.eof() && !p.is_sym(";") {
+            if vvalue.len() > 0u64 { vvalue.push(" ") }
+            vvalue.push(p.advance().text.clone())
+        }
+        duckblood.ast.StatementKind.Set { name: vname, value: vvalue }
+    } else if p.eat_kw("LOAD") {
+        let ename = p.expect_word()?
+        duckblood.ast.StatementKind.Load { name: ename }
+    } else if p.is_kw("PREPARE") {
+        parse_prepare(mut p, mut a)?
+    } else if p.is_kw("EXECUTE") {
+        parse_execute(mut p, mut a)?
+    } else if p.is_kw("PRAGMA") {
+        parse_pragma(mut p)?
+    } else if p.is_kw("DEALLOCATE") {
+        parse_deallocate(mut p)?
+    } else if p.is_kw("COPY") {
+        parse_copy(mut p, mut a, mut q)?
+    } else {
+        fail duckblood.types.SqlError { message: "unsupported statement starting at '${p.text()}'" }
+    }
+    duckblood.ast.ParsedStatement { kind: kind, exprs: a, queries: q, explain: explain }
+}
+
+/// Parse one standalone SQL expression (used for scalar macro bodies).
+pub fn parse_expression_sql(sql: str) -> (duckblood.ast.ExprArena, u64) fails { duckblood.types.SqlError } {
+    let tokens = duckblood.ast.lex_pub(sql)?
+    let p = Parser.new(move tokens, sql.clone())
+    let a = duckblood.ast.ExprArena.new()
+    let id = parse_expr(mut p, mut a)?
+    while p.eat_sym(";") {}
+    if !p.eof() {
+        fail duckblood.types.SqlError { message: "unexpected token '${p.text()}' after expression" }
+    }
+    (a, id)
+}
+
+/// Parse a full SQL script into statements separated by semicolons.
+pub fn parse_sql(sql: str) -> Vec<duckblood.ast.ParsedStatement> fails { duckblood.types.SqlError } {
+    let tokens = duckblood.ast.lex_pub(sql)?
+    let p = Parser.new(move tokens, sql.clone())
+    let out: Vec<duckblood.ast.ParsedStatement> = []
+    loop {
+        while p.eat_sym(";") {}
+        if p.eof() {
+            break
+        }
+        let stmt = parse_statement(mut p)?
+        out.push(stmt)
+        if p.eat_sym(";") {
+            continue
+        }
+        if !p.eof() {
+            fail duckblood.types.SqlError { message: "unexpected token '${p.text()}' after statement" }
+        }
+    }
+    out
+}
+
+test "parses DDL DML and a rich SELECT" {
+    let sql = "CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR, score DOUBLE); INSERT INTO t (id, name, score) VALUES (1, 'a', 1.5), (2, 'b', NULL); SELECT t.name, score * 2 AS s, COUNT(*) OVER_LIKE FROM t WHERE id >= 1 AND name LIKE 'a%' ORDER BY s DESC LIMIT 5 OFFSET 1;"
+    let stmts = parse_sql(sql)?
+    assert stmts.len() == 3
+    assert stmts[0].kind is .CreateTable { .. }
+    assert stmts[1].kind is .Insert { .. }
+    let root = match stmts[2].kind {
+        .Query(id) => id,
+        _ => 0,
+    }
+    assert match stmts[2].queries.nodes[root].kind {
+        .Select(sel) => sel.items.len() == 3 && sel.order_by.len() == 1 && sel.limit == .Some(5) && sel.offset == .Some(1),
+        _ => false,
+    }
+}
+
+test "expression precedence" {
+    let stmts = parse_sql("SELECT 1 + 2 * 3 = 7 OR NOT 4 < 2 AS ok")?
+    let qid = match stmts[0].kind {
+        .Query(id) => id,
+        _ => 0,
+    }
+    let root = match stmts[0].queries.nodes[qid].kind {
+        .Select(sel) => sel.items[0].expr,
+        _ => 0,
+    }
+    assert stmts[0].exprs.nodes[root] is .Binary { op: .Or, .. }
+}
+
+test "transaction and case statements" {
+    let stmts = parse_sql("BEGIN; UPDATE t SET x = CASE WHEN a > 0 THEN a ELSE -a END, y = y + 1 WHERE id IN (1, 2); DELETE FROM t WHERE z IS NOT NULL; ROLLBACK; EXPLAIN SELECT DISTINCT a FROM t;")?
+    assert stmts.len() == 5
+    assert stmts[0].kind is .Begin
+    assert stmts[1].kind is .Update { .. }
+    assert stmts[2].kind is .Delete { .. }
+    assert stmts[3].kind is .Rollback
+    assert stmts[4].explain
+}
+
+test "parser rejects bad syntax" {
+    let bad = try {
+        let _ = parse_sql("SELECT FROM")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}

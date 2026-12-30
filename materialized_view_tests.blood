@@ -1,0 +1,113 @@
+namespace duckblood.materialized_view_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "materialized views materialize snapshots and refresh on demand" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE base(id INTEGER, grp VARCHAR, v INTEGER); INSERT INTO base VALUES (1,'a',10),(2,'a',20),(3,'b',30); CREATE MATERIALIZED VIEW mv(rid, category, total) AS SELECT id, grp, v * 2 FROM base;")?
+    let initial = q(mut s, "SELECT rid, category, total FROM mv ORDER BY rid")?
+    assert initial.rows() == 3
+    assert row_str(initial, 0) == "1|a|20" && row_str(initial, 1) == "2|a|40" && row_str(initial, 2) == "3|b|60"
+    let _ = exec_script(mut s, "INSERT INTO base VALUES (4,'a',40);")?
+    let stale = q(mut s, "SELECT COUNT(*), SUM(total) FROM mv")?
+    assert row_str(stale, 0) == "3|120"
+    let _ = exec_script(mut s, "REFRESH MATERIALIZED VIEW mv;")?
+    let fresh = q(mut s, "SELECT COUNT(*), SUM(total) FROM mv")?
+    assert row_str(fresh, 0) == "4|200"
+    let _ = exec_script(mut s, "UPDATE base SET v = 5 WHERE id = 1; DELETE FROM base WHERE id = 2;")?
+    assert row_str(q(mut s, "SELECT SUM(total) FROM mv")?, 0) == "200"
+    let _ = exec_script(mut s, "REFRESH MATERIALIZED VIEW mv;")?
+    let refreshed = q(mut s, "SELECT rid, category, total FROM mv ORDER BY rid")?
+    assert refreshed.rows() == 3
+    assert row_str(refreshed, 0) == "1|a|10" && row_str(refreshed, 1) == "3|b|60" && row_str(refreshed, 2) == "4|a|80"
+    let joined = q(mut s, "SELECT m.rid, b.grp FROM mv m JOIN base b ON m.rid = b.id ORDER BY m.rid")?
+    assert joined.rows() == 3 && row_str(joined, 0) == "1|a"
+    let renamed = q(mut s, "SELECT x.total FROM mv AS x ORDER BY x.total")?
+    assert renamed.rows() == 3 && row_str(renamed, 0) == "10"
+}
+
+test "materialized view DDL replacement validation and temp scope" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1); CREATE MATERIALIZED VIEW mv AS SELECT x FROM t; INSERT INTO t VALUES (2);")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM mv")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT x * 10 AS y FROM t;")?
+    let r = q(mut s, "SELECT y FROM mv ORDER BY y")?
+    assert r.rows() == 2 && row_str(r, 0) == "10" && row_str(r, 1) == "20"
+    let _ = exec_script(mut s, "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 99 AS y;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM mv")?, 0) == "2"
+    assert expect_error(mut s, "CREATE TABLE mv(a INTEGER)")
+    assert expect_error(mut s, "REFRESH MATERIALIZED VIEW missing")
+    let _ = exec_script(mut s, "CREATE VIEW plain AS SELECT 1 AS x; CREATE MATERIALIZED VIEW mv2 AS SELECT 2 AS x;")?
+    assert expect_error(mut s, "REFRESH MATERIALIZED VIEW plain")
+    assert expect_error(mut s, "DROP MATERIALIZED VIEW plain")
+    let _ = exec_script(mut s, "DROP MATERIALIZED VIEW IF EXISTS missing;")?
+    let _ = exec_script(mut s, "DROP MATERIALIZED VIEW mv2;")?
+    assert expect_error(mut s, "SELECT * FROM mv2")
+    let _ = exec_script(mut s, "CREATE TEMP TABLE tt(v INTEGER); INSERT INTO tt VALUES (5); CREATE TEMP MATERIALIZED VIEW tmv AS SELECT SUM(v) AS total FROM tt; INSERT INTO tt VALUES (6);")?
+    assert row_str(q(mut s, "SELECT total FROM temp.main.tmv")?, 0) == "5"
+    assert row_str(q(mut s, "SELECT total FROM tmv")?, 0) == "5"
+    let _ = exec_script(mut s, "REFRESH MATERIALIZED VIEW tmv;")?
+    assert row_str(q(mut s, "SELECT total FROM tmv")?, 0) == "11"
+}
+
+test "materialized view snapshots persist and refresh after reload" {
+    provide { std.sys.MemFs } {
+        let s = duckblood.executor.Session.new()
+        let _ = exec_script(mut s, "CREATE TABLE base(v INTEGER); INSERT INTO base VALUES (10),(20); CREATE MATERIALIZED VIEW pm AS SELECT SUM(v) AS total FROM base; INSERT INTO base VALUES (30); CREATE TEMP MATERIALIZED VIEW tmv AS SELECT 99 AS k;")?
+        assert row_str(q(mut s, "SELECT total FROM pm")?, 0) == "30"
+        duckblood.persist.save_database(s.db, "/matview.dbld")?
+        let loaded = duckblood.persist.load_database("/matview.dbld")?
+        assert loaded.views.len() == 1
+        assert loaded.views[0].materialized
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT total FROM pm")?, 0) == "30"
+        assert expect_error(mut s2, "SELECT * FROM tmv")
+        let _ = exec_script(mut s2, "REFRESH MATERIALIZED VIEW pm;")?
+        assert row_str(q(mut s2, "SELECT total FROM pm")?, 0) == "60"
+        duckblood.persist.save_database(s2.db, "/matview_refreshed.dbld")?
+        let loaded2 = duckblood.persist.load_database("/matview_refreshed.dbld")?
+        let s3 = duckblood.executor.Session.new()
+        s3.db = loaded2
+        assert row_str(q(mut s3, "SELECT total FROM pm")?, 0) == "60"
+        let _ = exec_script(mut s3, "SELECT * FROM pm; DROP MATERIALIZED VIEW pm;")?
+        assert expect_error(mut s3, "SELECT * FROM pm")
+    }
+}

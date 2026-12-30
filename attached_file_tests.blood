@@ -1,0 +1,139 @@
+namespace duckblood.attached_file_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "attach external DBLD9 file loads catalog and saves changes on detach" {
+    let cat = duckblood.executor.Session.new()
+    let _ = exec_script(mut cat, "CREATE SCHEMA s; CREATE TABLE s.t(a INTEGER, b VARCHAR); INSERT INTO s.t VALUES (1,'one'); CREATE VIEW s.v AS SELECT a FROM s.t; CREATE INDEX s.idx ON s.t(a); CREATE MACRO s.m(x) AS x * 2; CREATE SEQUENCE s.seq START 5;")?
+    let bytes = duckblood.persist.encode_database_file_bytes(cat.db)?
+    let s = duckblood.executor.Session.new()
+    s.db.add_file("/extcat.db", bytes.clone())
+    let _ = exec_script(mut s, "ATTACH '/extcat.db' AS ext;")?
+    assert row_str(q(mut s, "SELECT a, b FROM ext.s.t")?, 0) == "1|one"
+    assert row_str(q(mut s, "SELECT a FROM ext.s.v")?, 0) == "1"
+    assert row_str(q(mut s, "SELECT ext.s.m(3), nextval('ext.s.seq')")?, 0) == "6|5"
+    let main_loaded = duckblood.persist.decode_database_with_wal_bytes(duckblood.persist.encode_database_file_bytes(s.db)?, [])?
+    assert main_loaded.attached.len() == 1
+    assert main_loaded.tables.len() == 0
+    assert main_loaded.views.len() == 0
+    assert main_loaded.indexes.len() == 0
+    assert main_loaded.macros.len() == 0
+    assert main_loaded.sequences.len() == 0
+    let _ = exec_script(mut s, "INSERT INTO ext.s.t VALUES (2,'two'); CREATE TABLE ext.s.extra(z INTEGER); INSERT INTO ext.s.extra VALUES (9); DETACH ext;")?
+    let saved = match s.db.output_bytes("/extcat.db") {
+        .Some(b) => b,
+        .None => [],
+    }
+    assert saved.len() > 0u64
+    let sub = duckblood.persist.decode_database_with_wal_bytes(saved.clone(), [])?
+    assert sub.tables.len() == 2
+    let s2 = duckblood.executor.Session.new()
+    s2.db.add_file("/extcat.db", saved)
+    let _ = exec_script(mut s2, "ATTACH '/extcat.db' AS ext;")?
+    let rows = q(mut s2, "SELECT a, b FROM ext.s.t ORDER BY a")?
+    assert rows.rows() == 2
+    assert row_str(rows, 0) == "1|one" && row_str(rows, 1) == "2|two"
+    assert row_str(q(mut s2, "SELECT z FROM ext.s.extra")?, 0) == "9"
+    assert row_str(q(mut s2, "SELECT ext.s.m(4), nextval('ext.s.seq')")?, 0) == "8|6"
+    assert expect_error(mut s2, "ATTACH '/extcat.db' AS ext")
+    let idx = q(mut s2, "SELECT index_name FROM duckdb_indexes WHERE database_name = 'ext'")?
+    assert row_str(idx, 0) == "idx"
+}
+
+test "attach external file replays catalog WAL and detach checkpoints it" {
+    provide { std.sys.MemFs } {
+        let base = duckblood.executor.Session.new()
+        let _ = exec_script(mut base, "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1);")?
+        duckblood.persist.save_database(base.db, "/wcat.db")?
+        let mod = duckblood.executor.Session.new()
+        let _ = exec_script(mut mod, "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);")?
+        duckblood.persist.append_wal(mod.db, "/wcat.db")?
+        let base_bytes = std.sys.Fs.read("/wcat.db")?
+        let wal_bytes = std.sys.Fs.read("/wcat.db.wal")?
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/wcat.db", base_bytes)
+        s.db.add_file("/wcat.db.wal", wal_bytes)
+        let _ = exec_script(mut s, "ATTACH '/wcat.db' AS w;")?
+        let r = q(mut s, "SELECT a FROM w.t ORDER BY a")?
+        assert r.rows() == 2 && row_str(r, 0) == "1" && row_str(r, 1) == "2"
+        let _ = exec_script(mut s, "INSERT INTO w.t VALUES (3); DETACH w;")?
+        let out = match s.db.output_bytes("/wcat.db") {
+            .Some(b) => b,
+            .None => [],
+        }
+        let decoded = duckblood.persist.decode_database_with_wal_bytes(out, [])?
+        assert decoded.tables.len() == 1
+        let r2 = decoded.table("t")?.read_all()?
+        assert r2.chunk.row_count == 3
+        let marked = false
+        for d in s.db.deleted_files {
+            if d == "/wcat.db.wal" { marked = true }
+        }
+        assert marked
+    }
+}
+
+test "attached files load triggers indexes and reject corrupt files" {
+    let cat = duckblood.executor.Session.new()
+    let _ = exec_script(mut cat, "CREATE SCHEMA s; CREATE TABLE s.t(id INTEGER, v INTEGER); CREATE TABLE s.log(x INTEGER); CREATE TRIGGER tr AFTER INSERT ON s.t FOR EACH ROW INSERT INTO s.log VALUES (NEW.id); INSERT INTO s.t VALUES (1,10); CREATE INDEX s.idx ON s.t(id); CREATE VIEW s.v AS SELECT id FROM s.t; CREATE SEQUENCE s.sq; CREATE MACRO s.plus(x) AS x + 1;")?
+    let bytes = duckblood.persist.encode_database_file_bytes(cat.db)?
+    let s = duckblood.executor.Session.new()
+    s.db.add_file("/cat3.db", bytes)
+    let _ = exec_script(mut s, "ATTACH '/cat3.db' AS c3; INSERT INTO c3.s.t VALUES (2,20);")?
+    let lr = q(mut s, "SELECT x FROM c3.s.log ORDER BY x")?
+    assert lr.rows() == 2 && row_str(lr, 0) == "1" && row_str(lr, 1) == "2"
+    assert row_str(q(mut s, "SELECT c3.s.plus(5), nextval('c3.s.sq')")?, 0) == "6|1"
+    let idx = q(mut s, "SELECT index_name FROM duckdb_indexes WHERE database_name = 'c3'")?
+    assert row_str(idx, 0) == "idx"
+    let _ = exec_script(mut s, "DETACH c3;")?
+    let bad = duckblood.executor.Session.new()
+    bad.db.add_file("/bad.db", std.bytes.of_str("not a database"))
+    assert expect_error(mut bad, "ATTACH '/bad.db' AS badc")
+    let n = duckblood.executor.Session.new()
+    let _ = exec_script(mut n, "ATTACH '/newcat.db' AS nc; CREATE TABLE nc.main.nt(x INTEGER); INSERT INTO nc.main.nt VALUES (7); DETACH nc;")?
+    let out = match n.db.output_bytes("/newcat.db") {
+        .Some(b) => b,
+        .None => [],
+    }
+    assert out.len() > 0u64
+    let dec = duckblood.persist.decode_database_with_wal_bytes(out, [])?
+    assert dec.tables.len() == 1
+    assert dec.table("nt")?.total_rows == 1
+}

@@ -1,0 +1,1406 @@
+/// JSON subset: strict-ish parser (with SQLite/DuckDB trailing commas and NaN/Infinity),
+/// compact serializer, JSON path/pointer evaluation with wildcards, and Value conversion.
+namespace duckblood.json
+
+@derive(Eq, Show)
+pub enum JsonValue {
+    Null
+    Bool(bool)
+    Number(str)
+    String(str)
+    Array(Vec<JsonValue>)
+    Object(Vec<(str, JsonValue)>)
+}
+
+@derive(Eq, Show)
+enum PathStep {
+    Key(str)
+    Pointer(str)
+    Index(i64)
+    FromEnd(u64)
+    WildArray
+    WildObject
+}
+
+struct Jp {
+    text: str
+    pos: u64
+    depth: u64
+}
+
+fn skip_ws(mut p: Jp) {
+    while p.pos < p.text.len() {
+        let b = p.text.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0xffff {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3f)).to_u8())
+    }
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+fn parse_hex4(p: Jp) -> Option<u32> {
+    if p.pos + 4 > p.text.len() {
+        return .None
+    }
+    let v: u32 = 0
+    for i in 0..4 {
+        let d = hex_val(p.text.byte(p.pos + i))
+        if d < 0 {
+            return .None
+        }
+        v = (v << 4) | d.to_u32()
+    }
+    .Some(v)
+}
+
+fn parse_jstring(mut p: Jp) -> Option<str> {
+    if p.pos >= p.text.len() || p.text.byte(p.pos) != '"' {
+        return .None
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.with_capacity(16)
+    while p.pos < p.text.len() {
+        let b = p.text.byte(p.pos)
+        if b == '"' {
+            p.pos += 1
+            let res: Option<str> = try {
+                .Some(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            return res
+        }
+        if b < 32 {
+            return .None
+        }
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.text.len() {
+                return .None
+            }
+            let e = p.text.byte(p.pos)
+            p.pos += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8) }
+            else if e == 'f' { out.push_byte(12) }
+            else if e == 'n' { out.push_byte(10) }
+            else if e == 'r' { out.push_byte(13) }
+            else if e == 't' { out.push_byte(9) }
+            else if e == 'u' {
+                let cp = match parse_hex4(p) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                p.pos += 4
+                let mut_cp: u32 = cp
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    if p.pos + 2 > p.text.len() || p.text.byte(p.pos) != '\\' || p.text.byte(p.pos + 1) != 'u' {
+                        return .None
+                    }
+                    p.pos += 2
+                    let lo = match parse_hex4(p) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    p.pos += 4
+                    if lo < 0xdc00 || lo > 0xdfff {
+                        return .None
+                    }
+                    mut_cp = 0x10000u32 + ((cp - 0xd800u32) << 10) + (lo - 0xdc00u32)
+                } else if cp >= 0xdc00 && cp <= 0xdfff {
+                    return .None
+                }
+                push_utf8(mut out, mut_cp)
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    .None
+}
+
+fn match_literal(p: Jp, word: str) -> bool {
+    if p.pos + word.len() > p.text.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if p.text.byte(p.pos + i) != word.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn match_word_ci(p: Jp, word: str) -> bool {
+    if p.pos + word.len() > p.text.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        let b = p.text.byte(p.pos + i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != word.byte(i) {
+            return false
+        }
+    }
+    // Require a delimiter after a special number keyword (inf/infinity/nan).
+    let end = p.pos + word.len()
+    if end < p.text.len() {
+        let c = p.text.byte(end)
+        if !(c == 32 || c == 9 || c == 10 || c == 13 || c == ',' || c == ']' || c == '}') {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_jnumber(mut p: Jp) -> Option<JsonValue> {
+    let start = p.pos
+    if p.text.byte(p.pos) == '-' {
+        p.pos += 1
+        if p.pos >= p.text.len() {
+            return .None
+        }
+    }
+    // Special float tokens (NaN/Infinity/inf), matching DuckDB's relaxed JSON parser.
+    let c0 = p.text.byte(p.pos)
+    if (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') {
+        let token_start = p.pos
+        while p.pos < p.text.len() {
+            let b = p.text.byte(p.pos)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        let word = duckblood.types.ascii_lower(p.text[token_start..p.pos].clone())
+        if word == "nan" || word == "inf" || word == "infinity" {
+            return .Some(.Number(p.text[start..p.pos].clone()))
+        }
+        return .None
+    }
+    if p.pos >= p.text.len() {
+        return .None
+    }
+    let first = p.text.byte(p.pos)
+    if first == '0' {
+        p.pos += 1
+        if p.pos < p.text.len() {
+            let d = p.text.byte(p.pos)
+            if d >= '0' && d <= '9' {
+                return .None
+            }
+        }
+    } else if first >= '1' && first <= '9' {
+        while p.pos < p.text.len() {
+            let d = p.text.byte(p.pos)
+            if d >= '0' && d <= '9' { p.pos += 1 } else { break }
+        }
+    } else {
+        return .None
+    }
+    if p.pos < p.text.len() && p.text.byte(p.pos) == '.' {
+        p.pos += 1
+        let frac_start = p.pos
+        while p.pos < p.text.len() {
+            let d = p.text.byte(p.pos)
+            if d >= '0' && d <= '9' { p.pos += 1 } else { break }
+        }
+        if p.pos == frac_start {
+            return .None
+        }
+    }
+    if p.pos < p.text.len() && (p.text.byte(p.pos) == 'e' || p.text.byte(p.pos) == 'E') {
+        p.pos += 1
+        if p.pos < p.text.len() && (p.text.byte(p.pos) == '+' || p.text.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        let exp_start = p.pos
+        while p.pos < p.text.len() {
+            let d = p.text.byte(p.pos)
+            if d >= '0' && d <= '9' { p.pos += 1 } else { break }
+        }
+        if p.pos == exp_start {
+            return .None
+        }
+    }
+    .Some(.Number(p.text[start..p.pos].clone()))
+}
+
+fn parse_jvalue(mut p: Jp) -> Option<JsonValue> {
+    if p.depth > 128 {
+        return .None
+    }
+    skip_ws(mut p)
+    if p.pos >= p.text.len() {
+        return .None
+    }
+    let c = p.text.byte(p.pos)
+    if c == '{' {
+        p.pos += 1
+        p.depth += 1
+        let fields: Vec<(str, JsonValue)> = []
+        loop {
+            skip_ws(mut p)
+            if p.pos >= p.text.len() {
+                return .None
+            }
+            if p.text.byte(p.pos) == '}' {
+                p.pos += 1
+                p.depth -= 1
+                return .Some(.Object(fields))
+            }
+            let key = match parse_jstring(mut p) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            skip_ws(mut p)
+            if p.pos >= p.text.len() || p.text.byte(p.pos) != ':' {
+                return .None
+            }
+            p.pos += 1
+            let val = match parse_jvalue(mut p) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            fields.push((key, val))
+            skip_ws(mut p)
+            if p.pos >= p.text.len() {
+                return .None
+            }
+            let sep = p.text.byte(p.pos)
+            if sep == ',' {
+                p.pos += 1
+            } else if sep == '}' {
+                p.pos += 1
+                p.depth -= 1
+                return .Some(.Object(fields))
+            } else {
+                return .None
+            }
+        }
+    } else if c == '[' {
+        p.pos += 1
+        p.depth += 1
+        let items: Vec<JsonValue> = []
+        loop {
+            skip_ws(mut p)
+            if p.pos >= p.text.len() {
+                return .None
+            }
+            if p.text.byte(p.pos) == ']' {
+                p.pos += 1
+                p.depth -= 1
+                return .Some(.Array(items))
+            }
+            let val = match parse_jvalue(mut p) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            items.push(val)
+            skip_ws(mut p)
+            if p.pos >= p.text.len() {
+                return .None
+            }
+            let sep = p.text.byte(p.pos)
+            if sep == ',' {
+                p.pos += 1
+            } else if sep == ']' {
+                p.pos += 1
+                p.depth -= 1
+                return .Some(.Array(items))
+            } else {
+                return .None
+            }
+        }
+    } else if c == '"' {
+        match parse_jstring(mut p) {
+            .Some(s) => .Some(.String(s)),
+            .None => .None,
+        }
+    } else if c == 't' && match_literal(p, "true") {
+        p.pos += 4
+        .Some(.Bool(true))
+    } else if c == 'f' && match_literal(p, "false") {
+        p.pos += 5
+        .Some(.Bool(false))
+    } else if c == 'n' && match_literal(p, "null") {
+        p.pos += 4
+        .Some(.Null)
+    } else if c == '-' || (c >= '0' && c <= '9') || ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            if !match_word_ci(p, "nan") && !match_word_ci(p, "inf") && !match_word_ci(p, "infinity") {
+                return .None
+            }
+        }
+        parse_jnumber(mut p)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_json(text: str) -> Option<JsonValue> {
+    let p = Jp { text: text.clone(), pos: 0, depth: 0 }
+    let v = match parse_jvalue(mut p) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    skip_ws(mut p)
+    if p.pos != p.text.len() {
+        return .None
+    }
+    .Some(v)
+}
+
+pub fn json_is_valid(text: str) -> bool {
+    match parse_json(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn quote_json_string(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 12 { out.push("\\f") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1].clone())
+            out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1].clone())
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1)
+            one.push_byte(b)
+            out.push(one.to_str() ?? "")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn serialize_json(v: JsonValue) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => n.clone(),
+        .String(s) => quote_json_string(s),
+        .Array(items) => {
+            let out = "["
+            let first = true
+            for i in 0..items.len() {
+                if !first { out.push(",") }
+                first = false
+                out.push(serialize_json(items[i]))
+            }
+            out.push("]")
+            out
+        },
+        .Object(fields) => {
+            let out = "{"
+            let first = true
+            for i in 0..fields.len() {
+                if !first { out.push(",") }
+                first = false
+                out.push(quote_json_string(fields[i].0.clone()))
+                out.push(":")
+                out.push(serialize_json(fields[i].1))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+fn skip_path_ws(path: str, mut pos: u64) -> u64 {
+    while pos < path.len() {
+        let b = path.byte(pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { pos += 1 } else { break }
+    }
+    pos
+}
+
+fn parse_path(path: str) -> Option<Vec<PathStep>> {
+    let steps: Vec<PathStep> = []
+    if path.is_empty() {
+        return .Some(steps)
+    }
+    if path.byte(0) == '/' {
+        let mut_pos: u64 = 1
+        while mut_pos <= path.len() {
+            let start = mut_pos
+            while mut_pos < path.len() && path.byte(mut_pos) != '/' {
+                mut_pos += 1
+            }
+            steps.push(.Pointer(path[start..mut_pos].clone()))
+            if mut_pos >= path.len() {
+                break
+            }
+            mut_pos += 1
+        }
+        return .Some(steps)
+    }
+    if path.byte(0) != '$' {
+        steps.push(.Key(path.clone()))
+        return .Some(steps)
+    }
+    let pos: u64 = 1
+    while pos < path.len() {
+        let b = path.byte(pos)
+        if b == '.' {
+            pos += 1
+            if pos >= path.len() {
+                return .None
+            }
+            let nb = path.byte(pos)
+            if nb == '*' {
+                steps.push(.WildObject)
+                pos += 1
+            } else if nb == '"' {
+                let jp = Jp { text: path.clone(), pos: pos, depth: 0 }
+                let key = match parse_jstring(mut jp) {
+                    .Some(s) => s,
+                    .None => return .None,
+                }
+                steps.push(.Key(key))
+                pos = jp.pos
+            } else {
+                let start = pos
+                while pos < path.len() {
+                    let c = path.byte(pos)
+                    if c == '.' || c == '[' { break }
+                    if c == '*' || c == ']' || c == '#' { return .None }
+                    pos += 1
+                }
+                if pos == start {
+                    return .None
+                }
+                steps.push(.Key(path[start..pos].clone()))
+            }
+        } else if b == '[' {
+            pos += 1
+            let q = skip_path_ws(path, mut pos)
+            pos = q
+            if pos >= path.len() {
+                return .None
+            }
+            let nb = path.byte(pos)
+            if nb == '*' {
+                pos += 1
+                if pos >= path.len() || path.byte(pos) != ']' {
+                    return .None
+                }
+                pos += 1
+                steps.push(.WildArray)
+            } else if nb == '#' {
+                pos += 1
+                let from_end: u64 = 0
+                if pos < path.len() && path.byte(pos) == '-' {
+                    pos += 1
+                    let dstart = pos
+                    while pos < path.len() && path.byte(pos) >= '0' && path.byte(pos) <= '9' {
+                        pos += 1
+                    }
+                    if pos == dstart {
+                        return .None
+                    }
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(path[dstart..pos].clone())?)
+                    } catch {
+                        std.Overflow { .. } => .None,
+                        std.Malformed { .. } => .None,
+                    }
+                    let n = match parsed {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    from_end = n
+                }
+                if pos >= path.len() || path.byte(pos) != ']' {
+                    return .None
+                }
+                pos += 1
+                steps.push(.FromEnd(from_end))
+            } else {
+                let dstart = pos
+                if path.byte(pos) == '-' {
+                    pos += 1
+                }
+                let digits_start = pos
+                while pos < path.len() && path.byte(pos) >= '0' && path.byte(pos) <= '9' {
+                    pos += 1
+                }
+                if pos == digits_start {
+                    return .None
+                }
+                if pos >= path.len() || path.byte(pos) != ']' {
+                    return .None
+                }
+                let tok = path[dstart..pos].clone()
+                pos += 1
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(tok)?)
+                } catch {
+                    std.Overflow { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                let idx = match parsed {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                if idx < 0 {
+                    steps.push(.FromEnd((0i64 - idx).to_u64()))
+                } else {
+                    steps.push(.Index(idx))
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(steps)
+}
+
+fn eval_json_path(v: JsonValue, steps: Vec<PathStep>, idx: u64) -> Option<JsonValue> {
+    if idx >= steps.len() {
+        return .Some(v.clone())
+    }
+    let step = steps[idx]
+    match step {
+        .Key(key) => match v {
+            .Object(fields) => {
+                let out: Option<JsonValue> = .None
+                for i in 0..fields.len() {
+                    if fields[i].0 == key {
+                        out = eval_json_path(fields[i].1.clone(), steps, idx + 1)
+                        break
+                    }
+                }
+                out
+            },
+            _ => .None,
+        },
+        .Pointer(key) => match v {
+            .Object(fields) => {
+                let out: Option<JsonValue> = .None
+                for i in 0..fields.len() {
+                    if fields[i].0 == key {
+                        out = eval_json_path(fields[i].1.clone(), steps, idx + 1)
+                        break
+                    }
+                }
+                out
+            },
+            .Array(items) => {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(key.clone())?)
+                } catch {
+                    std.Overflow { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                let i = match parsed {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                if i >= items.len() {
+                    return .None
+                }
+                eval_json_path(items[i].clone(), steps, idx + 1)
+            },
+            _ => .None,
+        },
+        .Index(i) => match v {
+            .Array(items) => {
+                if i < 0 || i.to_u64() >= items.len() {
+                    .None
+                } else {
+                    eval_json_path(items[i.to_u64()].clone(), steps, idx + 1)
+                }
+            },
+            _ => .None,
+        },
+        .FromEnd(n) => match v {
+            .Array(items) => {
+                if n == 0 || n > items.len() {
+                    .None
+                } else {
+                    eval_json_path(items[items.len() - n].clone(), steps, idx + 1)
+                }
+            },
+            _ => .None,
+        },
+        .WildArray => match v {
+            .Array(items) => {
+                let out: Vec<JsonValue> = []
+                for i in 0..items.len() {
+                    match eval_json_path(items[i].clone(), steps, idx + 1) {
+                        .Some(sub) => out.push(sub),
+                        .None => (),
+                    }
+                }
+                .Some(.Array(out))
+            },
+            _ => .Some(.Array([])),
+        },
+        .WildObject => match v {
+            .Object(fields) => {
+                let out: Vec<JsonValue> = []
+                for i in 0..fields.len() {
+                    match eval_json_path(fields[i].1.clone(), steps, idx + 1) {
+                        .Some(sub) => out.push(sub),
+                        .None => (),
+                    }
+                }
+                .Some(.Array(out))
+            },
+            _ => .Some(.Array([])),
+        },
+    }
+}
+
+fn eval_steps(root: JsonValue, steps: Vec<PathStep>) -> Option<JsonValue> {
+    eval_json_path(root, steps, 0)
+}
+
+fn json_type_name(v: JsonValue) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(_) => "BOOLEAN",
+        .String(_) => "VARCHAR",
+        .Array(_) => "ARRAY",
+        .Object(_) => "OBJECT",
+        .Number(raw) => {
+            let low = duckblood.types.ascii_lower(raw)
+            if raw.contains(".") || raw.contains("e") || raw.contains("E") || low.contains("nan") || low.contains("inf") {
+                "DOUBLE"
+            } else if raw.starts_with("-") {
+                "BIGINT"
+            } else {
+                "UBIGINT"
+            }
+        },
+    }
+}
+
+fn json_value_to_sql(v: JsonValue, as_string: bool) -> duckblood.types.Value {
+    match v {
+        .Null => if as_string { duckblood.types.Value.Null } else { .Text("null") },
+        .String(s) => if as_string { .Text(s.clone()) } else { .Text(quote_json_string(s)) },
+        .Number(n) => .Text(n.clone()),
+        .Bool(b) => .Text(if b { "true" } else { "false" }),
+        .Array(_) | .Object(_) => .Text(serialize_json(v)),
+    }
+}
+
+fn extract_one(root: JsonValue, path: duckblood.types.Value, as_string: bool) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    match path {
+        .Text(p) => {
+            let steps = match parse_path(p) {
+                .Some(s) => s,
+                .None => fail duckblood.types.SqlError { message: "JSON path error near '$p'" },
+            }
+            match eval_steps(root, steps) {
+                .Some(v) => json_value_to_sql(v, as_string),
+                .None => duckblood.types.Value.Null,
+            }
+        },
+        .Int(i) => match root {
+            .Array(items) => {
+                if i < 0 || i.to_u64() >= items.len() {
+                    duckblood.types.Value.Null
+                } else {
+                    json_value_to_sql(items[i.to_u64()].clone(), as_string)
+                }
+            },
+            _ => duckblood.types.Value.Null,
+        },
+        .List(items) => {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..items.len() {
+                out.push(extract_one(root, items[i].clone(), as_string)?)
+            }
+            .List(out)
+        },
+        _ => fail duckblood.types.SqlError { message: "JSON path must be a VARCHAR or INTEGER" },
+    }
+}
+
+fn parse_root(input: str) -> JsonValue fails { duckblood.types.SqlError } {
+    match parse_json(input) {
+        .Some(v) => v,
+        .None => fail duckblood.types.SqlError { message: "Malformed JSON" },
+    }
+}
+
+pub fn json_valid_value(input: str) -> duckblood.types.Value {
+    .Bool(json_is_valid(input))
+}
+
+pub fn json_extract_value(input: str, path: duckblood.types.Value, as_string: bool) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    extract_one(root, path, as_string)?
+}
+
+pub fn json_type_value(input: str, path: Option<duckblood.types.Value>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    match path {
+        .None => .Text(json_type_name(root)),
+        .Some(p) => match p {
+            .List(items) => {
+                let out: Vec<duckblood.types.Value> = []
+                for i in 0..items.len() {
+                    out.push(json_type_value(input, .Some(items[i].clone()))?)
+                }
+                .List(out)
+            },
+            .Text(ps) => {
+                let steps = match parse_path(ps) {
+                    .Some(s) => s,
+                    .None => fail duckblood.types.SqlError { message: "JSON path error near '$ps'" },
+                }
+                match eval_steps(root, steps) {
+                    .Some(v) => .Text(json_type_name(v)),
+                    .None => duckblood.types.Value.Null,
+                }
+            },
+            .Int(idx) => match root {
+                .Array(items) => {
+                    if idx < 0 || idx.to_u64() >= items.len() {
+                        duckblood.types.Value.Null
+                    } else {
+                        .Text(json_type_name(items[idx.to_u64()].clone()))
+                    }
+                },
+                _ => duckblood.types.Value.Null,
+            },
+            _ => fail duckblood.types.SqlError { message: "JSON path must be a VARCHAR or INTEGER" },
+        },
+    }
+}
+
+pub fn json_array_length_value(input: str, path: Option<duckblood.types.Value>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    match path {
+        .None => match root {
+            .Array(items) => .Int(items.len().to_i64()),
+            _ => .Int(0),
+        },
+        .Some(p) => match p {
+            .List(items) => {
+                let out: Vec<duckblood.types.Value> = []
+                for i in 0..items.len() {
+                    out.push(json_array_length_value(input, .Some(items[i].clone()))?)
+                }
+                .List(out)
+            },
+            .Text(ps) => {
+                let steps = match parse_path(ps) {
+                    .Some(s) => s,
+                    .None => fail duckblood.types.SqlError { message: "JSON path error near '$ps'" },
+                }
+                match eval_steps(root, steps) {
+                    .Some(v) => match v {
+                        .Array(items) => .Int(items.len().to_i64()),
+                        _ => .Int(0),
+                    },
+                    .None => duckblood.types.Value.Null,
+                }
+            },
+            .Int(idx) => match root {
+                .Array(items) => {
+                    if idx < 0 || idx.to_u64() >= items.len() {
+                        duckblood.types.Value.Null
+                    } else {
+                        match items[idx.to_u64()].clone() {
+                            .Array(sub) => .Int(sub.len().to_i64()),
+                            _ => .Int(0),
+                        }
+                    }
+                },
+                _ => duckblood.types.Value.Null,
+            },
+            _ => fail duckblood.types.SqlError { message: "JSON path must be a VARCHAR or INTEGER" },
+        },
+    }
+}
+
+pub fn json_exists_value(input: str, path: duckblood.types.Value) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    match path {
+        .List(items) => {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..items.len() {
+                out.push(json_exists_value(input, items[i].clone())?)
+            }
+            .List(out)
+        },
+        .Text(ps) => {
+            let steps = match parse_path(ps) {
+                .Some(s) => s,
+                .None => fail duckblood.types.SqlError { message: "JSON path error near '$ps'" },
+            }
+            .Bool(eval_steps(root, steps) is .Some(_))
+        },
+        .Int(idx) => match root {
+            .Array(items) => .Bool(idx >= 0 && idx.to_u64() < items.len()),
+            _ => .Bool(false),
+        },
+        _ => fail duckblood.types.SqlError { message: "JSON path must be a VARCHAR or INTEGER" },
+    }
+}
+
+fn keys_of_object(v: JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object(fields) => {
+            for i in 0..fields.len() {
+                out.push(fields[i].0.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn json_keys_from_value(v: JsonValue, wildcard: bool) -> duckblood.types.Value {
+    if wildcard && v is .Array(items) {
+        let out: Vec<duckblood.types.Value> = []
+        for i in 0..items.len() {
+            let ks = keys_of_object(items[i].clone())
+            let inner: Vec<duckblood.types.Value> = []
+            for k in ks {
+                inner.push(.Text(k.clone()))
+            }
+            out.push(.List(inner))
+        }
+        .List(out)
+    } else {
+        let ks = keys_of_object(v)
+        let out: Vec<duckblood.types.Value> = []
+        for k in ks {
+            out.push(.Text(k.clone()))
+        }
+        .List(out)
+    }
+}
+
+pub fn json_keys_value(input: str, path: Option<duckblood.types.Value>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    match path {
+        .None => json_keys_from_value(root, false),
+        .Some(p) => match p {
+            .List(items) => {
+                let out: Vec<duckblood.types.Value> = []
+                for i in 0..items.len() {
+                    out.push(json_keys_value(input, .Some(items[i].clone()))?)
+                }
+                .List(out)
+            },
+            .Text(ps) => {
+                let steps = match parse_path(ps) {
+                    .Some(s) => s,
+                    .None => fail duckblood.types.SqlError { message: "JSON path error near '$ps'" },
+                }
+                let wild = ps.contains("*")
+                let matched = match eval_steps(root, steps) {
+                    .Some(v) => v,
+                    .None => return duckblood.types.Value.Null,
+                }
+                json_keys_from_value(matched, wild)
+            },
+            .Int(idx) => match root {
+                .Array(items) => {
+                    if idx < 0 || idx.to_u64() >= items.len() {
+                        duckblood.types.Value.Null
+                    } else {
+                        json_keys_from_value(items[idx.to_u64()].clone(), false)
+                    }
+                },
+                _ => .List([]),
+            },
+            _ => fail duckblood.types.SqlError { message: "JSON path must be a VARCHAR or INTEGER" },
+        },
+    }
+}
+
+pub fn value_to_json(v: duckblood.types.Value) -> JsonValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Number("${i}"),
+        .UInt(u) => .Number("${u}"),
+        .Float(f) => .Number(duckblood.types.format_float(f)),
+        .Decimal(neg, hi, lo, scale) => .Number(duckblood.types.format_decimal(neg, hi, lo, scale)),
+        .HugeInt(neg, hi, lo) => .Number(duckblood.types.format_hugeint(neg, hi, lo)),
+        .UHugeInt(hi, lo) => .Number(duckblood.types.format_uhugeint(hi, lo)),
+        .Text(s) => .String(s.clone()),
+        .Date(_) => .String(v.to_sql()),
+        .Timestamp(_) => .String(v.to_sql()),
+        .TimestampTz(_) => .String(v.to_sql()),
+        .Time(_) => .String(v.to_sql()),
+        .Interval(_, _, _) => .String(v.to_sql()),
+        .List(items) => {
+            let out: Vec<JsonValue> = []
+            for i in 0..items.len() {
+                out.push(value_to_json(items[i].clone()))
+            }
+            .Array(out)
+        },
+        .Struct(fields) => {
+            let out: Vec<(str, JsonValue)> = []
+            for i in 0..fields.len() {
+                out.push((fields[i].0.clone(), value_to_json(fields[i].1.clone())))
+            }
+            .Object(out)
+        },
+        .Map(entries) => {
+            let out: Vec<(str, JsonValue)> = []
+            for i in 0..entries.len() {
+                let key = match entries[i].0 {
+                    .Text(s) => s.clone(),
+                    other => other.to_sql(),
+                }
+                out.push((key, value_to_json(entries[i].1.clone())))
+            }
+            .Object(out)
+        },
+    }
+}
+
+pub fn to_json_value(v: duckblood.types.Value) -> duckblood.types.Value {
+    .Text(serialize_json(value_to_json(v)))
+}
+
+pub fn json_object_value(args: Vec<duckblood.types.Value>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    if args.len() % 2 != 0 {
+        fail duckblood.types.SqlError { message: "json_object expects key/value pairs" }
+    }
+    let fields: Vec<(str, JsonValue)> = []
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let key = match args[i] {
+            .Text(s) => s.clone(),
+            .Null => fail duckblood.types.SqlError { message: "json_object key cannot be NULL" },
+            _ => fail duckblood.types.SqlError { message: "json_object keys must be VARCHAR" },
+        }
+        fields.push((key, value_to_json(args[i + 1].clone())))
+        i += 2
+    }
+    .Text(serialize_json(.Object(fields)))
+}
+
+pub fn json_array_value(args: Vec<duckblood.types.Value>) -> duckblood.types.Value {
+    let items: Vec<JsonValue> = []
+    for i in 0..args.len() {
+        items.push(value_to_json(args[i].clone()))
+    }
+    .Text(serialize_json(.Array(items)))
+}
+
+fn normalize_json(v: JsonValue) -> JsonValue {
+    match v {
+        .Array(items) => {
+            let out: Vec<JsonValue> = []
+            for i in 0..items.len() {
+                out.push(normalize_json(items[i].clone()))
+            }
+            .Array(out)
+        },
+        .Object(fields) => {
+            let norm: Vec<(str, JsonValue)> = []
+            for i in 0..fields.len() {
+                norm.push((fields[i].0.clone(), normalize_json(fields[i].1.clone())))
+            }
+            // Stable insertion sort by key to preserve duplicate-key relative order.
+            let j: u64 = 1
+            while j < norm.len() {
+                let key = norm[j].0.clone()
+                let val = norm[j].1.clone()
+                let mut_k = j
+                while mut_k > 0 && norm[mut_k - 1].0 > key {
+                    norm[mut_k] = (norm[mut_k - 1].0.clone(), norm[mut_k - 1].1.clone())
+                    mut_k -= 1
+                }
+                norm[mut_k] = (key, val)
+                j += 1
+            }
+            .Object(norm)
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn json_normalize_value(input: str) -> duckblood.types.Value fails { duckblood.types.SqlError } {
+    let root = parse_root(input)?
+    .Text(serialize_json(normalize_json(root)))
+}
+
+/// Result of parsing a JSON/NDJSON file into inferred columns and SQL rows.
+pub struct JsonTableData {
+    pub names: Vec<str>
+    pub types: Vec<duckblood.types.DataType>
+    pub rows: Vec<Vec<duckblood.types.Value>>
+}
+
+priv fn json_number_value(raw: str) -> duckblood.types.Value {
+    let low = duckblood.types.ascii_lower(raw.clone())
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") || low.contains("nan") || low.contains("inf") {
+        if low == "nan" || low == "-nan" {
+            return .Float(0.0 / 0.0)
+        }
+        if low == "inf" || low == "infinity" || low == "+inf" || low == "+infinity" {
+            return .Float(1.0 / 0.0)
+        }
+        if low == "-inf" || low == "-infinity" {
+            return .Float(-1.0 / 0.0)
+        }
+        let parsed: Option<f64> = try {
+            .Some(std.num.parse_f64(raw.clone())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        return match parsed {
+            .Some(f) => .Float(f),
+            .None => .Text(raw.clone()),
+        }
+    }
+    let iv: Option<i64> = try {
+        .Some(std.num.parse_i64(raw.clone())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match iv {
+        .Some(i) => .Int(i),
+        .None => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(raw.clone())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(f) => .Float(f),
+                .None => .Text(raw.clone()),
+            }
+        },
+    }
+}
+
+pub fn json_to_sql_value(v: JsonValue) -> duckblood.types.Value {
+    match v {
+        .Null => duckblood.types.Value.Null,
+        .Bool(b) => .Bool(b),
+        .Number(raw) => json_number_value(raw),
+        .String(s) => .Text(s.clone()),
+        .Array(items) => {
+            let out: Vec<duckblood.types.Value> = []
+            for i in 0..items.len() {
+                out.push(json_to_sql_value(items[i].clone()))
+            }
+            .List(out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, duckblood.types.Value)> = []
+            for i in 0..fields.len() {
+                out.push((fields[i].0.clone(), json_to_sql_value(fields[i].1.clone())))
+            }
+            .Struct(out)
+        },
+    }
+}
+
+priv fn merge_json_type(cur: Option<duckblood.types.DataType>, next: duckblood.types.DataType) -> Option<duckblood.types.DataType> {
+    match cur {
+        .None => .Some(next),
+        .Some(t) => {
+            if t == next {
+                .Some(t)
+            } else if (t == .Integer && next == .Double) || (t == .Double && next == .Integer) {
+                .Some(.Double)
+            } else {
+                .Some(.Varchar)
+            }
+        },
+    }
+}
+
+priv fn json_record_value(rec: JsonValue, name: str) -> Option<JsonValue> {
+    match rec {
+        .Object(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].0 == name {
+                    return .Some(fields[i].1.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum JsonFormat {
+    Auto
+    Array
+    NewlineDelimited
+}
+
+priv fn parse_array_records(trimmed: str) -> Vec<JsonValue> fails { duckblood.types.SqlError } {
+    let root = match parse_json(trimmed.clone()) {
+        .Some(v) => v,
+        .None => fail duckblood.types.SqlError { message: "Malformed JSON: expected top-level JSON array" },
+    }
+    match root {
+        .Array(items) => items,
+        _ => fail duckblood.types.SqlError { message: "Expected top-level JSON array" },
+    }
+}
+
+priv fn parse_ndjson_records(text: str, ignore_errors: bool) -> Vec<JsonValue> fails { duckblood.types.SqlError } {
+    let records: Vec<JsonValue> = []
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() {
+            continue
+        }
+        match parse_json(line.clone()) {
+            .Some(v) => match v {
+                .Object(_) => records.push(v),
+                _ => if ignore_errors {
+                    continue
+                } else {
+                    fail duckblood.types.SqlError { message: "read_json expects JSON objects per record" }
+                },
+            },
+            .None => if ignore_errors {
+                continue
+            } else {
+                fail duckblood.types.SqlError { message: "Malformed JSON in read_json input" }
+            },
+        }
+    }
+    records
+}
+
+pub fn json_records_with_options(text: str, format: JsonFormat, ignore_errors: bool) -> Vec<JsonValue> fails { duckblood.types.SqlError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        let empty: Vec<JsonValue> = []
+        return empty
+    }
+    match format {
+        .Array => parse_array_records(trimmed)?,
+        .NewlineDelimited => parse_ndjson_records(text, ignore_errors)?,
+        .Auto => {
+            let first = trimmed.byte(0)
+            if first == '[' {
+                parse_array_records(trimmed)?
+            } else {
+                // A single JSON object file, otherwise newline-delimited JSON objects.
+                let whole = parse_json(trimmed.clone())
+                match whole.clone() {
+                    .Some(JsonValue.Object(fields)) => {
+                        let one: Vec<JsonValue> = [.Object(fields)]
+                        return one
+                    },
+                    .Some(JsonValue.Array(items)) => return items,
+                    _ => (),
+                }
+                parse_ndjson_records(text, ignore_errors)?
+            }
+        },
+    }
+}
+
+/// Parse a JSON array, single object, or newline-delimited JSON text into inferred columns.
+pub fn read_json_rows(text: str) -> JsonTableData fails { duckblood.types.SqlError } {
+    read_json_rows_with_options(text, .Auto, [], [], false, false)?
+}
+
+/// Parse JSON text with explicit reader options: format selection, explicit `columns = {...}`
+/// schema, and `ignore_errors` skipping malformed NDJSON lines/records or cast failures.
+pub fn read_json_rows_with_options(text: str, format: JsonFormat, explicit_names: Vec<str>, explicit_types: Vec<duckblood.types.DataType>, explicit_schema: bool, ignore_errors: bool) -> JsonTableData fails { duckblood.types.SqlError } {
+    let records = json_records_with_options(text, format, ignore_errors)?
+    let names: Vec<str> = []
+    let types: Vec<duckblood.types.DataType> = []
+    if explicit_schema {
+        if explicit_names.len() != explicit_types.len() {
+            fail duckblood.types.SqlError { message: "JSON columns option has mismatched names and types" }
+        }
+        for i in 0..explicit_names.len() {
+            names.push(explicit_names[i].clone())
+            types.push(explicit_types[i])
+        }
+    } else {
+        for ri in 0..records.len() {
+            match records[ri] {
+                .Object(fields) => {
+                    for fi in 0..fields.len() {
+                        let key = fields[fi].0.clone()
+                        if !names.contains(key.clone()) {
+                            names.push(key)
+                        }
+                    }
+                },
+                _ => if ignore_errors {
+                    continue
+                } else {
+                    fail duckblood.types.SqlError { message: "read_json expects JSON objects" }
+                },
+            }
+        }
+        for ci in 0..names.len() {
+            let inferred: Option<duckblood.types.DataType> = .None
+            for ri in 0..records.len() {
+                match records[ri] {
+                    .Object(_) => {
+                        match json_record_value(records[ri], names[ci].clone()) {
+                            .Some(v) => {
+                                let sv = json_to_sql_value(v)
+                                if !sv.is_null() {
+                                    inferred = merge_json_type(inferred, sv.ty())
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            match inferred {
+                .Some(t) => types.push(t),
+                .None => types.push(.Varchar),
+            }
+        }
+    }
+    let rows: Vec<Vec<duckblood.types.Value>> = []
+    for ri in 0..records.len() {
+        match records[ri] {
+            .Object(_) => (),
+            _ => if ignore_errors {
+                continue
+            } else {
+                fail duckblood.types.SqlError { message: "read_json expects JSON objects" }
+            },
+        }
+        let rec = records[ri].clone()
+        let row: Vec<duckblood.types.Value> = []
+        let row_ok = true
+        for ci in 0..names.len() {
+            let found: Option<JsonValue> = json_record_value(rec, names[ci].clone())
+            match found {
+                .Some(v) => {
+                    let sv = json_to_sql_value(v)
+                    if sv.is_null() {
+                        row.push(duckblood.types.Value.Null)
+                    } else {
+                        let casted: Option<duckblood.types.Value> = try {
+                            .Some(duckblood.types.cast_value(sv, types[ci])?)
+                        } catch {
+                            duckblood.types.SqlError { message } => if ignore_errors {
+                                .None
+                            } else {
+                                fail duckblood.types.SqlError { message: message.clone() }
+                            },
+                        }
+                        match casted {
+                            .Some(v2) => row.push(v2),
+                            .None => {
+                                row_ok = false
+                            },
+                        }
+                    }
+                },
+                .None => row.push(duckblood.types.Value.Null),
+            }
+        }
+        if row_ok {
+            rows.push(row)
+        }
+    }
+    JsonTableData { names: names, types: types, rows: rows }
+}
+
+/// Serialize a SQL result as newline-delimited JSON objects using column names as keys.
+pub fn write_json_result(result: duckblood.types.ResultSet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let ncols = result.schema.fields.len()
+    for r in 0..result.chunk.row_count {
+        let fields: Vec<(str, JsonValue)> = []
+        for c in 0..ncols {
+            fields.push((result.schema.fields[c].name.clone(), value_to_json(result.chunk.cell(c, r))))
+        }
+        let line = serialize_json(.Object(fields))
+        for i in 0..line.len() {
+            out.push_byte(line.byte(i))
+        }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize a SQL result as a single top-level JSON array of objects (`COPY ... (FORMAT JSON, ARRAY true)`).
+pub fn write_json_array_result(result: duckblood.types.ResultSet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let ncols = result.schema.fields.len()
+    for r in 0..result.chunk.row_count {
+        if r > 0 {
+            out.push_byte(',')
+        }
+        let fields: Vec<(str, JsonValue)> = []
+        for c in 0..ncols {
+            fields.push((result.schema.fields[c].name.clone(), value_to_json(result.chunk.cell(c, r))))
+        }
+        let line = serialize_json(.Object(fields))
+        for i in 0..line.len() {
+            out.push_byte(line.byte(i))
+        }
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}

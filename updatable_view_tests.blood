@@ -1,0 +1,98 @@
+namespace duckblood.updatable_view_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "updatable simple views map INSERT UPDATE DELETE through filters" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(i INTEGER, j INTEGER); INSERT INTO t VALUES (41,1),(42,2),(43,3); CREATE VIEW v(x, y) AS SELECT i, j FROM t WHERE i < 43;")?
+    let initial = q(mut s, "SELECT x, y FROM v ORDER BY x")?
+    assert initial.rows() == 2 && row_str(initial, 0) == "41|1" && row_str(initial, 1) == "42|2"
+    let _ = exec_script(mut s, "UPDATE v SET y = 99 WHERE x = 41;")?
+    assert row_str(q(mut s, "SELECT j FROM t WHERE i = 41")?, 0) == "99"
+    let _ = exec_script(mut s, "DELETE FROM v WHERE x = 42;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM t WHERE i = 42")?, 0) == "0"
+    let _ = exec_script(mut s, "INSERT INTO v VALUES (40, 100); INSERT INTO v (y, x) VALUES (200, 39);")?
+    let base = q(mut s, "SELECT i, j FROM t ORDER BY i")?
+    assert base.rows() == 4
+    assert row_str(base, 0) == "39|200" && row_str(base, 1) == "40|100" && row_str(base, 2) == "41|99" && row_str(base, 3) == "43|3"
+    let _ = exec_script(mut s, "DELETE FROM v;")?
+    let left = q(mut s, "SELECT i, j FROM t ORDER BY i")?
+    assert left.rows() == 1 && row_str(left, 0) == "43|3"
+    let _ = exec_script(mut s, "INSERT INTO v SELECT 10, 1;")?
+    assert row_str(q(mut s, "SELECT j FROM t WHERE i = 10")?, 0) == "1"
+}
+
+test "updatable views over star temp tables and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TEMP TABLE tt(a INTEGER, b INTEGER); INSERT INTO tt VALUES (1,10),(2,20); CREATE VIEW tv AS SELECT * FROM tt;")?
+    let _ = exec_script(mut s, "UPDATE tv SET b = b + 1 WHERE a = 1; DELETE FROM tv WHERE a = 2; INSERT INTO tv VALUES (3,30);")?
+    let tr = q(mut s, "SELECT a, b FROM tv ORDER BY a")?
+    assert tr.rows() == 2 && row_str(tr, 0) == "1|11" && row_str(tr, 1) == "3|30"
+    let _ = exec_script(mut s, "CREATE TABLE bt(k INTEGER, v VARCHAR); INSERT INTO bt VALUES (1,'a'); CREATE VIEW bv AS SELECT k AS key, v AS val FROM bt;")?
+    assert row_str(q(mut s, "SELECT key, val FROM bv")?, 0) == "1|a"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/updatable_views.dbld")?
+        let loaded = duckblood.persist.load_database("/updatable_views.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "UPDATE bv SET val = 'z' WHERE key = 1; INSERT INTO bv VALUES (2, 'b');")?
+        let r = q(mut s2, "SELECT key, val FROM bv ORDER BY key")?
+        assert r.rows() == 2 && row_str(r, 0) == "1|z" && row_str(r, 1) == "2|b"
+    }
+}
+
+test "non-updatable views return explicit errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES (1,2);")?
+    let _ = exec_script(mut s, "CREATE VIEW comp AS SELECT a + 1 AS c FROM t; CREATE VIEW agg AS SELECT SUM(a) AS s FROM t; CREATE VIEW jv AS SELECT t.a FROM t JOIN t AS t2 ON t.a = t2.a; CREATE VIEW dv AS SELECT DISTINCT a FROM t; CREATE VIEW lv AS SELECT a FROM t LIMIT 1; CREATE MATERIALIZED VIEW mv AS SELECT a FROM t;")?
+    assert expect_error(mut s, "INSERT INTO comp VALUES (5)")
+    assert expect_error(mut s, "UPDATE comp SET c = 5")
+    assert expect_error(mut s, "UPDATE agg SET s = 5")
+    assert expect_error(mut s, "DELETE FROM jv")
+    assert expect_error(mut s, "DELETE FROM dv")
+    assert expect_error(mut s, "UPDATE lv SET a = 2")
+    assert expect_error(mut s, "UPDATE mv SET a = 2")
+    assert expect_error(mut s, "INSERT INTO mv VALUES (3)")
+    assert expect_error(mut s, "UPDATE comp SET missing = 1")
+    assert expect_error(mut s, "INSERT INTO comp (missing) VALUES (1)")
+    let _ = exec_script(mut s, "CREATE VIEW v AS SELECT a AS x, b AS y FROM t;")?
+    assert expect_error(mut s, "UPDATE v SET missing = 1")
+    assert expect_error(mut s, "DELETE FROM v RETURNING x")
+}

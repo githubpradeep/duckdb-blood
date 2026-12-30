@@ -1,0 +1,3500 @@
+namespace duckblood.types
+
+/// Comparison operators used by secondary-index bound scans.
+@derive(Copy, Eq)
+pub enum IndexCmp {
+    Eq
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// A single engine error. SQL surfaces one user-facing message; the engine internals all fail
+/// with this one type so callers can render errors uniformly.
+pub struct SqlError {
+    pub message: str
+}
+
+pub fn SqlError.new(message: str) -> SqlError {
+    SqlError { message: message.clone() }
+}
+
+/// Logical types of the columnar engine. DuckDB's physical types are more numerous; the
+/// teaching core keeps the four families every SQL expression resolves into.
+@derive(Copy, Eq)
+pub enum DataType {
+    Boolean
+    Integer
+    Double
+    Decimal(i64, i64)
+    HugeInt
+    UHugeInt
+    Varchar
+    UInt8
+    UInt16
+    UInt32
+    UInt64
+    Date
+    Timestamp
+    TimestampTz
+    Time
+    Interval
+    List
+    ListBoolean
+    ListInteger
+    ListDouble
+    ListVarchar
+    ListListBoolean
+    ListListInteger
+    ListListDouble
+    ListListVarchar
+    Struct
+    Map
+    Any
+}
+
+pub fn list_of(t: DataType) -> DataType {
+    match t {
+        .Boolean => .ListBoolean,
+        .Integer => .ListInteger,
+        .Double => .ListDouble,
+        .Varchar => .ListVarchar,
+        .ListBoolean => .ListListBoolean,
+        .ListInteger => .ListListInteger,
+        .ListDouble => .ListListDouble,
+        .ListVarchar => .ListListVarchar,
+        _ => .List,
+    }
+}
+
+pub fn list_element(t: DataType) -> Option<DataType> {
+    match t {
+        .ListBoolean => .Some(.Boolean),
+        .ListInteger => .Some(.Integer),
+        .ListDouble => .Some(.Double),
+        .ListVarchar => .Some(.Varchar),
+        .ListListBoolean => .Some(.ListBoolean),
+        .ListListInteger => .Some(.ListInteger),
+        .ListListDouble => .Some(.ListDouble),
+        .ListListVarchar => .Some(.ListVarchar),
+        .List => .Some(.List),
+        _ => .None,
+    }
+}
+
+pub fn is_uint_type(t: DataType) -> bool {
+    match t {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => true,
+        _ => false,
+    }
+}
+
+pub fn is_numeric_type(t: DataType) -> bool {
+    match t {
+        .Integer | .Double | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Decimal(_, _) | .HugeInt | .UHugeInt => true,
+        _ => false,
+    }
+}
+
+pub fn uint_max(t: DataType) -> u64 {
+    match t {
+        .UInt8 => 255u64,
+        .UInt16 => 65535u64,
+        .UInt32 => 4294967295u64,
+        _ => 18446744073709551615u64,
+    }
+}
+
+pub fn uint_type_name(t: DataType) -> str {
+    match t {
+        .UInt8 => "UINT8",
+        .UInt16 => "UINT16",
+        .UInt32 => "UINT32",
+        _ => "UINT64",
+    }
+}
+
+pub fn is_list_type(t: DataType) -> bool {
+    match t {
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => true,
+        _ => false,
+    }
+}
+
+pub fn is_struct_type(t: DataType) -> bool {
+    t == .Struct || t == .Any
+}
+
+pub fn is_map_type(t: DataType) -> bool {
+    t == .Map || t == .Any
+}
+
+pub fn DataType.sql_name(t: DataType) -> str {
+    match t {
+        .Boolean => "BOOLEAN",
+        .Integer => "BIGINT",
+        .Double => "DOUBLE",
+        .Decimal(precision, scale) => "DECIMAL($precision,$scale)",
+        .HugeInt => "HUGEINT",
+        .UHugeInt => "UHUGEINT",
+        .Varchar => "VARCHAR",
+        .UInt8 => "UTINYINT",
+        .UInt16 => "USMALLINT",
+        .UInt32 => "UINTEGER",
+        .UInt64 => "UBIGINT",
+        .Date => "DATE",
+        .Timestamp => "TIMESTAMP",
+        .TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        .Time => "TIME",
+        .Interval => "INTERVAL",
+        .List => "LIST",
+        .ListBoolean => "BOOLEAN[]",
+        .ListInteger => "BIGINT[]",
+        .ListDouble => "DOUBLE[]",
+        .ListVarchar => "VARCHAR[]",
+        .ListListBoolean => "BOOLEAN[][]",
+        .ListListInteger => "BIGINT[][]",
+        .ListListDouble => "DOUBLE[][]",
+        .ListListVarchar => "VARCHAR[][]",
+        .Struct => "STRUCT",
+        .Map => "MAP",
+        .Any => "ANY",
+    }
+}
+
+pub fn DataType.from_sql(name: str) -> Option<DataType> {
+    let n = duckblood.types.ascii_lower(name)
+    if n == "bool" || n == "boolean" {
+        .Some(.Boolean)
+    } else if n == "int" || n == "integer" || n == "bigint" || n == "int4" || n == "int8" || n == "smallint" || n == "tinyint" || n == "short" {
+        .Some(.Integer)
+    } else if n == "hugeint" || n == "int128" {
+        .Some(.HugeInt)
+    } else if n == "uhugeint" || n == "uint128" {
+        .Some(.UHugeInt)
+    } else if n == "double" || n == "float" || n == "real" || n == "float8" || n == "float4" {
+        .Some(.Double)
+    } else if n == "decimal" || n == "dec" || n == "numeric" {
+        .Some(.Decimal(18, 3))
+    } else if n == "varchar" || n == "text" || n == "string" || n == "char" || n == "bpchar" {
+        .Some(.Varchar)
+    } else if n == "utinyint" || n == "uint8" || n == "utinyint_t" {
+        .Some(.UInt8)
+    } else if n == "usmallint" || n == "uint16" {
+        .Some(.UInt16)
+    } else if n == "uinteger" || n == "uint" || n == "uint32" {
+        .Some(.UInt32)
+    } else if n == "ubigint" || n == "uint64" {
+        .Some(.UInt64)
+    } else if n == "date" {
+        .Some(.Date)
+    } else if n == "timestamp" || n == "datetime" {
+        .Some(.Timestamp)
+    } else if n == "timestamptz" || n == "timestamp with time zone" {
+        .Some(.TimestampTz)
+    } else if n == "time" {
+        .Some(.Time)
+    } else if n == "interval" {
+        .Some(.Interval)
+    } else if n == "list" || n == "array" {
+        .Some(.List)
+    } else if n == "struct" || n == "row" || n == "tuple" {
+        .Some(.Struct)
+    } else if n == "map" {
+        .Some(.Map)
+    } else if n == "any" {
+        .Some(.Any)
+    } else if n == "json" {
+        .Some(.Varchar)
+    } else {
+        .None
+    }
+}
+
+/// ASCII lower-casing without allocating through Unicode tables; SQL keywords and unquoted
+/// identifiers use this rule.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_name(a: str, b: str) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}
+
+/// A dynamically typed SQL scalar. Columns hold compact typed storage; `Value` is the
+/// materialized scalar used by expression evaluation and result rows.
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    UInt(u64)
+    Float(f64)
+    Decimal(bool, u64, u64, i64)
+    HugeInt(bool, u64, u64)
+    UHugeInt(u64, u64)
+    Text(str)
+    Date(i64)
+    Timestamp(i64)
+    TimestampTz(i64)
+    Time(i64)
+    Interval(i64, i64, i64)
+    List(Vec<Value>)
+    Struct(Vec<(str, Value)>)
+    Map(Vec<(Value, Value)>)
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+pub fn Value.to_sql(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "${i}",
+        .UInt(u) => "${u}",
+        .Float(f) => duckblood.types.format_float(f),
+        .Decimal(neg, hi, lo, scale) => format_decimal(neg, hi, lo, scale),
+        .HugeInt(neg, hi, lo) => format_hugeint(neg, hi, lo),
+        .UHugeInt(hi, lo) => format_uhugeint(hi, lo),
+        .Text(s) => s.clone(),
+        .Date(d) => format_date_days(d),
+        .Timestamp(us) => format_timestamp_us(us),
+        .TimestampTz(us) => format_timestamptz_us(us),
+        .Time(us) => format_time_us(us),
+        .Interval(months, days, micros) => format_interval(months, days, micros),
+        .List(vals) => {
+            let out = "["
+            for i in 0..vals.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(vals[i].to_sql())
+            }
+            out.push("]")
+            out
+        },
+        .Struct(fields) => {
+            let out = "{"
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push("'")
+                out.push(fields[i].0.clone())
+                out.push("': ")
+                out.push(fields[i].1.to_sql())
+            }
+            out.push("}")
+            out
+        },
+        .Map(entries) => {
+            let out = "{"
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(entries[i].0.to_sql())
+                out.push("=")
+                out.push(entries[i].1.to_sql())
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// DuckDB prints whole doubles without a trailing `.0` and normalizes negative zero.
+pub fn format_float(f: f64) -> str {
+    if f == 0.0 {
+        return "0.0"
+    }
+    let s = std.text.show(f)
+    let low = ascii_lower(s)
+    if s.contains(".") || s.contains("e") || s.contains("E") || low.contains("nan") || low.contains("inf") {
+        s
+    } else {
+        let t = s.clone()
+        t.push(".0")
+        t
+    }
+}
+
+pub fn Value.ty(v: Value) -> DataType {
+    match v {
+        .Null => .Varchar,
+        .Bool(_) => .Boolean,
+        .Int(_) => .Integer,
+        .UInt(_) => .UInt64,
+        .Float(_) => .Double,
+        .Decimal(_, _, _, scale) => .Decimal(38, scale),
+        .HugeInt(_, _, _) => .HugeInt,
+        .UHugeInt(_, _) => .UHugeInt,
+        .Text(_) => .Varchar,
+        .Date(_) => .Date,
+        .Timestamp(_) => .Timestamp,
+        .TimestampTz(_) => .TimestampTz,
+        .Time(_) => .Time,
+        .Interval(_, _, _) => .Interval,
+        .List(_) => .List,
+        .Struct(_) => .Struct,
+        .Map(_) => .Map,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> bool fails { SqlError } {
+    match v {
+        .Bool(b) => b,
+        .Null => false,
+        _ => fail SqlError { message: "expected a boolean value" },
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> i64 fails { SqlError } {
+    match v {
+        .Int(i) => i,
+        .UInt(u) => if u <= 9223372036854775807u64 { u.to_i64() } else { fail SqlError { message: "UBIGINT value out of BIGINT range" } },
+        .Float(f) => f.to_i64(),
+        .Decimal(neg, hi, lo, scale) => decimal_to_i64(neg, hi, lo, scale)?,
+        .HugeInt(neg, hi, lo) => hugeint_to_i64(neg, hi, lo)?,
+        .UHugeInt(hi, lo) => uhugeint_to_i64(hi, lo)?,
+        .Text(s) => std.num.parse_i64(s.trim()) catch { _ => fail SqlError { message: "cannot cast text to BIGINT" } },
+        .Bool(b) => if b { 1 } else { 0 },
+        .Date(_) => fail SqlError { message: "cannot cast DATE to BIGINT" },
+        .Timestamp(_) => fail SqlError { message: "cannot cast TIMESTAMP to BIGINT" },
+        .TimestampTz(_) => fail SqlError { message: "cannot cast TIMESTAMPTZ to BIGINT" },
+        .Time(_) => fail SqlError { message: "cannot cast TIME to BIGINT" },
+        .Interval(_, _, _) => fail SqlError { message: "cannot cast INTERVAL to BIGINT" },
+        .List(_) => fail SqlError { message: "cannot cast LIST to BIGINT" },
+        .Struct(_) => fail SqlError { message: "cannot cast STRUCT to BIGINT" },
+        .Map(_) => fail SqlError { message: "cannot cast MAP to BIGINT" },
+        .Null => 0,
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> f64 fails { SqlError } {
+    match v {
+        .Float(f) => f,
+        .Int(i) => i.to_f64(),
+        .UInt(u) => u.to_f64(),
+        .Decimal(neg, hi, lo, scale) => decimal_to_f64(neg, hi, lo, scale)?,
+        .HugeInt(neg, hi, lo) => hugeint_to_f64(neg, hi, lo)?,
+        .UHugeInt(hi, lo) => uhugeint_to_f64(hi, lo)?,
+        .Text(s) => std.num.parse_f64(s.trim()) catch { _ => fail SqlError { message: "cannot cast text to DOUBLE" } },
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Date(_) => fail SqlError { message: "cannot cast DATE to DOUBLE" },
+        .Timestamp(_) => fail SqlError { message: "cannot cast TIMESTAMP to DOUBLE" },
+        .TimestampTz(_) => fail SqlError { message: "cannot cast TIMESTAMPTZ to DOUBLE" },
+        .Time(_) => fail SqlError { message: "cannot cast TIME to DOUBLE" },
+        .Interval(_, _, _) => fail SqlError { message: "cannot cast INTERVAL to DOUBLE" },
+        .List(_) => fail SqlError { message: "cannot cast LIST to DOUBLE" },
+        .Struct(_) => fail SqlError { message: "cannot cast STRUCT to DOUBLE" },
+        .Map(_) => fail SqlError { message: "cannot cast MAP to DOUBLE" },
+        .Null => 0.0,
+    }
+}
+
+/// SQL three-valued truth: a non-boolean scalar is an error, NULL is unknown.
+pub fn Value.truth(v: Value) -> Option<bool> fails { SqlError } {
+    match v {
+        .Null => .None,
+        .Bool(b) => .Some(b),
+        _ => fail SqlError { message: "argument of boolean operator must be boolean" },
+    }
+}
+
+/// Total ordering across non-NULL values, used by ORDER BY, MIN/MAX and comparisons.
+/// Numeric families coerce to DOUBLE when mixed; other cross-family mixes are ordered by type.
+fn compare_struct_values(a: Vec<(str, Value)>, b: Vec<(str, Value)>) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let nc = compare_values(.Text(a[i].0.clone()), .Text(b[i].0.clone()))
+        if nc != .Equal {
+            return nc
+        }
+        let c = compare_values(a[i].1.clone(), b[i].1.clone())
+        if c != .Equal {
+            return c
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn compare_map_values(a: Vec<(Value, Value)>, b: Vec<(Value, Value)>) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let kc = compare_values(a[i].0.clone(), b[i].0.clone())
+        if kc != .Equal {
+            return kc
+        }
+        let vc = compare_values(a[i].1.clone(), b[i].1.clone())
+        if vc != .Equal {
+            return vc
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn compare_list_values(a: Vec<Value>, b: Vec<Value>) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let c = compare_values(a[i].clone(), b[i].clone())
+        if c != .Equal {
+            return c
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn compare_values(a: Value, b: Value) -> Ordering {
+    match (a, b) {
+        (.HugeInt(an, ah, al), .HugeInt(bn, bh, bl)) => hugeint_compare(an, ah, al, bn, bh, bl),
+        (.HugeInt(an, ah, al), .UHugeInt(bh, bl)) => {
+            if an { .Less } else { uhugeint_compare(ah, al, bh, bl) }
+        },
+        (.UHugeInt(ah, al), .HugeInt(bn, bh, bl)) => {
+            if bn { .Greater } else { uhugeint_compare(ah, al, bh, bl) }
+        },
+        (.HugeInt(an, ah, al), .Int(i)) => hugeint_compare_int(an, ah, al, i),
+        (.Int(i), .HugeInt(bn, bh, bl)) => compare_reverse(hugeint_compare_int(bn, bh, bl, i)),
+        (.HugeInt(an, ah, al), .UInt(u)) => {
+            let h = hugeint_compare(an, ah, al, false, 0u64, u)
+            if an { .Less } else { h }
+        },
+        (.UInt(u), .HugeInt(bn, bh, bl)) => compare_reverse(if bn { .Less } else { hugeint_compare(false, 0u64, u, bn, bh, bl) }),
+        (.HugeInt(an, ah, al), .Float(f)) => compare_f64(hugeint_to_f64(an, ah, al) ?? 0.0, f),
+        (.Float(f), .HugeInt(bn, bh, bl)) => compare_f64(f, hugeint_to_f64(bn, bh, bl) ?? 0.0),
+        (.UHugeInt(ah, al), .UHugeInt(bh, bl)) => uhugeint_compare(ah, al, bh, bl),
+        (.UHugeInt(ah, al), .Int(i)) => if i < 0i64 { .Greater } else { uhugeint_compare(ah, al, 0u64, i.to_u64()) },
+        (.Int(i), .UHugeInt(bh, bl)) => if i < 0i64 { .Less } else { uhugeint_compare(0u64, i.to_u64(), bh, bl) },
+        (.UHugeInt(ah, al), .UInt(u)) => uhugeint_compare(ah, al, 0u64, u),
+        (.UInt(u), .UHugeInt(bh, bl)) => uhugeint_compare(0u64, u, bh, bl),
+        (.UHugeInt(ah, al), .Float(f)) => compare_f64(uhugeint_to_f64(ah, al) ?? 0.0, f),
+        (.Float(f), .UHugeInt(bh, bl)) => compare_f64(f, uhugeint_to_f64(bh, bl) ?? 0.0),
+        (.HugeInt(_, _, _), .Null) | (.UHugeInt(_, _), .Null) => .Greater,
+        (.Null, .HugeInt(_, _, _)) | (.Null, .UHugeInt(_, _)) => .Less,
+        (.HugeInt(_, _, _), _) => .Less,
+        (_, .HugeInt(_, _, _)) => .Greater,
+        (.UHugeInt(_, _), _) => .Less,
+        (_, .UHugeInt(_, _)) => .Greater,
+        (.Decimal(an, ah, al, as), .Decimal(bn, bh, bl, bs)) => decimal_compare_values(an, ah, al, as, bn, bh, bl, bs),
+        (.Decimal(an, ah, al, as), .Int(i)) => decimal_compare_values(an, ah, al, as, i < 0i64, if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if i < 0i64 { (0i64 - i).to_u64() } else { i.to_u64() }, 0u64, 0i64),
+        (.Int(i), .Decimal(bn, bh, bl, bs)) => decimal_compare_values(i < 0i64, if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if i < 0i64 { (0i64 - i).to_u64() } else { i.to_u64() }, 0u64, 0i64, bn, bh, bl, bs),
+        (.Decimal(an, ah, al, as), .UInt(u)) => decimal_compare_values(an, ah, al, as, false, 0u64, u, 0i64),
+        (.UInt(u), .Decimal(bn, bh, bl, bs)) => decimal_compare_values(false, 0u64, u, 0i64, bn, bh, bl, bs),
+        (.Decimal(an, ah, al, as), .Float(f)) => compare_f64(decimal_to_f64(an, ah, al, as) ?? 0.0, f),
+        (.Float(f), .Decimal(bn, bh, bl, bs)) => compare_f64(f, decimal_to_f64(bn, bh, bl, bs) ?? 0.0),
+        (.Decimal(_, _, _, _), .Null) => .Greater,
+        (.Null, .Decimal(_, _, _, _)) => .Less,
+        (.Decimal(_, _, _, _), .Text(s)) => decimal_compare_text(true, s),
+        (.Text(s), .Decimal(_, _, _, _)) => decimal_compare_text(false, s),
+        (.Decimal(_, _, _, _), _) => .Less,
+        (_, .Decimal(_, _, _, _)) => .Greater,
+        (.Struct(x), .Struct(y)) => compare_struct_values(x, y),
+        (.Map(x), .Map(y)) => compare_map_values(x, y),
+        (.Struct(_), .Null) => .Greater,
+        (.Null, .Struct(_)) => .Less,
+        (.Struct(_), _) => .Greater,
+        (_, .Struct(_)) => .Less,
+        (.Map(_), .Null) => .Greater,
+        (.Null, .Map(_)) => .Less,
+        (.Map(_), _) => .Greater,
+        (_, .Map(_)) => .Less,
+        (.List(x), .List(y)) => compare_list_values(x, y),
+        (.List(_), .Null) => .Greater,
+        (.Null, .List(_)) => .Less,
+        (.List(_), _) => .Greater,
+        (_, .List(_)) => .Less,
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Float(x), .Float(y)) => compare_f64(x, y),
+        (.Int(x), .Float(y)) => compare_f64(x.to_f64(), y),
+        (.Float(x), .Int(y)) => compare_f64(x, y.to_f64()),
+        (.Date(x), .Date(y)) => x.cmp(y),
+        (.Timestamp(x), .Timestamp(y)) => x.cmp(y),
+        (.TimestampTz(x), .TimestampTz(y)) => x.cmp(y),
+        (.TimestampTz(x), .Timestamp(y)) => x.cmp(y),
+        (.Timestamp(x), .TimestampTz(y)) => x.cmp(y),
+        (.Date(x), .TimestampTz(y)) => (x * 86400000000i64).cmp(y),
+        (.TimestampTz(x), .Date(y)) => x.cmp(y * 86400000000i64),
+        (.TimestampTz(_), .Null) => .Greater,
+        (.Null, .TimestampTz(_)) => .Less,
+        (.TimestampTz(_), _) => .Less,
+        (_, .TimestampTz(_)) => .Greater,
+        (.Date(x), .Timestamp(y)) => (x * 86400000000i64).cmp(y),
+        (.Timestamp(x), .Date(y)) => x.cmp(y * 86400000000i64),
+        (.Interval(am, ad, au), .Interval(bm, bd, bu)) => interval_compare_values(am, ad, au, bm, bd, bu),
+        (.Interval(_, _, _), .Null) => .Greater,
+        (.Null, .Interval(_, _, _)) => .Less,
+        (.Interval(_, _, _), _) => .Less,
+        (_, .Interval(_, _, _)) => .Greater,
+        (.Time(x), .Time(y)) => x.cmp(y),
+        (.Time(x), .Text(s)) => {
+            let parsed: Option<i64> = try { .Some(parse_time_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(y) => x.cmp(y),
+                .None => .Less,
+            }
+        },
+        (.Text(s), .Time(y)) => {
+            let parsed: Option<i64> = try { .Some(parse_time_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(x) => x.cmp(y),
+                .None => .Greater,
+            }
+        },
+        (.Time(_), .Null) => .Greater,
+        (.Null, .Time(_)) => .Less,
+        (.Time(_), _) => .Greater,
+        (_, .Time(_)) => .Less,
+        (.Date(x), .Text(s)) => {
+            let parsed: Option<i64> = try { .Some(parse_date_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(y) => x.cmp(y),
+                .None => .Less,
+            }
+        },
+        (.Text(s), .Date(y)) => {
+            let parsed: Option<i64> = try { .Some(parse_date_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(x) => x.cmp(y),
+                .None => .Greater,
+            }
+        },
+        (.Timestamp(x), .Text(s)) => {
+            let parsed: Option<i64> = try { .Some(parse_timestamp_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(y) => x.cmp(y),
+                .None => .Less,
+            }
+        },
+        (.Text(s), .Timestamp(y)) => {
+            let parsed: Option<i64> = try { .Some(parse_timestamp_text(s)?) } catch { SqlError { .. } => .None }
+            match parsed {
+                .Some(x) => x.cmp(y),
+                .None => .Greater,
+            }
+        },
+        (.Date(_), .Null) => .Greater,
+        (.Null, .Date(_)) => .Less,
+        (.Timestamp(_), .Null) => .Greater,
+        (.Null, .Timestamp(_)) => .Less,
+        (.Date(_), _) => .Less,
+        (_, .Date(_)) => .Greater,
+        (.Timestamp(_), _) => .Less,
+        (_, .Timestamp(_)) => .Greater,
+        (.UInt(x), .UInt(y)) => x.cmp(y),
+        (.UInt(x), .Int(y)) => if y < 0i64 { .Greater } else { x.cmp(y.to_u64()) },
+        (.Int(x), .UInt(y)) => if x < 0i64 { .Less } else { x.to_u64().cmp(y) },
+        (.UInt(x), .Float(y)) => compare_f64(x.to_f64(), y),
+        (.Float(x), .UInt(y)) => compare_f64(x, y.to_f64()),
+        (.UInt(_), .Null) => .Greater,
+        (.Null, .UInt(_)) => .Less,
+        (.UInt(_), _) => .Less,
+        (_, .UInt(_)) => .Greater,
+        (.Bool(x), .Bool(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => x.cmp(y),
+        (.Bool(_), _) => .Less,
+        (_, .Bool(_)) => .Greater,
+        (.Int(_), .Text(_)) => .Less,
+        (_, .Int(_)) => .Greater,
+        (.Float(_), .Text(_)) => .Less,
+        (_, .Float(_)) => .Greater,
+        (.Text(_), _) => .Greater,
+        (.Null, .Null) => .Equal,
+        (.Null, _) => .Less,
+        (_, .Null) => .Greater,
+    }
+}
+
+pub fn compare_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Structural equality for SQL values where NULL equals NULL. Used for grouping.
+pub fn value_identical(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Decimal(an, ah, al, as), .Decimal(bn, bh, bl, bs)) => decimal_compare_values(an, ah, al, as, bn, bh, bl, bs) == .Equal,
+        (.HugeInt(an, ah, al), .HugeInt(bn, bh, bl)) => hugeint_compare(an, ah, al, bn, bh, bl) == .Equal,
+        (.UHugeInt(ah, al), .UHugeInt(bh, bl)) => uhugeint_compare(ah, al, bh, bl) == .Equal,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Date(x), .Date(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.TimestampTz(x), .TimestampTz(y)) => x == y,
+        (.Time(x), .Time(y)) => x == y,
+        (.Interval(am, ad, au), .Interval(bm, bd, bu)) => interval_compare_values(am, ad, au, bm, bd, bu) == .Equal,
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() {
+                false
+            } else {
+                let same = true
+                for i in 0..x.len() {
+                    if !value_identical(x[i].clone(), y[i].clone()) {
+                        same = false
+                    }
+                }
+                same
+            }
+        },
+        (.Struct(x), .Struct(y)) => {
+            if x.len() != y.len() {
+                false
+            } else {
+                let same = true
+                for i in 0..x.len() {
+                    if !eq_name(x[i].0.clone(), y[i].0.clone()) || !value_identical(x[i].1.clone(), y[i].1.clone()) {
+                        same = false
+                    }
+                }
+                same
+            }
+        },
+        (.Map(x), .Map(y)) => {
+            if x.len() != y.len() {
+                false
+            } else {
+                let same = true
+                for i in 0..x.len() {
+                    if !value_identical(x[i].0.clone(), y[i].0.clone()) || !value_identical(x[i].1.clone(), y[i].1.clone()) {
+                        same = false
+                    }
+                }
+                same
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Look up a struct field by case-insensitive name.
+pub fn struct_field(fields: Vec<(str, Value)>, name: str) -> Option<Value> {
+    for i in 0..fields.len() {
+        if eq_name(fields[i].0.clone(), name) {
+            return .Some(fields[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a map value by SQL equality of key (NULL keys never match).
+pub fn map_lookup(entries: Vec<(Value, Value)>, key: Value) -> Option<Value> {
+    if key.is_null() {
+        return .None
+    }
+    for i in 0..entries.len() {
+        if !entries[i].0.is_null() && compare_values(entries[i].0, key) == .Equal {
+            return .Some(entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// DuckDB CAST: target-directed conversion, NULL passes through unchanged.
+pub fn cast_value(v: Value, target: DataType) -> Value fails { SqlError } {
+    if v.is_null() {
+        return .Null
+    }
+    match target {
+        .Boolean => match v {
+            .Bool(b) => .Bool(b),
+            .Int(i) => .Bool(i != 0),
+            .UInt(u) => .Bool(u != 0u64),
+            .Float(f) => .Bool(f != 0.0),
+            .Decimal(neg, hi, lo, scale) => .Bool(hi != 0u64 || lo != 0u64),
+            .HugeInt(_, hi, lo) => .Bool(hi != 0u64 || lo != 0u64),
+            .UHugeInt(hi, lo) => .Bool(hi != 0u64 || lo != 0u64),
+            .Text(s) => {
+                let t = ascii_lower(s.trim())
+                if t == "true" || t == "t" || t == "1" {
+                    .Bool(true)
+                } else if t == "false" || t == "f" || t == "0" {
+                    .Bool(false)
+                } else {
+                    fail SqlError { message: "Could not convert string '$s' to BOOL" }
+                }
+            },
+            .Date(_) => fail SqlError { message: "Unimplemented type for cast (DATE -> BOOLEAN)" },
+            .Timestamp(_) => fail SqlError { message: "Unimplemented type for cast (TIMESTAMP -> BOOLEAN)" },
+            .TimestampTz(_) => fail SqlError { message: "Unimplemented type for cast (TIMESTAMPTZ -> BOOLEAN)" },
+            .Time(_) => fail SqlError { message: "Unimplemented type for cast (TIME -> BOOLEAN)" },
+            .Interval(_, _, _) => fail SqlError { message: "Unimplemented type for cast (INTERVAL -> BOOLEAN)" },
+            .List(_) => fail SqlError { message: "cannot cast LIST to BOOLEAN" },
+            .Struct(_) => fail SqlError { message: "cannot cast STRUCT to BOOLEAN" },
+            .Map(_) => fail SqlError { message: "cannot cast MAP to BOOLEAN" },
+            .Null => .Null,
+        },
+        .Integer => .Int(v.as_i64()?),
+        .Double => .Float(v.as_f64()?),
+        .Varchar => .Text(v.to_sql()),
+        .Decimal(precision, scale) => cast_to_decimal(v, precision, scale)?,
+        .HugeInt => cast_to_hugeint(v)?,
+        .UHugeInt => cast_to_uhugeint(v)?,
+        .UInt8 => .UInt(cast_to_uint(v, 255u64, "UTINYINT")?),
+        .UInt16 => .UInt(cast_to_uint(v, 65535u64, "USMALLINT")?),
+        .UInt32 => .UInt(cast_to_uint(v, 4294967295u64, "UINTEGER")?),
+        .UInt64 => .UInt(cast_to_uint(v, 18446744073709551615u64, "UBIGINT")?),
+        .Interval => match v {
+            .Interval(months, days, micros) => .Interval(months, days, micros),
+            .Text(s) => {
+                let parsed = parse_interval_text(s)?
+                .Interval(parsed.0, parsed.1, parsed.2)
+            },
+            _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to INTERVAL" },
+        },
+        .Date => match v {
+            .Date(d) => .Date(d),
+            .Timestamp(us) => .Date(floor_div_i64(us, 86400000000i64)),
+            .TimestampTz(_) => fail SqlError { message: "cannot cast TIMESTAMPTZ to DATE without an explicit time zone" },
+            .Text(s) => .Date(parse_date_text(s)?),
+            _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to DATE" },
+        },
+        .Timestamp => match v {
+            .Timestamp(us) => .Timestamp(us),
+            .Date(d) => .Timestamp(date_days_to_timestamp_us(d)?),
+            .Text(s) => .Timestamp(parse_timestamp_text(s)?),
+            _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to TIMESTAMP" },
+        },
+        .TimestampTz => match v {
+            .TimestampTz(us) => .TimestampTz(us),
+            .Timestamp(us) => .TimestampTz(us),
+            .Date(d) => .TimestampTz(date_days_to_timestamp_us(d)?),
+            .Text(s) => .TimestampTz(parse_timestamptz_text(s)?),
+            _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to TIMESTAMPTZ" },
+        },
+        .Time => match v {
+            .Time(us) => .Time(us),
+            .Timestamp(us) => .Time(floor_mod_i64(us, 86400000000i64)),
+            .TimestampTz(_) => fail SqlError { message: "cannot cast TIMESTAMPTZ to TIME without an explicit time zone" },
+            .Date(_) => .Time(0i64),
+            .Text(s) => .Time(parse_time_text(s)?),
+            _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to TIME" },
+        },
+        .List => match v {
+            .List(vals) => .List(vals.clone()),
+            _ => fail SqlError { message: "cannot cast value to LIST" },
+        },
+        .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => {
+            let elem_ty: DataType = match target {
+                .ListBoolean => .Boolean,
+                .ListInteger => .Integer,
+                .ListDouble => .Double,
+                .ListVarchar => .Varchar,
+                .ListListBoolean => .ListBoolean,
+                .ListListInteger => .ListInteger,
+                .ListListDouble => .ListDouble,
+                _ => .ListVarchar,
+            }
+            match v {
+                .List(vals) => {
+                    let out: Vec<Value> = []
+                    for i in 0..vals.len() {
+                        out.push(cast_value(vals[i].clone(), elem_ty)?)
+                    }
+                    .List(out)
+                },
+                _ => fail SqlError { message: "cannot cast value to ${target.sql_name()}" },
+            }
+        },
+        .Struct => match v {
+            .Struct(fields) => .Struct(fields.clone()),
+            _ => fail SqlError { message: "cannot cast value to STRUCT" },
+        },
+        .Map => match v {
+            .Map(entries) => .Map(entries.clone()),
+            _ => fail SqlError { message: "cannot cast value to MAP" },
+        },
+        .Any => v,
+    }
+}
+
+/// A named column in an operator's output schema. `table` is the relation alias used for
+/// qualified name resolution (`t.col`).
+pub struct Field {
+    pub name: str,
+    pub table: str,
+    pub ty: DataType,
+}
+
+pub struct Schema {
+    pub fields: Vec<Field>
+}
+
+pub fn Schema.empty() -> Schema {
+    Schema { fields: [] }
+}
+
+pub fn Schema.len(s: Schema) -> u64 {
+    s.fields.len()
+}
+
+priv fn Schema.push(mut s: Schema, f: Field) {
+    s.fields.push(f.clone())
+}
+
+pub fn Schema.clone_schema(s: Schema) -> Schema {
+    let out = Schema.empty()
+    for f in s.fields {
+        out.fields.push(f.clone())
+    }
+    out
+}
+
+/// Resolve `table.name` or an unqualified `name`. Ambiguous unqualified names fail, matching SQL.
+pub fn Schema.resolve(s: Schema, table: str, name: str) -> Option<u64> fails { SqlError } {
+    let found: Option<u64> = .None
+    let matches: u64 = 0
+    for i in 0..s.fields.len() {
+        let f = s.fields[i]
+        let table_ok = table.is_empty() || eq_name(f.table, table)
+        if table_ok && eq_name(f.name, name) {
+            if found is .Some(_) {
+                matches += 1
+            } else {
+                found = .Some(i)
+            }
+        }
+    }
+    if matches > 0 {
+        fail SqlError { message: "ambiguous column reference '$name'" }
+    }
+    found
+}
+
+/// A contiguous typed column with a parallel validity vector (`nulls[i] == true` means NULL).
+/// Keeping one typed backing array per column is the core of the columnar storage layout.
+pub struct Column {
+    pub ty: DataType,
+    pub nulls: Vec<bool>,
+    pub bools: Vec<bool>,
+    pub ints: Vec<i64>,
+    pub uints: Vec<u64>,
+    pub floats: Vec<f64>,
+    pub texts: Vec<str>,
+    pub lists: Vec<Vec<Value>>,
+    pub objects: Vec<Value>,
+}
+
+pub fn Column.new(ty: DataType) -> Column {
+    let nulls: Vec<bool> = []
+    let bools: Vec<bool> = []
+    let ints: Vec<i64> = []
+    let uints: Vec<u64> = []
+    let floats: Vec<f64> = []
+    let texts: Vec<str> = []
+    let lists: Vec<Vec<Value>> = []
+    let objects: Vec<Value> = []
+    Column { ty: ty, nulls: nulls, bools: bools, ints: ints, uints: uints, floats: floats, texts: texts, lists: lists, objects: objects }
+}
+
+pub fn Column.with_capacity(ty: DataType, cap: u64) -> Column {
+    let nulls = Vec.with_capacity<bool>(cap)
+    let bools = Vec.with_capacity<bool>(cap)
+    let ints = Vec.with_capacity<i64>(cap)
+    let uints = Vec.with_capacity<u64>(cap)
+    let floats = Vec.with_capacity<f64>(cap)
+    let texts = Vec.with_capacity<str>(cap)
+    let lists = Vec.with_capacity<Vec<Value>>(cap)
+    let objects = Vec.with_capacity<Value>(cap)
+    Column { ty: ty, nulls: nulls, bools: bools, ints: ints, uints: uints, floats: floats, texts: texts, lists: lists, objects: objects }
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    c.nulls.len()
+}
+
+pub fn Column.push(mut c: Column, v: Value) {
+    if c.ty == .Any {
+        c.nulls.push(v.is_null())
+        c.objects.push(v.clone())
+        return
+    }
+    match v {
+        .Null => {
+            c.nulls.push(true)
+            match c.ty {
+                .Boolean => c.bools.push(false),
+                .Integer => c.ints.push(0),
+                .UInt8 | .UInt16 | .UInt32 | .UInt64 => c.uints.push(0u64),
+                .Double => c.floats.push(0.0),
+                .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval | .Struct | .Map | .Any => c.objects.push(.Null),
+                .Varchar => c.texts.push(""),
+                .Date | .Timestamp | .TimestampTz | .Time => c.ints.push(0),
+                .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => c.lists.push([]),
+            }
+        },
+        .Bool(b) => {
+            c.nulls.push(false)
+            c.bools.push(b)
+        },
+        .Int(i) => {
+            c.nulls.push(false)
+            c.ints.push(i)
+        },
+        .UInt(u) => {
+            c.nulls.push(false)
+            c.uints.push(u)
+        },
+        .Float(f) => {
+            c.nulls.push(false)
+            c.floats.push(f)
+        },
+        .Decimal(neg, hi, lo, scale) => {
+            c.nulls.push(false)
+            c.objects.push(.Decimal(neg, hi, lo, scale))
+        },
+        .HugeInt(neg, hi, lo) => {
+            c.nulls.push(false)
+            c.objects.push(.HugeInt(neg, hi, lo))
+        },
+        .UHugeInt(hi, lo) => {
+            c.nulls.push(false)
+            c.objects.push(.UHugeInt(hi, lo))
+        },
+        .Text(s) => {
+            c.nulls.push(false)
+            c.texts.push(s.clone())
+        },
+        .Date(d) => {
+            c.nulls.push(false)
+            c.ints.push(d)
+        },
+        .Timestamp(us) => {
+            c.nulls.push(false)
+            c.ints.push(us)
+        },
+        .TimestampTz(us) => {
+            c.nulls.push(false)
+            c.ints.push(us)
+        },
+        .Time(us) => {
+            c.nulls.push(false)
+            c.ints.push(us)
+        },
+        .Interval(months, days, micros) => {
+            c.nulls.push(false)
+            c.objects.push(.Interval(months, days, micros))
+        },
+        .List(vals) => {
+            c.nulls.push(false)
+            c.lists.push(vals.clone())
+        },
+        .Struct(fields) => {
+            c.nulls.push(false)
+            c.objects.push(.Struct(fields.clone()))
+        },
+        .Map(entries) => {
+            c.nulls.push(false)
+            c.objects.push(.Map(entries.clone()))
+        },
+    }
+}
+
+/// Read a column cell as a materialized scalar (text is cloned).
+pub fn Column.get(c: Column, row: u64) -> Value {
+    if c.nulls[row] {
+        return .Null
+    }
+    match c.ty {
+        .Boolean => .Bool(c.bools[row]),
+        .Integer => .Int(c.ints[row]),
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => .UInt(c.uints[row]),
+        .Double => .Float(c.floats[row]),
+        .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval | .Struct | .Map | .Any => c.objects[row].clone(),
+        .Varchar => .Text(c.texts[row].clone()),
+        .Date => .Date(c.ints[row]),
+        .Timestamp => .Timestamp(c.ints[row]),
+        .TimestampTz => .TimestampTz(c.ints[row]),
+        .Time => .Time(c.ints[row]),
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => .List(c.lists[row].clone()),
+    }
+}
+
+/// Push a value, casting it to the column's declared type first. This is the write path for
+/// INSERT/UPDATE and guarantees every column stays homogeneous.
+pub fn Column.push_cast(mut c: Column, v: Value) -> bool fails { SqlError } {
+    let cv: Value = if v.is_null() { Value.Null } else { cast_value(v, c.ty)? }
+    c.push(cv)
+    true
+}
+
+/// A batch of rows in columnar form. Operators pass chunks; scans emit one chunk per row group.
+pub struct DataChunk {
+    pub columns: Vec<Column>,
+    pub row_count: u64,
+}
+
+pub fn DataChunk.new(schema: Schema) -> DataChunk {
+    let cols: Vec<Column> = []
+    for f in schema.fields {
+        cols.push(Column.new(f.ty))
+    }
+    DataChunk { columns: cols, row_count: 0 }
+}
+
+pub fn DataChunk.with_capacity(schema: Schema, cap: u64) -> DataChunk {
+    let cols: Vec<Column> = []
+    for f in schema.fields {
+        cols.push(Column.with_capacity(f.ty, cap))
+    }
+    DataChunk { columns: cols, row_count: 0 }
+}
+
+pub fn DataChunk.push_row(mut chunk: DataChunk, row: Vec<Value>) fails { SqlError } {
+    if row.len() != chunk.columns.len() {
+        fail SqlError { message: "internal: row width does not match chunk schema" }
+    }
+    for i in 0..chunk.columns.len() {
+        let _ = chunk.columns[i].push_cast(row[i].clone())?
+    }
+    chunk.row_count += 1
+}
+
+pub fn DataChunk.cell(c: DataChunk, col: u64, row: u64) -> Value {
+    c.columns[col].get(row)
+}
+
+pub fn DataChunk.clone_chunk(c: DataChunk) -> DataChunk {
+    let cols: Vec<Column> = []
+    for col in c.columns {
+        cols.push(col.clone())
+    }
+    DataChunk { columns: cols, row_count: c.row_count }
+}
+
+/// A materialized inline table (CSV/Parquet table-function scan) stored in a plan node.
+pub struct InlineTable {
+    pub names: Vec<str>
+    pub types: Vec<DataType>
+    pub rows: Vec<Vec<Value>>
+}
+
+/// One materialized query result: schema plus columnar data, ready for rendering or for
+/// further operators.
+pub struct ResultSet {
+    pub schema: Schema,
+    pub chunk: DataChunk,
+}
+
+pub fn ResultSet.empty(schema: Schema) -> ResultSet {
+    ResultSet { schema: schema.clone(), chunk: DataChunk.new(schema.clone()) }
+}
+
+pub fn ResultSet.rows(r: ResultSet) -> u64 {
+    r.chunk.row_count
+}
+
+pub fn ResultSet.cell(r: ResultSet, col: u64, row: u64) -> Value {
+    r.chunk.cell(col, row)
+}
+
+/// Render a result as a DuckDB-style box table.
+pub fn format_result(r: ResultSet) -> str {
+    let ncols = r.schema.fields.len()
+    let nrows = r.rows()
+    if ncols == 0 {
+        return ""
+    }
+    let widths = Vec.with_capacity<u64>(ncols)
+    for c in 0..ncols {
+        let w = r.schema.fields[c].name.len()
+        for row in 0..nrows {
+            let cell = r.cell(c, row).to_sql()
+            if cell.len() > w {
+                w = cell.len()
+            }
+        }
+        widths.push(w)
+    }
+    let out = ""
+    out.push("┌")
+    for c in 0..ncols {
+        for _ in 0..widths[c] + 2 {
+            out.push("─")
+        }
+        if c + 1 < ncols { out.push("┬") } else { out.push("┐") }
+    }
+    out.push("\n│")
+    for c in 0..ncols {
+        let name = r.schema.fields[c].name.clone()
+        out.push(" ")
+        out.push(name)
+        for _ in name.len()..widths[c] {
+            out.push(" ")
+        }
+        out.push(" │")
+    }
+    out.push("\n├")
+    for c in 0..ncols {
+        for _ in 0..widths[c] + 2 {
+            out.push("─")
+        }
+        if c + 1 < ncols { out.push("┼") } else { out.push("┤") }
+    }
+    out.push("\n")
+    for row in 0..nrows {
+        out.push("│")
+        for c in 0..ncols {
+            let cell = r.cell(c, row).to_sql()
+            out.push(" ")
+            let ty = r.schema.fields[c].ty
+            let right = ty == .Integer || ty == .Double || ty == .Boolean
+            if right {
+                for _ in cell.len()..widths[c] {
+                    out.push(" ")
+                }
+            }
+            out.push(cell)
+            if !right {
+                for _ in cell.len()..widths[c] {
+                    out.push(" ")
+                }
+            }
+            out.push(" │")
+        }
+        out.push("\n")
+    }
+    out.push("└")
+    for c in 0..ncols {
+        for _ in 0..widths[c] + 2 {
+            out.push("─")
+        }
+        if c + 1 < ncols { out.push("┴") } else { out.push("┘") }
+    }
+    out.push("\n")
+    out.push(if nrows == 1 { "(1 row)\n" } else { "($nrows rows)\n" })
+    out
+}
+
+@overflow(wrap)
+fn dec_mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xffffffffu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xffffffffu64
+    let b1 = b >> 32u64
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32u64) + (p01 & 0xffffffffu64) + (p10 & 0xffffffffu64)
+    let lo = (p00 & 0xffffffffu64) | (mid << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+@overflow(wrap)
+fn u128_add(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+    let lo = al + bl
+    let carry = if lo < al { 1u64 } else { 0u64 }
+    let hi = ah + bh + carry
+    (hi, lo)
+}
+
+@overflow(wrap)
+fn u128_sub(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+    let lo = al - bl
+    let borrow = if al < bl { 1u64 } else { 0u64 }
+    let hi = ah - bh - borrow
+    (hi, lo)
+}
+
+fn u128_cmp(ah: u64, al: u64, bh: u64, bl: u64) -> Ordering {
+    if ah < bh {
+        .Less
+    } else if ah > bh {
+        .Greater
+    } else if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@overflow(wrap)
+fn u128_mul_u64(ah: u64, al: u64, k: u64) -> (u64, u64) {
+    let p = dec_mul_u64_wide(al, k)
+    let hi = p.0 + ah * k
+    let lo = p.1
+    (hi, lo)
+}
+
+@overflow(wrap)
+fn u128_mul(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+    let p0 = dec_mul_u64_wide(al, bl)
+    let p1 = dec_mul_u64_wide(ah, bl)
+    let p2 = dec_mul_u64_wide(al, bh)
+    let hi = p0.0 + p1.1 + p2.1
+    let lo = p0.1
+    (hi, lo)
+}
+
+fn u128_divmod(ah: u64, al: u64, bh: u64, bl: u64) -> ((u64, u64), (u64, u64)) {
+    let qh = 0u64
+    let ql = 0u64
+    let rh = 0u64
+    let rl = 0u64
+    let i = 0u64
+    while i < 128u64 {
+        let bit = if i < 64u64 { (ah >> (63u64 - i)) & 1u64 } else { (al >> (127u64 - i)) & 1u64 }
+        let new_rh = (rh << 1u64) | (rl >> 63u64)
+        let new_rl = (rl << 1u64) | bit
+        rh = new_rh
+        rl = new_rl
+        let new_qh = (qh << 1u64) | (ql >> 63u64)
+        let new_ql = ql << 1u64
+        qh = new_qh
+        ql = new_ql
+        if u128_cmp(rh, rl, bh, bl) != .Less {
+            let rr = u128_sub(rh, rl, bh, bl)
+            rh = rr.0
+            rl = rr.1
+            ql |= 1u64
+        }
+        i += 1u64
+    }
+    ((qh, ql), (rh, rl))
+}
+
+fn u128_pow10(k: i64) -> (u64, u64) {
+    let hi = 0u64
+    let lo = 1u64
+    let i = 0i64
+    while i < k {
+        let m = u128_mul_u64(hi, lo, 10u64)
+        hi = m.0
+        lo = m.1
+        i += 1i64
+    }
+    (hi, lo)
+}
+
+fn u128_mul_pow10_checked(hi: u64, lo: u64, k: i64) -> (u64, u64) fails { SqlError } {
+    let h = hi
+    let l = lo
+    let maxd = decimal_max_unscaled(38)
+    let limit = u128_divmod(maxd.0, maxd.1, 0u64, 10u64).0
+    let i = 0i64
+    while i < k {
+        if u128_cmp(h, l, limit.0, limit.1) == .Greater {
+            fail SqlError { message: "DECIMAL value out of range" }
+        }
+        let m = u128_mul_u64(h, l, 10u64)
+        h = m.0
+        l = m.1
+        i += 1i64
+    }
+    (h, l)
+}
+
+pub fn decimal_precision(t: DataType) -> i64 {
+    match t {
+        .Decimal(p, _) => p,
+        _ => 0i64,
+    }
+}
+
+pub fn decimal_scale(t: DataType) -> i64 {
+    match t {
+        .Decimal(_, s) => s,
+        _ => 0i64,
+    }
+}
+
+pub fn is_decimal_type(t: DataType) -> bool {
+    match t {
+        .Decimal(_, _) => true,
+        _ => false,
+    }
+}
+
+pub fn decimal_max_unscaled(precision: i64) -> (u64, u64) {
+    if precision >= 39i64 {
+        return (18446744073709551615u64, 18446744073709551615u64)
+    }
+    let p = u128_pow10(precision)
+    u128_sub(p.0, p.1, 0u64, 1u64)
+}
+
+fn decimal_digits(hi: u64, lo: u64) -> str {
+    if hi == 0u64 && lo == 0u64 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let h = hi
+    let l = lo
+    while h != 0u64 || l != 0u64 {
+        let dm = u128_divmod(h, l, 0u64, 10u64)
+        h = dm.0.0
+        l = dm.0.1
+        rev.push((dm.1.1 + 48u64).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(rev[idx])
+    }
+    out.to_str() ?? "0"
+}
+
+fn zeros_text(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push("0")
+    }
+    out
+}
+
+pub fn format_decimal(neg: bool, hi: u64, lo: u64, scale: i64) -> str {
+    let digits = decimal_digits(hi, lo)
+    let zero = hi == 0u64 && lo == 0u64
+    let out = ""
+    if neg && !zero {
+        out.push("-")
+    }
+    if scale <= 0i64 {
+        out.push(digits)
+        return out
+    }
+    let sc = scale.to_u64()
+    if digits.len() <= sc {
+        out.push("0.")
+        if sc > digits.len() {
+            out.push(zeros_text(sc - digits.len()))
+        }
+        out.push(digits)
+    } else {
+        let cut = digits.len() - sc
+        out.push(digits[0..cut].clone())
+        out.push(".")
+        out.push(digits[cut..digits.len()].clone())
+    }
+    out
+}
+
+pub fn parse_decimal_parts(s: str) -> (bool, u64, u64, i64) fails { SqlError } {
+    let raw = s.trim()
+    if raw.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to DECIMAL" }
+    }
+    let neg = false
+    let body = raw.clone()
+    if body.starts_with("-") {
+        neg = true
+        body = body[1u64..body.len()].clone()
+    } else if body.starts_with("+") {
+        body = body[1u64..body.len()].clone()
+    }
+    let epos: Option<u64> = .None
+    for i in 0..body.len() {
+        if body.byte(i) == 'e' || body.byte(i) == 'E' {
+            epos = .Some(i)
+        }
+    }
+    let mant = match epos { .Some(ep) => body[0..ep].clone(), .None => body.clone() }
+    let exp: i64 = match epos {
+        .Some(ep) => std.num.parse_i64(body[ep + 1u64..body.len()].trim()) catch { _ => fail SqlError { message: "invalid DECIMAL exponent '$s'" } },
+        .None => 0i64,
+    }
+    let hi = 0u64
+    let lo = 0u64
+    let frac_len = 0i64
+    let seen_dot = false
+    let digits_seen = false
+    for i in 0..mant.len() {
+        let b = mant.byte(i)
+        if b == '.' {
+            if seen_dot {
+                fail SqlError { message: "invalid DECIMAL '$s'" }
+            }
+            seen_dot = true
+            continue
+        }
+        if b < '0' || b > '9' {
+            fail SqlError { message: "Could not convert string '$s' to DECIMAL" }
+        }
+        digits_seen = true
+        let m = u128_mul_u64(hi, lo, 10u64)
+        let a = u128_add(m.0, m.1, 0u64, (b - '0').to_u64())
+        hi = a.0
+        lo = a.1
+        if seen_dot {
+            frac_len += 1i64
+        }
+    }
+    if !digits_seen {
+        fail SqlError { message: "Could not convert string '$s' to DECIMAL" }
+    }
+    let scale = frac_len - exp
+    if scale > 38i64 || scale < -38i64 {
+        fail SqlError { message: "DECIMAL scale out of range" }
+    }
+    let h = hi
+    let l = lo
+    let sc = scale
+    if sc < 0i64 {
+        let m = u128_mul_pow10_checked(h, l, 0i64 - sc)?
+        h = m.0
+        l = m.1
+        sc = 0i64
+    }
+    let maxd = decimal_max_unscaled(38)
+    if u128_cmp(h, l, maxd.0, maxd.1) == .Greater {
+        fail SqlError { message: "DECIMAL value out of range" }
+    }
+    let nz = h != 0u64 || l != 0u64
+    (if nz { neg } else { false }, h, l, sc)
+}
+
+pub fn decimal_round_rescale(neg: bool, hi: u64, lo: u64, from_scale: i64, target_scale: i64, precision: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let maxd = decimal_max_unscaled(precision)
+    let h = hi
+    let l = lo
+    let delta = target_scale - from_scale
+    if delta > 0i64 {
+        let m = u128_mul_pow10_checked(h, l, delta)?
+        let rounded = decimal_round_from_product(m.0, m.1, precision, target_scale)?
+        let nz = rounded.1 != 0u64 || rounded.2 != 0u64
+        return (if nz { neg } else { false }, rounded.1, rounded.2, rounded.3)
+    } else if delta < 0i64 {
+        let div = u128_pow10(0i64 - delta)
+        let dm = u128_divmod(h, l, div.0, div.1)
+        let qh = dm.0.0
+        let ql = dm.0.1
+        let rem = dm.1
+        let twice = u128_add(rem.0, rem.1, rem.0, rem.1)
+        if u128_cmp(twice.0, twice.1, div.0, div.1) != .Less {
+            let inc = u128_add(qh, ql, 0u64, 1u64)
+            if u128_cmp(inc.0, inc.1, maxd.0, maxd.1) == .Greater {
+                fail SqlError { message: "value out of range for DECIMAL($precision,$target_scale)" }
+            }
+            let nz = inc.0 != 0u64 || inc.1 != 0u64
+            return (if nz { neg } else { false }, inc.0, inc.1, target_scale)
+        }
+        if u128_cmp(qh, ql, maxd.0, maxd.1) == .Greater {
+            fail SqlError { message: "value out of range for DECIMAL($precision,$target_scale)" }
+        }
+        let nz = qh != 0u64 || ql != 0u64
+        return (if nz { neg } else { false }, qh, ql, target_scale)
+    }
+    if u128_cmp(h, l, maxd.0, maxd.1) == .Greater {
+        fail SqlError { message: "value out of range for DECIMAL($precision,$target_scale)" }
+    }
+    let nz = h != 0u64 || l != 0u64
+    (if nz { neg } else { false }, h, l, target_scale)
+}
+
+fn decimal_round_from_product(hi: u64, lo: u64, precision: i64, target_scale: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let maxd = decimal_max_unscaled(precision)
+    if u128_cmp(hi, lo, maxd.0, maxd.1) == .Greater {
+        fail SqlError { message: "value out of range for DECIMAL($precision,$target_scale)" }
+    }
+    (false, hi, lo, target_scale)
+}
+
+fn decimal_rescale_neg(neg: bool, hi: u64, lo: u64, from_scale: i64, target_scale: i64, precision: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let r = decimal_round_rescale(neg, hi, lo, from_scale, target_scale, precision)?
+    (r.0 && (r.1 != 0u64 || r.2 != 0u64), r.1, r.2, r.3)
+}
+
+pub fn decimal_literal_type(s: str) -> DataType {
+    let t = s.trim()
+    let precision: i64 = 0i64
+    let scale: i64 = 0i64
+    let seen_dot = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 'e' || b == 'E' {
+            break
+        }
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            precision += 1i64
+            if seen_dot {
+                scale += 1i64
+            }
+        }
+    }
+    let p = if precision < 1i64 { 1i64 } else if precision > 38i64 { 38i64 } else { precision }
+    let sc = if scale > p { p } else { scale }
+    .Decimal(p, sc)
+}
+
+pub fn cast_decimal_text(s: str, precision: i64, scale: i64) -> Value fails { SqlError } {
+    let p = parse_decimal_parts(s)?
+    let r = decimal_round_rescale(p.0, p.1, p.2, p.3, scale, precision)?
+    .Decimal(r.0, r.1, r.2, r.3)
+}
+
+pub fn cast_to_decimal(v: Value, precision: i64, scale: i64) -> Value fails { SqlError } {
+    match v {
+        .Decimal(neg, hi, lo, from_scale) => {
+            let r = decimal_round_rescale(neg, hi, lo, from_scale, scale, precision)?
+            .Decimal(r.0, r.1, r.2, r.3)
+        },
+        .Int(i) => {
+            let neg = i < 0i64
+            let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+            let r = decimal_round_rescale(neg, 0u64, mag, 0i64, scale, precision)?
+            .Decimal(r.0, r.1, r.2, r.3)
+        },
+        .UInt(u) => {
+            let r = decimal_round_rescale(false, 0u64, u, 0i64, scale, precision)?
+            .Decimal(r.0, r.1, r.2, r.3)
+        },
+        .Float(f) => {
+            if !std.f64.is_finite(f) {
+                fail SqlError { message: "cannot cast non-finite DOUBLE to DECIMAL" }
+            }
+            let txt = format_float(f)
+            cast_decimal_text(txt, precision, scale)?
+        },
+        .Text(s) => cast_decimal_text(s, precision, scale)?,
+        .Bool(b) => cast_to_decimal(.Int(if b { 1i64 } else { 0i64 }), precision, scale)?,
+        _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to DECIMAL($precision,$scale)" },
+    }
+}
+
+pub fn decimal_to_f64(neg: bool, hi: u64, lo: u64, scale: i64) -> f64 fails { SqlError } {
+    let txt = format_decimal(neg, hi, lo, scale)
+    std.num.parse_f64(txt) catch { _ => fail SqlError { message: "cannot convert DECIMAL to DOUBLE" } }
+}
+
+pub fn decimal_to_i64(neg: bool, hi: u64, lo: u64, scale: i64) -> i64 fails { SqlError } {
+    let h = hi
+    let l = lo
+    let sc = scale
+    while sc > 0i64 {
+        let dm = u128_divmod(h, l, 0u64, 10u64)
+        h = dm.0.0
+        l = dm.0.1
+        sc -= 1i64
+    }
+    if h != 0u64 || l > 9223372036854775808u64 || (!neg && l > 9223372036854775807u64) {
+        fail SqlError { message: "DECIMAL value out of BIGINT range" }
+    }
+    if neg {
+        if l == 9223372036854775808u64 {
+            return -9223372036854775807i64 - 1i64
+        }
+        return 0i64 - l.to_i64()
+    }
+    l.to_i64()
+}
+
+fn decimal_int_parts(v: Value) -> (bool, u64, u64, i64) {
+    match v {
+        .Decimal(neg, hi, lo, scale) => (neg, hi, lo, scale),
+        .Int(i) => {
+            let neg = i < 0i64
+            let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+            (neg, 0u64, mag, 0i64)
+        },
+        .UInt(u) => (false, 0u64, u, 0i64),
+        _ => (false, 0u64, 0u64, 0i64),
+    }
+}
+
+fn decimal_frac_parts(hi: u64, lo: u64, scale: i64) -> (str, str) {
+    let digits = decimal_digits(hi, lo)
+    if scale <= 0i64 {
+        return (digits, "")
+    }
+    let sc = scale.to_u64()
+    if digits.len() <= sc {
+        let frac = zeros_text(sc - digits.len())
+        frac.push(digits)
+        return ("0", frac)
+    }
+    let cut = digits.len() - sc
+    (digits[0..cut].clone(), digits[cut..digits.len()].clone())
+}
+
+fn pad_right_zeros(s: str, n: u64) -> str {
+    let out = s.clone()
+    for _ in 0..n {
+        out.push("0")
+    }
+    out
+}
+
+fn decimal_compare_mag(ah: u64, al: u64, as: i64, bh: u64, bl: u64, bs: i64) -> Ordering {
+    let a = decimal_frac_parts(ah, al, as)
+    let b = decimal_frac_parts(bh, bl, bs)
+    if a.0.len() < b.0.len() {
+        return .Less
+    }
+    if a.0.len() > b.0.len() {
+        return .Greater
+    }
+    let ic = a.0.cmp(b.0)
+    if ic != .Equal {
+        return ic
+    }
+    let maxs = std.num.max(as, bs).to_u64()
+    let af = pad_right_zeros(a.1.clone(), maxs - a.1.len())
+    let bf = pad_right_zeros(b.1.clone(), maxs - b.1.len())
+    af.cmp(bf)
+}
+
+pub fn decimal_compare_values(an: bool, ah: u64, al: u64, as: i64, bn: bool, bh: u64, bl: u64, bs: i64) -> Ordering {
+    let az = ah == 0u64 && al == 0u64
+    let bz = bh == 0u64 && bl == 0u64
+    if az && bz {
+        return .Equal
+    }
+    if az {
+        return if bn { .Greater } else { .Less }
+    }
+    if bz {
+        return if an { .Less } else { .Greater }
+    }
+    if an != bn {
+        return if an { .Less } else { .Greater }
+    }
+    let m = decimal_compare_mag(ah, al, as, bh, bl, bs)
+    if an {
+        if m == .Less { .Greater } else if m == .Greater { .Less } else { .Equal }
+    } else {
+        m
+    }
+}
+
+fn decimal_compare_text(is_decimal_left: bool, s: str) -> Ordering {
+    let parsed: Option<(bool, u64, u64, i64)> = try { .Some(parse_decimal_parts(s)?) } catch { SqlError { .. } => .None }
+    match parsed {
+        .None => if is_decimal_left { .Greater } else { .Less },
+        .Some(p) => {
+            if is_decimal_left {
+                return .Less
+            }
+            .Greater
+        },
+    }
+}
+
+pub fn decimal_add_sub(an: bool, ah: u64, al: u64, as: i64, bn: bool, bh: u64, bl: u64, bs: i64, subtract: bool, precision: i64, target_scale: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let natural_scale = std.num.max(as, bs)
+    let a = u128_mul_pow10_checked(ah, al, natural_scale - as)?
+    let b = u128_mul_pow10_checked(bh, bl, natural_scale - bs)?
+    let bneg = if subtract { !bn } else { bn }
+    let a_zero = a.0 == 0u64 && a.1 == 0u64
+    let b_zero = b.0 == 0u64 && b.1 == 0u64
+    let sign: bool = false
+    let rh = 0u64
+    let rl = 0u64
+    if a_zero && b_zero {
+        sign = false
+    } else if a_zero {
+        sign = bneg
+        rh = b.0
+        rl = b.1
+    } else if b_zero {
+        sign = an
+        rh = a.0
+        rl = a.1
+    } else if an == bneg {
+        let sum = u128_add(a.0, a.1, b.0, b.1)
+        sign = an
+        rh = sum.0
+        rl = sum.1
+    } else {
+        let cmp = u128_cmp(a.0, a.1, b.0, b.1)
+        if cmp == .Equal {
+            sign = false
+            rh = 0u64
+            rl = 0u64
+        } else if cmp == .Greater {
+            let diff = u128_sub(a.0, a.1, b.0, b.1)
+            sign = an
+            rh = diff.0
+            rl = diff.1
+        } else {
+            let diff = u128_sub(b.0, b.1, a.0, a.1)
+            sign = bneg
+            rh = diff.0
+            rl = diff.1
+        }
+    }
+    if natural_scale != target_scale {
+        let r = decimal_rescale_neg(sign, rh, rl, natural_scale, target_scale, precision)?
+        return r
+    }
+    let maxd = decimal_max_unscaled(precision)
+    if u128_cmp(rh, rl, maxd.0, maxd.1) == .Greater {
+        fail SqlError { message: "Out of Range Error: DECIMAL overflow in addition/subtraction" }
+    }
+    (if rh == 0u64 && rl == 0u64 { false } else { sign }, rh, rl, target_scale)
+}
+
+fn u128_mul_pow10_full(hi: u64, lo: u64, k: i64) -> (u64, u64) fails { SqlError } {
+    let h = hi
+    let l = lo
+    let full = u128_full()
+    let limit = u128_divmod(full.0, full.1, 0u64, 10u64).0
+    let i = 0i64
+    while i < k {
+        if u128_cmp(h, l, limit.0, limit.1) == .Greater {
+            fail SqlError { message: "DECIMAL division intermediate overflow" }
+        }
+        let m = u128_mul_u64(h, l, 10u64)
+        h = m.0
+        l = m.1
+        i += 1i64
+    }
+    (h, l)
+}
+
+pub fn decimal_divide_values(an: bool, ah: u64, al: u64, as: i64, bn: bool, bh: u64, bl: u64, bs: i64, precision: i64, target_scale: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let dh = bh
+    let dl = bl
+    if dh == 0u64 && dl == 0u64 {
+        fail SqlError { message: "decimal_division: division by zero" }
+    }
+    let sign = an != bn
+    let a_zero = ah == 0u64 && al == 0u64
+    if a_zero {
+        return (false, 0u64, 0u64, target_scale)
+    }
+    let shift = bs - as + target_scale
+    let num_h = ah
+    let num_l = al
+    if shift > 0i64 {
+        let m = u128_mul_pow10_full(num_h, num_l, shift)?
+        num_h = m.0
+        num_l = m.1
+    } else if shift < 0i64 {
+        let div = u128_pow10(0i64 - shift)
+        let bb = u128_mul(dh, dl, div.0, div.1)
+        dh = bb.0
+        dl = bb.1
+    }
+    let dm = u128_divmod(num_h, num_l, dh, dl)
+    let qh = dm.0.0
+    let ql = dm.0.1
+    let rem = dm.1
+    let twice = u128_add(rem.0, rem.1, rem.0, rem.1)
+    let cmp = u128_cmp(twice.0, twice.1, dh, dl)
+    let round_up = cmp == .Greater || (cmp == .Equal && (ql & 1u64) == 1u64)
+    let rh = qh
+    let rl = ql
+    if round_up {
+        let inc = u128_add(qh, ql, 0u64, 1u64)
+        rh = inc.0
+        rl = inc.1
+    }
+    let maxd = decimal_max_unscaled(precision)
+    if u128_cmp(rh, rl, maxd.0, maxd.1) == .Greater {
+        fail SqlError { message: "decimal_division: result out of range for result type" }
+    }
+    let nz = rh != 0u64 || rl != 0u64
+    (if nz { sign } else { false }, rh, rl, target_scale)
+}
+
+pub fn decimal_mul_values(an: bool, ah: u64, al: u64, as: i64, bn: bool, bh: u64, bl: u64, bs: i64, precision: i64, target_scale: i64) -> (bool, u64, u64, i64) fails { SqlError } {
+    let natural_scale = as + bs
+    let sign = an != bn
+    let a_zero = ah == 0u64 && al == 0u64
+    let b_zero = bh == 0u64 && bl == 0u64
+    if a_zero || b_zero {
+        return (false, 0u64, 0u64, target_scale)
+    }
+    let maxd = decimal_max_unscaled(precision)
+    if target_scale >= natural_scale {
+        let delta = target_scale - natural_scale
+        let factor = u128_pow10(delta)
+        let limit_prod = u128_divmod(maxd.0, maxd.1, factor.0, factor.1).0
+        let limit_a = u128_divmod(limit_prod.0, limit_prod.1, bh, bl).0
+        if u128_cmp(ah, al, limit_a.0, limit_a.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: Overflow in multiplication of DECIMAL" }
+        }
+        let p = u128_mul(ah, al, bh, bl)
+        let scaled = u128_mul(p.0, p.1, factor.0, factor.1)
+        let maxd2 = decimal_max_unscaled(precision)
+        if u128_cmp(scaled.0, scaled.1, maxd2.0, maxd2.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: Overflow in multiplication of DECIMAL" }
+        }
+        return (sign, scaled.0, scaled.1, target_scale)
+    } else {
+        let max128 = (18446744073709551615u64, 18446744073709551615u64)
+        let limit_a = u128_divmod(max128.0, max128.1, bh, bl).0
+        if u128_cmp(ah, al, limit_a.0, limit_a.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: Overflow in multiplication of DECIMAL" }
+        }
+        let p = u128_mul(ah, al, bh, bl)
+        let r = decimal_round_rescale(sign, p.0, p.1, natural_scale, target_scale, precision)?
+        return (r.0, r.1, r.2, r.3)
+    }
+}
+
+fn compare_reverse(o: Ordering) -> Ordering {
+    if o == .Less { .Greater } else if o == .Greater { .Less } else { .Equal }
+}
+
+fn hugeint_max_mag() -> (u64, u64) {
+    (9223372036854775807u64, 18446744073709551615u64)
+}
+
+fn hugeint_min_mag() -> (u64, u64) {
+    (9223372036854775808u64, 0u64)
+}
+
+fn u128_full() -> (u64, u64) {
+    (18446744073709551615u64, 18446744073709551615u64)
+}
+
+fn parse_u128_digits(raw: str) -> (u64, u64) fails { SqlError } {
+    let t = raw.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$raw' to integer" }
+    }
+    let hi = 0u64
+    let lo = 0u64
+    let full = u128_full()
+    let limit = u128_divmod(full.0, full.1, 0u64, 10u64).0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            fail SqlError { message: "Could not convert string '$raw' to integer" }
+        }
+        let digit = (b - '0').to_u64()
+        let cmp = u128_cmp(hi, lo, limit.0, limit.1)
+        if cmp == .Greater || (cmp == .Equal && digit > 5u64) {
+            fail SqlError { message: "integer value out of range" }
+        }
+        let m = u128_mul_u64(hi, lo, 10u64)
+        let a = u128_add(m.0, m.1, 0u64, digit)
+        hi = a.0
+        lo = a.1
+    }
+    (hi, lo)
+}
+
+pub fn parse_hugeint_text(s: str) -> (bool, u64, u64) fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to HUGEINT" }
+    }
+    let neg = false
+    let body = t.clone()
+    if body.starts_with("-") {
+        neg = true
+        body = body[1u64..body.len()].clone()
+    } else if body.starts_with("+") {
+        body = body[1u64..body.len()].clone()
+    }
+    let mag = parse_u128_digits(body)?
+    if neg {
+        let minm = hugeint_min_mag()
+        if u128_cmp(mag.0, mag.1, minm.0, minm.1) == .Greater {
+            fail SqlError { message: "Could not convert string '$s' to HUGEINT" }
+        }
+        if mag.0 == 0u64 && mag.1 == 0u64 {
+            return (false, 0u64, 0u64)
+        }
+        (true, mag.0, mag.1)
+    } else {
+        let maxm = hugeint_max_mag()
+        if u128_cmp(mag.0, mag.1, maxm.0, maxm.1) == .Greater {
+            fail SqlError { message: "Could not convert string '$s' to HUGEINT" }
+        }
+        (false, mag.0, mag.1)
+    }
+}
+
+pub fn parse_uhugeint_text(s: str) -> (u64, u64) fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to UHUGEINT" }
+    }
+    let body = t.clone()
+    if body.starts_with("-") {
+        fail SqlError { message: "Could not convert string '$s' to UHUGEINT" }
+    } else if body.starts_with("+") {
+        body = body[1u64..body.len()].clone()
+    }
+    parse_u128_digits(body)?
+}
+
+pub fn format_hugeint(neg: bool, hi: u64, lo: u64) -> str {
+    let out = ""
+    if neg && (hi != 0u64 || lo != 0u64) {
+        out.push("-")
+    }
+    out.push(decimal_digits(hi, lo))
+    out
+}
+
+pub fn format_uhugeint(hi: u64, lo: u64) -> str {
+    decimal_digits(hi, lo)
+}
+
+pub fn hugeint_compare(an: bool, ah: u64, al: u64, bn: bool, bh: u64, bl: u64) -> Ordering {
+    let az = ah == 0u64 && al == 0u64
+    let bz = bh == 0u64 && bl == 0u64
+    if az && bz {
+        return .Equal
+    }
+    if az {
+        return if bn { .Greater } else { .Less }
+    }
+    if bz {
+        return if an { .Less } else { .Greater }
+    }
+    if an != bn {
+        return if an { .Less } else { .Greater }
+    }
+    let c = u128_cmp(ah, al, bh, bl)
+    if an { compare_reverse(c) } else { c }
+}
+
+pub fn hugeint_compare_int(an: bool, ah: u64, al: u64, i: i64) -> Ordering {
+    let neg = i < 0i64
+    let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+    hugeint_compare(an, ah, al, neg, 0u64, mag)
+}
+
+pub fn uhugeint_compare(ah: u64, al: u64, bh: u64, bl: u64) -> Ordering {
+    u128_cmp(ah, al, bh, bl)
+}
+
+pub fn hugeint_to_f64(neg: bool, hi: u64, lo: u64) -> f64 fails { SqlError } {
+    let txt = format_hugeint(neg, hi, lo)
+    std.num.parse_f64(txt) catch { _ => fail SqlError { message: "cannot convert HUGEINT to DOUBLE" } }
+}
+
+pub fn uhugeint_to_f64(hi: u64, lo: u64) -> f64 fails { SqlError } {
+    let txt = format_uhugeint(hi, lo)
+    std.num.parse_f64(txt) catch { _ => fail SqlError { message: "cannot convert UHUGEINT to DOUBLE" } }
+}
+
+pub fn hugeint_to_i64(neg: bool, hi: u64, lo: u64) -> i64 fails { SqlError } {
+    if hi != 0u64 {
+        fail SqlError { message: "HUGEINT value out of BIGINT range" }
+    }
+    if neg {
+        if lo > 9223372036854775808u64 {
+            fail SqlError { message: "HUGEINT value out of BIGINT range" }
+        }
+        if lo == 9223372036854775808u64 {
+            return -9223372036854775807i64 - 1i64
+        }
+        return 0i64 - lo.to_i64()
+    }
+    if lo > 9223372036854775807u64 {
+        fail SqlError { message: "HUGEINT value out of BIGINT range" }
+    }
+    lo.to_i64()
+}
+
+pub fn uhugeint_to_i64(hi: u64, lo: u64) -> i64 fails { SqlError } {
+    if hi != 0u64 || lo > 9223372036854775807u64 {
+        fail SqlError { message: "UHUGEINT value out of BIGINT range" }
+    }
+    lo.to_i64()
+}
+
+pub fn cast_to_hugeint(v: Value) -> Value fails { SqlError } {
+    match v {
+        .HugeInt(neg, hi, lo) => .HugeInt(neg, hi, lo),
+        .UHugeInt(hi, lo) => {
+            let maxm = hugeint_max_mag()
+            if u128_cmp(hi, lo, maxm.0, maxm.1) == .Greater {
+                fail SqlError { message: "UHUGEINT out of range for HUGEINT" }
+            }
+            .HugeInt(false, hi, lo)
+        },
+        .Int(i) => {
+            let neg = i < 0i64
+            let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+            .HugeInt(neg, 0u64, mag)
+        },
+        .UInt(u) => .HugeInt(false, 0u64, u),
+        .Text(s) => {
+            let p = parse_hugeint_text(s)?
+            .HugeInt(p.0, p.1, p.2)
+        },
+        .Float(f) => {
+            let lim = 170141183460469231731687303715884105728.0
+            if !std.f64.is_finite(f) || f >= lim || f <= -lim {
+                fail SqlError { message: "DOUBLE out of range for HUGEINT" }
+            }
+            if f > 9223372036854775807.0 || f < -9223372036854775808.0 {
+                fail SqlError { message: "DOUBLE out of range for HUGEINT" }
+            }
+            cast_to_hugeint(.Int(f.to_i64()))?
+        },
+        .Bool(b) => .HugeInt(false, 0u64, if b { 1u64 } else { 0u64 }),
+        .Null => .Null,
+        _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to HUGEINT" },
+    }
+}
+
+pub fn cast_to_uhugeint(v: Value) -> Value fails { SqlError } {
+    match v {
+        .UHugeInt(hi, lo) => .UHugeInt(hi, lo),
+        .HugeInt(neg, hi, lo) => {
+            if neg && (hi != 0u64 || lo != 0u64) {
+                fail SqlError { message: "negative HUGEINT out of range for UHUGEINT" }
+            }
+            .UHugeInt(hi, lo)
+        },
+        .Int(i) => {
+            if i < 0i64 {
+                fail SqlError { message: "negative BIGINT out of range for UHUGEINT" }
+            }
+            .UHugeInt(0u64, i.to_u64())
+        },
+        .UInt(u) => .UHugeInt(0u64, u),
+        .Text(s) => {
+            let p = parse_uhugeint_text(s)?
+            .UHugeInt(p.0, p.1)
+        },
+        .Float(f) => {
+            let lim = 340282366920938463463374607431768211456.0
+            if !std.f64.is_finite(f) || f < 0.0 || f >= lim {
+                fail SqlError { message: "DOUBLE out of range for UHUGEINT" }
+            }
+            if f > 9223372036854775807.0 {
+                fail SqlError { message: "DOUBLE out of range for UHUGEINT" }
+            }
+            cast_to_uhugeint(.Int(f.to_i64()))?
+        },
+        .Bool(b) => .UHugeInt(0u64, if b { 1u64 } else { 0u64 }),
+        .Null => .Null,
+        _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to UHUGEINT" },
+    }
+}
+
+pub fn hugeint_from_int(i: i64) -> (bool, u64, u64) {
+    let neg = i < 0i64
+    let mag: u64 = if i == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else if neg { (0i64 - i).to_u64() } else { i.to_u64() }
+    (neg, 0u64, mag)
+}
+
+pub fn hugeint_neg(neg: bool, hi: u64, lo: u64) -> (bool, u64, u64) fails { SqlError } {
+    if hi == 0u64 && lo == 0u64 {
+        return (false, 0u64, 0u64)
+    }
+    if !neg {
+        let maxm = hugeint_max_mag()
+        if u128_cmp(hi, lo, maxm.0, maxm.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: HUGEINT negation overflow" }
+        }
+    }
+    (!neg, hi, lo)
+}
+
+pub fn hugeint_add_values(an: bool, ah: u64, al: u64, bn: bool, bh: u64, bl: u64, subtract: bool) -> (bool, u64, u64) fails { SqlError } {
+    let bneg = if subtract { !bn } else { bn }
+    let az = ah == 0u64 && al == 0u64
+    let bz = bh == 0u64 && bl == 0u64
+    let sign = false
+    let rh = 0u64
+    let rl = 0u64
+    if az && bz {
+        sign = false
+    } else if az {
+        sign = bneg
+        rh = bh
+        rl = bl
+    } else if bz {
+        sign = an
+        rh = ah
+        rl = al
+    } else if an == bneg {
+        let s = u128_add(ah, al, bh, bl)
+        sign = an
+        rh = s.0
+        rl = s.1
+    } else {
+        let c = u128_cmp(ah, al, bh, bl)
+        if c == .Equal {
+            sign = false
+            rh = 0u64
+            rl = 0u64
+        } else if c == .Greater {
+            let d = u128_sub(ah, al, bh, bl)
+            sign = an
+            rh = d.0
+            rl = d.1
+        } else {
+            let d = u128_sub(bh, bl, ah, al)
+            sign = bneg
+            rh = d.0
+            rl = d.1
+        }
+    }
+    let maxm = hugeint_max_mag()
+    let minm = hugeint_min_mag()
+    if sign {
+        if u128_cmp(rh, rl, minm.0, minm.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: HUGEINT overflow" }
+        }
+        if rh == 0u64 && rl == 0u64 { return (false, 0u64, 0u64) }
+    } else if u128_cmp(rh, rl, maxm.0, maxm.1) == .Greater {
+        fail SqlError { message: "Out of Range Error: HUGEINT overflow" }
+    }
+    (if rh == 0u64 && rl == 0u64 { false } else { sign }, rh, rl)
+}
+
+pub fn hugeint_mul_values(an: bool, ah: u64, al: u64, bn: bool, bh: u64, bl: u64) -> (bool, u64, u64) fails { SqlError } {
+    if (ah == 0u64 && al == 0u64) || (bh == 0u64 && bl == 0u64) {
+        return (false, 0u64, 0u64)
+    }
+    let sign = an != bn
+    let full = u128_full()
+    let lim_a = u128_divmod(full.0, full.1, bh, bl).0
+    if u128_cmp(ah, al, lim_a.0, lim_a.1) == .Greater {
+        fail SqlError { message: "Out of Range Error: HUGEINT multiplication overflow" }
+    }
+    let p = u128_mul(ah, al, bh, bl)
+    if sign {
+        let minm = hugeint_min_mag()
+        if u128_cmp(p.0, p.1, minm.0, minm.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: HUGEINT multiplication overflow" }
+        }
+        if p.0 == 0u64 && p.1 == 0u64 { return (false, 0u64, 0u64) }
+    } else {
+        let maxm = hugeint_max_mag()
+        if u128_cmp(p.0, p.1, maxm.0, maxm.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: HUGEINT multiplication overflow" }
+        }
+    }
+    (sign, p.0, p.1)
+}
+
+pub fn uhugeint_add_values(ah: u64, al: u64, bh: u64, bl: u64, subtract: bool) -> (u64, u64) fails { SqlError } {
+    if subtract {
+        if u128_cmp(ah, al, bh, bl) == .Less {
+            fail SqlError { message: "Out of Range Error: UHUGEINT subtraction overflow" }
+        }
+        u128_sub(ah, al, bh, bl)
+    } else {
+        let full = u128_full()
+        let limit = u128_sub(full.0, full.1, bh, bl)
+        if u128_cmp(ah, al, limit.0, limit.1) == .Greater {
+            fail SqlError { message: "Out of Range Error: UHUGEINT addition overflow" }
+        }
+        u128_add(ah, al, bh, bl)
+    }
+}
+
+pub fn uhugeint_mul_values(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) fails { SqlError } {
+    if (ah == 0u64 && al == 0u64) || (bh == 0u64 && bl == 0u64) {
+        return (0u64, 0u64)
+    }
+    let full = u128_full()
+    let lim_a = u128_divmod(full.0, full.1, bh, bl).0
+    if u128_cmp(ah, al, lim_a.0, lim_a.1) == .Greater {
+        fail SqlError { message: "Out of Range Error: UHUGEINT multiplication overflow" }
+    }
+    u128_mul(ah, al, bh, bl)
+}
+
+pub fn parse_uint_text(s: str) -> u64 fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "invalid unsigned integer ''" }
+    }
+    std.num.parse_u64(t) catch { _ => fail SqlError { message: "cannot cast '$s' to an unsigned integer" } }
+}
+
+pub fn cast_to_uint(v: Value, maxv: u64, tyname: str) -> u64 fails { SqlError } {
+    let out: u64 = match v {
+        .UInt(u) => u,
+        .Int(i) => if i < 0i64 { fail SqlError { message: "cannot cast negative value to $tyname" } } else { i.to_u64() },
+        .Float(f) => {
+            let too_big = if maxv == 18446744073709551615u64 {
+                f >= 18446744073709551616.0
+            } else {
+                f > maxv.to_f64()
+            }
+            if !std.f64.is_finite(f) || f < 0.0 || too_big {
+                fail SqlError { message: "value out of range for $tyname" }
+            }
+            f.to_i64().to_u64()
+        },
+        .HugeInt(neg, hi, lo) => {
+            if neg { fail SqlError { message: "cannot cast negative value to $tyname" } }
+            if hi != 0u64 { fail SqlError { message: "value out of range for $tyname" } }
+            lo
+        },
+        .UHugeInt(hi, lo) => {
+            if hi != 0u64 { fail SqlError { message: "value out of range for $tyname" } }
+            lo
+        },
+        .Text(s) => parse_uint_text(s)?,
+        .Bool(b) => if b { 1u64 } else { 0u64 },
+        .Null => 0u64,
+        _ => fail SqlError { message: "cannot cast ${v.ty().sql_name()} to $tyname" },
+    }
+    if out > maxv {
+        fail SqlError { message: "value out of range for $tyname" }
+    }
+    out
+}
+
+pub fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2i64 {
+        if is_leap_year(y) { 29i64 } else { 28i64 }
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2i64 { y - 1i64 } else { y }
+    let era = floor_div_i64(yy, 400i64)
+    let yoe = yy - era * 400i64
+    let mp = m + if m > 2i64 { -3i64 } else { 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z2 = z + 719468i64
+    let era = floor_div_i64(z2, 146097i64)
+    let doe = z2 - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let y2 = y + if m <= 2i64 { 1i64 } else { 0i64 }
+    (y2, m, d)
+}
+
+fn pad_digits(v: i64, width: u64) -> str {
+    let digits = "${v}"
+    let out = ""
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits.clone())
+    out
+}
+
+pub fn format_date_days(days: i64) -> str {
+    let parts = civil_from_days(days)
+    "${pad_digits(parts.0, 4u64)}-${pad_digits(parts.1, 2u64)}-${pad_digits(parts.2, 2u64)}"
+}
+
+pub fn format_timestamptz_us(us: i64) -> str {
+    let out = format_timestamp_us(us)
+    out.push("+00")
+    out
+}
+
+pub fn format_timestamp_us(us: i64) -> str {
+    let days = floor_div_i64(us, 86400000000i64)
+    let rem = us - days * 86400000000i64
+    let total_sec = rem / 1000000i64
+    let micros = rem % 1000000i64
+    let hh = total_sec / 3600i64
+    let mm = (total_sec % 3600i64) / 60i64
+    let ss = total_sec % 60i64
+    let out = "${format_date_days(days)} ${pad_digits(hh, 2u64)}:${pad_digits(mm, 2u64)}:${pad_digits(ss, 2u64)}"
+    if micros != 0i64 {
+        let frac = pad_digits(micros, 6u64)
+        let end = frac.len()
+        while end > 0u64 && frac.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        out.push(".")
+        if end > 0u64 {
+            out.push(frac[0..end].clone())
+        }
+    }
+    out
+}
+
+fn parse_i64_part(s: str, what: str) -> i64 fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "invalid $what: empty component" }
+    }
+    std.num.parse_i64(t) catch { _ => fail SqlError { message: "invalid $what '${s}'" } }
+}
+
+pub fn parse_date_text(s: str) -> i64 fails { SqlError } {
+    let t = s.trim()
+    let p1_opt: Option<u64> = .None
+    let p2_opt: Option<u64> = .None
+    for i in 0..t.len() {
+        if t.byte(i) == '-' {
+            if p1_opt is .None {
+                p1_opt = .Some(i)
+            } else if p2_opt is .None {
+                p2_opt = .Some(i)
+            } else {
+                fail SqlError { message: "invalid DATE '$s'" }
+            }
+        }
+    }
+    let p1 = match p1_opt { .Some(v) => v, .None => fail SqlError { message: "invalid DATE '$s'" } }
+    let p2 = match p2_opt { .Some(v) => v, .None => fail SqlError { message: "invalid DATE '$s'" } }
+    let y = parse_i64_part(t[0..p1].clone(), "DATE year")?
+    let m = parse_i64_part(t[p1 + 1u64..p2].clone(), "DATE month")?
+    let d = parse_i64_part(t[p2 + 1u64..t.len()].clone(), "DATE day")?
+    if m < 1i64 || m > 12i64 {
+        fail SqlError { message: "invalid DATE '$s': month out of range" }
+    }
+    let dim = days_in_month(y, m)
+    if d < 1i64 || d > dim {
+        fail SqlError { message: "invalid DATE '$s': day out of range" }
+    }
+    days_from_civil(y, m, d)
+}
+
+fn parse_offset_suffix(tok: str) -> i64 fails { SqlError } {
+    let t = tok.trim()
+    if t.len() < 2u64 {
+        fail SqlError { message: "invalid UTC offset '$tok'" }
+    }
+    let sign: i64 = if t.byte(0) == '+' { 1i64 } else if t.byte(0) == '-' { -1i64 } else { fail SqlError { message: "invalid UTC offset '$tok'" } }
+    let body = t[1u64..t.len()].clone()
+    let hh: i64 = 0i64
+    let mm: i64 = 0i64
+    let ss: i64 = 0i64
+    if body.contains(":") {
+        let p1o: Option<u64> = .None
+        let p2o: Option<u64> = .None
+        for i in 0..body.len() {
+            if body.byte(i) == ':' {
+                if p1o is .None { p1o = .Some(i) } else if p2o is .None { p2o = .Some(i) } else { fail SqlError { message: "invalid UTC offset '$tok'" } }
+            }
+        }
+        let p1 = match p1o { .Some(v) => v, .None => fail SqlError { message: "invalid UTC offset '$tok'" } }
+        let hh_s = body[0..p1].clone()
+        if hh_s.len() == 0u64 { fail SqlError { message: "invalid UTC offset '$tok'" } }
+        hh = std.num.parse_i64(hh_s) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+        match p2o {
+            .Some(p2) => {
+                let mm_s = body[p1 + 1u64..p2].clone()
+                let ss_s = body[p2 + 1u64..body.len()].clone()
+                if mm_s.len() == 0u64 || ss_s.len() == 0u64 { fail SqlError { message: "invalid UTC offset '$tok'" } }
+                mm = std.num.parse_i64(mm_s) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+                ss = std.num.parse_i64(ss_s) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+            },
+            .None => {
+                let mm_s = body[p1 + 1u64..body.len()].clone()
+                if mm_s.len() == 0u64 { fail SqlError { message: "invalid UTC offset '$tok'" } }
+                mm = std.num.parse_i64(mm_s) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+            },
+        }
+    } else if body.len() == 2u64 {
+        hh = std.num.parse_i64(body) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+    } else if body.len() == 4u64 {
+        hh = std.num.parse_i64(body[0..2u64].clone()) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+        mm = std.num.parse_i64(body[2u64..4u64].clone()) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+    } else if body.len() == 6u64 {
+        hh = std.num.parse_i64(body[0..2u64].clone()) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+        mm = std.num.parse_i64(body[2u64..4u64].clone()) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+        ss = std.num.parse_i64(body[4u64..6u64].clone()) catch { _ => fail SqlError { message: "invalid UTC offset '$tok'" } }
+    } else {
+        fail SqlError { message: "invalid UTC offset '$tok'" }
+    }
+    if hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 59i64 {
+        fail SqlError { message: "invalid UTC offset '$tok'" }
+    }
+    sign * (hh * 3600i64 + mm * 60i64 + ss)
+}
+
+@derive(Copy, Eq)
+enum DstRule {
+    NoneRule
+    UsRule
+    EuRule
+    AuRule
+}
+
+struct ZoneSpec {
+    canonical: str
+    std_secs: i64
+    dst_secs: i64
+    rule: DstRule
+}
+
+fn fixed_zone(canonical: str, secs: i64) -> ZoneSpec {
+    ZoneSpec { canonical: canonical.clone(), std_secs: secs, dst_secs: secs, rule: .NoneRule }
+}
+
+fn dst_zone(canonical: str, std_secs: i64, dst_secs: i64, rule: DstRule) -> ZoneSpec {
+    ZoneSpec { canonical: canonical.clone(), std_secs: std_secs, dst_secs: dst_secs, rule: rule }
+}
+
+fn zone_spec(name: str) -> Option<ZoneSpec> {
+    let u = ascii_lower(name.trim())
+    if u == "utc" || u == "etc/utc" || u == "z" {
+        .Some(fixed_zone("UTC", 0i64))
+    } else if u == "gmt" || u == "etc/gmt" {
+        .Some(fixed_zone("GMT", 0i64))
+    } else if u == "pacific/honolulu" {
+        .Some(fixed_zone("Pacific/Honolulu", -10i64 * 3600i64))
+    } else if u == "america/phoenix" {
+        .Some(fixed_zone("America/Phoenix", -7i64 * 3600i64))
+    } else if u == "america/puerto_rico" {
+        .Some(fixed_zone("America/Puerto_Rico", -4i64 * 3600i64))
+    } else if u == "asia/bangkok" {
+        .Some(fixed_zone("Asia/Bangkok", 7i64 * 3600i64))
+    } else if u == "asia/tokyo" || u == "jst" {
+        .Some(fixed_zone("Asia/Tokyo", 9i64 * 3600i64))
+    } else if u == "asia/shanghai" || u == "asia/hong_kong" || u == "asia/singapore" {
+        let canon: str = if u == "asia/shanghai" { "Asia/Shanghai" } else if u == "asia/hong_kong" { "Asia/Hong_Kong" } else { "Asia/Singapore" }
+        .Some(fixed_zone(canon, 8i64 * 3600i64))
+    } else if u == "asia/seoul" {
+        .Some(fixed_zone("Asia/Seoul", 9i64 * 3600i64))
+    } else if u == "asia/kolkata" || u == "asia/calcutta" || u == "ist" {
+        .Some(fixed_zone("Asia/Kolkata", 5i64 * 3600i64 + 1800i64))
+    } else if u == "asia/kathmandu" {
+        .Some(fixed_zone("Asia/Kathmandu", 5i64 * 3600i64 + 2700i64))
+    } else if u == "asia/dubai" {
+        .Some(fixed_zone("Asia/Dubai", 4i64 * 3600i64))
+    } else if u == "asia/karachi" {
+        .Some(fixed_zone("Asia/Karachi", 5i64 * 3600i64))
+    } else if u == "asia/dhaka" {
+        .Some(fixed_zone("Asia/Dhaka", 6i64 * 3600i64))
+    } else if u == "europe/moscow" || u == "europe/istanbul" {
+        let canon: str = if u == "europe/moscow" { "Europe/Moscow" } else { "Europe/Istanbul" }
+        .Some(fixed_zone(canon, 3i64 * 3600i64))
+    } else if u == "africa/cairo" || u == "africa/johannesburg" {
+        let canon: str = if u == "africa/cairo" { "Africa/Cairo" } else { "Africa/Johannesburg" }
+        .Some(fixed_zone(canon, 2i64 * 3600i64))
+    } else if u == "america/sao_paulo" {
+        .Some(fixed_zone("America/Sao_Paulo", -3i64 * 3600i64))
+    } else if u == "est" {
+        .Some(fixed_zone("EST", -5i64 * 3600i64))
+    } else if u == "edt" {
+        .Some(fixed_zone("EDT", -4i64 * 3600i64))
+    } else if u == "cst" {
+        .Some(fixed_zone("CST", -6i64 * 3600i64))
+    } else if u == "cdt" {
+        .Some(fixed_zone("CDT", -5i64 * 3600i64))
+    } else if u == "mst" {
+        .Some(fixed_zone("MST", -7i64 * 3600i64))
+    } else if u == "mdt" {
+        .Some(fixed_zone("MDT", -6i64 * 3600i64))
+    } else if u == "pst" {
+        .Some(fixed_zone("PST", -8i64 * 3600i64))
+    } else if u == "pdt" {
+        .Some(fixed_zone("PDT", -7i64 * 3600i64))
+    } else if u == "america/new_york" || u == "us/eastern" {
+        .Some(dst_zone("America/New_York", -5i64 * 3600i64, -4i64 * 3600i64, .UsRule))
+    } else if u == "america/chicago" || u == "us/central" {
+        .Some(dst_zone("America/Chicago", -6i64 * 3600i64, -5i64 * 3600i64, .UsRule))
+    } else if u == "america/denver" || u == "us/mountain" {
+        .Some(dst_zone("America/Denver", -7i64 * 3600i64, -6i64 * 3600i64, .UsRule))
+    } else if u == "america/los_angeles" || u == "us/pacific" {
+        .Some(dst_zone("America/Los_Angeles", -8i64 * 3600i64, -7i64 * 3600i64, .UsRule))
+    } else if u == "america/anchorage" {
+        .Some(dst_zone("America/Anchorage", -9i64 * 3600i64, -8i64 * 3600i64, .UsRule))
+    } else if u == "america/toronto" {
+        .Some(dst_zone("America/Toronto", -5i64 * 3600i64, -4i64 * 3600i64, .UsRule))
+    } else if u == "america/vancouver" {
+        .Some(dst_zone("America/Vancouver", -8i64 * 3600i64, -7i64 * 3600i64, .UsRule))
+    } else if u == "america/detroit" {
+        .Some(dst_zone("America/Detroit", -5i64 * 3600i64, -4i64 * 3600i64, .UsRule))
+    } else if u == "europe/london" || u == "europe/dublin" || u == "europe/lisbon" || u == "gmt+0" || u == "bst" {
+        let canon: str = if u == "europe/dublin" { "Europe/Dublin" } else if u == "europe/lisbon" { "Europe/Lisbon" } else { "Europe/London" }
+        .Some(dst_zone(canon, 0i64, 3600i64, .EuRule))
+    } else if u == "europe/berlin" || u == "europe/paris" || u == "europe/madrid" || u == "europe/rome" || u == "europe/amsterdam" || u == "europe/brussels" || u == "europe/vienna" || u == "europe/stockholm" || u == "europe/warsaw" || u == "europe/prague" || u == "europe/zurich" || u == "europe/copenhagen" || u == "europe/oslo" || u == "cet" || u == "cest" {
+        let canon: str = if u == "europe/paris" { "Europe/Paris" } else if u == "europe/madrid" { "Europe/Madrid" } else if u == "europe/rome" { "Europe/Rome" } else if u == "europe/amsterdam" { "Europe/Amsterdam" } else if u == "europe/brussels" { "Europe/Brussels" } else if u == "europe/vienna" { "Europe/Vienna" } else if u == "europe/stockholm" { "Europe/Stockholm" } else if u == "europe/warsaw" { "Europe/Warsaw" } else if u == "europe/prague" { "Europe/Prague" } else if u == "europe/zurich" { "Europe/Zurich" } else if u == "europe/copenhagen" { "Europe/Copenhagen" } else if u == "europe/oslo" { "Europe/Oslo" } else { "Europe/Berlin" }
+        .Some(dst_zone(canon, 3600i64, 2i64 * 3600i64, .EuRule))
+    } else if u == "europe/athens" || u == "europe/helsinki" || u == "europe/bucharest" || u == "europe/kiev" || u == "europe/kyiv" {
+        let canon: str = if u == "europe/helsinki" { "Europe/Helsinki" } else if u == "europe/bucharest" { "Europe/Bucharest" } else if u == "europe/kyiv" || u == "europe/kiev" { "Europe/Kyiv" } else { "Europe/Athens" }
+        .Some(dst_zone(canon, 2i64 * 3600i64, 3i64 * 3600i64, .EuRule))
+    } else if u == "australia/sydney" || u == "australia/melbourne" || u == "australia/hobart" {
+        let canon: str = if u == "australia/melbourne" { "Australia/Melbourne" } else if u == "australia/hobart" { "Australia/Hobart" } else { "Australia/Sydney" }
+        .Some(dst_zone(canon, 10i64 * 3600i64, 11i64 * 3600i64, .AuRule))
+    } else {
+        .None
+    }
+}
+
+pub fn canonical_time_zone(name: str) -> Option<str> {
+    match zone_spec(name) {
+        .Some(spec) => .Some(spec.canonical.clone()),
+        .None => .None,
+    }
+}
+
+fn zone_weekday_sunday(days: i64) -> i64 {
+    floor_mod_i64(days + 4i64, 7i64)
+}
+
+fn nth_sunday_days(year: i64, month: i64, n: i64) -> i64 {
+    let first = days_from_civil(year, month, 1i64)
+    let wd = zone_weekday_sunday(first)
+    let offset = floor_mod_i64(7i64 - wd, 7i64)
+    first + offset + (n - 1i64) * 7i64
+}
+
+fn last_sunday_days(year: i64, month: i64) -> i64 {
+    let dim = days_in_month(year, month)
+    let last = days_from_civil(year, month, dim)
+    last - zone_weekday_sunday(last)
+}
+
+fn us_dst_start_utc(year: i64, std_secs: i64) -> i64 {
+    nth_sunday_days(year, 3i64, 2i64) * 86400000000i64 + 7200000000i64 - std_secs * 1000000i64
+}
+
+fn us_dst_end_utc(year: i64, dst_secs: i64) -> i64 {
+    nth_sunday_days(year, 11i64, 1i64) * 86400000000i64 + 7200000000i64 - dst_secs * 1000000i64
+}
+
+fn eu_dst_start_utc(year: i64) -> i64 {
+    last_sunday_days(year, 3i64) * 86400000000i64 + 3600000000i64
+}
+
+fn eu_dst_end_utc(year: i64) -> i64 {
+    last_sunday_days(year, 10i64) * 86400000000i64 + 3600000000i64
+}
+
+fn au_dst_start_utc(year: i64, std_secs: i64) -> i64 {
+    nth_sunday_days(year, 10i64, 1i64) * 86400000000i64 + 7200000000i64 - std_secs * 1000000i64
+}
+
+fn au_dst_end_utc(year: i64, dst_secs: i64) -> i64 {
+    nth_sunday_days(year, 4i64, 1i64) * 86400000000i64 + 3i64 * 3600000000i64 - dst_secs * 1000000i64
+}
+
+fn zone_year_of_us(us: i64) -> i64 {
+    civil_from_days(floor_div_i64(us, 86400000000i64)).0
+}
+
+fn zone_offset_at_utc(spec: ZoneSpec, utc_us: i64) -> i64 {
+    match spec.rule {
+        .NoneRule => spec.std_secs,
+        .UsRule => {
+            let year = zone_year_of_us(utc_us)
+            let start = us_dst_start_utc(year, spec.std_secs)
+            let end = us_dst_end_utc(year, spec.dst_secs)
+            if utc_us >= start && utc_us < end { spec.dst_secs } else { spec.std_secs }
+        },
+        .EuRule => {
+            let year = zone_year_of_us(utc_us)
+            let start = eu_dst_start_utc(year)
+            let end = eu_dst_end_utc(year)
+            if utc_us >= start && utc_us < end { spec.dst_secs } else { spec.std_secs }
+        },
+        .AuRule => {
+            let year = zone_year_of_us(utc_us)
+            let start = au_dst_start_utc(year, spec.std_secs)
+            let end = au_dst_end_utc(year, spec.dst_secs)
+            if utc_us < end || utc_us >= start { spec.dst_secs } else { spec.std_secs }
+        },
+    }
+}
+
+fn zone_offset_at_local(spec: ZoneSpec, local_us: i64) -> i64 {
+    match spec.rule {
+        .NoneRule => spec.std_secs,
+        .UsRule => {
+            let year = zone_year_of_us(local_us)
+            let start = us_dst_start_utc(year, spec.std_secs) + spec.std_secs * 1000000i64
+            let end = us_dst_end_utc(year, spec.dst_secs) + spec.dst_secs * 1000000i64
+            if local_us >= start && local_us < end { spec.dst_secs } else { spec.std_secs }
+        },
+        .EuRule => {
+            let year = zone_year_of_us(local_us)
+            let start = eu_dst_start_utc(year) + spec.std_secs * 1000000i64
+            let end = eu_dst_end_utc(year) + spec.dst_secs * 1000000i64
+            if local_us >= start && local_us < end { spec.dst_secs } else { spec.std_secs }
+        },
+        .AuRule => {
+            let year = zone_year_of_us(local_us)
+            let start = au_dst_start_utc(year, spec.std_secs) + spec.std_secs * 1000000i64
+            let end = au_dst_end_utc(year, spec.dst_secs) + spec.dst_secs * 1000000i64
+            if local_us < end || local_us >= start { spec.dst_secs } else { spec.std_secs }
+        },
+    }
+}
+
+pub fn timezone_local_to_utc(local_us: i64, zone: str) -> i64 fails { SqlError } {
+    let spec = match zone_spec(zone) {
+        .Some(s) => s,
+        .None => fail SqlError { message: "Unknown TimeZone '${zone}'" },
+    }
+    let off = zone_offset_at_local(spec, local_us)
+    local_us - off * 1000000i64
+}
+
+pub fn timezone_utc_to_local(utc_us: i64, zone: str) -> i64 fails { SqlError } {
+    let spec = match zone_spec(zone) {
+        .Some(s) => s,
+        .None => fail SqlError { message: "Unknown TimeZone '${zone}'" },
+    }
+    let off = zone_offset_at_utc(spec, utc_us)
+    utc_us + off * 1000000i64
+}
+
+pub fn timezone_offset_utc(utc_us: i64, zone: str) -> i64 fails { SqlError } {
+    let spec = match zone_spec(zone) {
+        .Some(s) => s,
+        .None => fail SqlError { message: "Unknown TimeZone '${zone}'" },
+    }
+    zone_offset_at_utc(spec, utc_us)
+}
+
+pub fn format_timestamptz_in_zone(us: i64, zone: str) -> str fails { SqlError } {
+    let off = timezone_offset_utc(us, zone)?
+    let local_us = us + off * 1000000i64
+    let out = format_timestamp_us(local_us)
+    if off == 0i64 {
+        out.push("+00")
+    } else {
+        if off < 0i64 { out.push("-") } else { out.push("+") }
+        let abs = if off < 0i64 { -off } else { off }
+        let hh = abs / 3600i64
+        let mm = (abs % 3600i64) / 60i64
+        let ss = abs % 60i64
+        out.push(pad_digits(hh, 2u64))
+        if mm != 0i64 || ss != 0i64 {
+            out.push(":")
+            out.push(pad_digits(mm, 2u64))
+            if ss != 0i64 {
+                out.push(":")
+                out.push(pad_digits(ss, 2u64))
+            }
+        }
+    }
+    out
+}
+
+pub fn timezone_apply(v: Value, zone: str) -> Value fails { SqlError } {
+    match v {
+        .Null => .Null,
+        .Timestamp(us) => .TimestampTz(timezone_local_to_utc(us, zone)?),
+        .Date(days) => .TimestampTz(timezone_local_to_utc(days * 86400000000i64, zone)?),
+        .TimestampTz(us) => .Timestamp(timezone_utc_to_local(us, zone)?),
+        _ => fail SqlError { message: "AT TIME ZONE requires a DATE, TIMESTAMP or TIMESTAMPTZ value" },
+    }
+}
+
+fn zone_name_offset(name: str) -> i64 fails { SqlError } {
+    match zone_spec(name) {
+        .Some(spec) => spec.std_secs,
+        .None => fail SqlError { message: "invalid time zone '$name'" },
+    }
+}
+
+fn split_timestamp_offset(s: str) -> (str, i64) fails { SqlError } {
+    let t = s.trim()
+    if t.len() > 0u64 && (t.byte(t.len() - 1u64) == 'Z' || t.byte(t.len() - 1u64) == 'z') {
+        return (t[0..t.len() - 1u64].trim().clone(), 0i64)
+    }
+    let last_ws: Option<u64> = .None
+    for i in 0..t.len() {
+        if t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == '\n' {
+            last_ws = .Some(i)
+        }
+    }
+    if last_ws is .Some(sp) {
+        let suffix = t[sp + 1u64..t.len()].trim()
+        let alpha = suffix.len() > 0u64
+        if alpha {
+            for i in 0..suffix.len() {
+                let b = suffix.byte(i)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '/' || b == '_' || b == '+' || b == '-') {
+                    alpha = false
+                }
+            }
+        }
+        if alpha && !(suffix.byte(0) >= '0' && suffix.byte(0) <= '9') {
+            let off = zone_name_offset(suffix)?
+            return (t[0..sp].trim().clone(), off)
+        }
+    }
+    let off_start: Option<u64> = .None
+    for i in 10..t.len() {
+        let b = t.byte(i)
+        if (b == '+' || b == '-') && i + 1u64 < t.len() && t.byte(i + 1u64) >= '0' && t.byte(i + 1u64) <= '9' {
+            off_start = .Some(i)
+        }
+    }
+    if off_start is .Some(pos) {
+        let off = parse_offset_suffix(t[pos..t.len()].clone())?
+        return (t[0..pos].trim().clone(), off)
+    }
+    (t, 0i64)
+}
+
+pub fn parse_timestamp_text(s: str) -> i64 fails { SqlError } {
+    let split = split_timestamp_offset(s)?
+    parse_timestamp_base(split.0, s)?
+}
+
+fn named_timestamp_zone_suffix(s: str) -> Option<(str, str)> {
+    let t = s.trim()
+    let last_ws: Option<u64> = .None
+    for i in 0..t.len() {
+        if t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == '\n' {
+            last_ws = .Some(i)
+        }
+    }
+    match last_ws {
+        .None => .None,
+        .Some(sp) => {
+            let suffix = t[sp + 1u64..t.len()].trim()
+            let alpha = suffix.len() > 0u64
+            if alpha {
+                for i in 0..suffix.len() {
+                    let b = suffix.byte(i)
+                    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '/' || b == '_' || b == '+' || b == '-') {
+                        alpha = false
+                    }
+                }
+            }
+            if alpha && !(suffix.byte(0) >= '0' && suffix.byte(0) <= '9') {
+                .Some((t[0..sp].trim().clone(), suffix.clone()))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn parse_timestamptz_text(s: str) -> i64 fails { SqlError } {
+    match named_timestamp_zone_suffix(s) {
+        .Some(pair) => {
+            if canonical_time_zone(pair.1.clone()) is .Some(_) {
+                let local_us = parse_timestamp_base(pair.0, s)?
+                return timezone_local_to_utc(local_us, pair.1)?
+            }
+        },
+        .None => (),
+    }
+    let split = split_timestamp_offset(s)?
+    let local_us = parse_timestamp_base(split.0, s)?
+    let off = split.1
+    if off > 0i64 && local_us < -9223372036854775807i64 - 1i64 + off * 1000000i64 {
+        fail SqlError { message: "TIMESTAMPTZ out of range" }
+    }
+    if off < 0i64 && local_us > 9223372036854775807i64 + off * 1000000i64 {
+        fail SqlError { message: "TIMESTAMPTZ out of range" }
+    }
+    local_us - off * 1000000i64
+}
+
+fn parse_timestamp_base(core: str, original: str) -> i64 fails { SqlError } {
+    let trimmed = core.trim()
+    let mut_clean = trimmed.clone()
+    if mut_clean.len() > 0u64 && (mut_clean.byte(mut_clean.len() - 1u64) == 'Z' || mut_clean.byte(mut_clean.len() - 1u64) == 'z') {
+        mut_clean = mut_clean[0..mut_clean.len() - 1u64].clone()
+    }
+    let t = mut_clean.trim()
+    let sep: Option<u64> = .None
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == 'T' || b == 't' {
+            if sep is .None {
+                sep = .Some(i)
+            }
+        }
+    }
+    match sep {
+        .None => return parse_date_text(t)? * 86400000000i64,
+        .Some(pos) => {
+            let days = parse_date_text(t[0..pos].clone())?
+            let time = t[pos + 1u64..t.len()].trim()
+            if time.len() < 5u64 {
+                fail SqlError { message: "invalid TIMESTAMP '$original'" }
+            }
+            let c1_opt: Option<u64> = .None
+            let c2_opt: Option<u64> = .None
+            for i in 0..time.len() {
+                if time.byte(i) == ':' {
+                    if c1_opt is .None { c1_opt = .Some(i) } else if c2_opt is .None { c2_opt = .Some(i) }
+                }
+            }
+            let cp1 = match c1_opt { .Some(v) => v, .None => fail SqlError { message: "invalid TIMESTAMP '$original'" } }
+            let hh = parse_i64_part(time[0..cp1].clone(), "TIMESTAMP hour")?
+            let cp2 = match c2_opt { .Some(v) => v, .None => fail SqlError { message: "invalid TIMESTAMP '$original'" } }
+            let mm = parse_i64_part(time[cp1 + 1u64..cp2].clone(), "TIMESTAMP minute")?
+            let rest = time[cp2 + 1u64..time.len()].clone()
+            let dot: Option<u64> = .None
+            for i in 0..rest.len() {
+                if rest.byte(i) == '.' {
+                    dot = .Some(i)
+                }
+            }
+            let sec_str = match dot {
+                .Some(dp) => rest[0..dp].clone(),
+                .None => rest.clone(),
+            }
+            let ss = parse_i64_part(sec_str, "TIMESTAMP second")?
+            if hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 59i64 {
+                fail SqlError { message: "invalid TIMESTAMP '$original': time out of range" }
+            }
+            let micros: i64 = match dot {
+                .Some(dp) => {
+                    let frac = rest[dp + 1u64..rest.len()].clone()
+                    if frac.len() == 0u64 {
+                        fail SqlError { message: "invalid TIMESTAMP '$original': empty fraction" }
+                    }
+                    let padded = frac.clone()
+                    while padded.len() < 6u64 {
+                        padded.push("0")
+                    }
+                    parse_i64_part(padded[0..6u64].clone(), "TIMESTAMP fraction")?
+                },
+                .None => 0i64,
+            }
+            days * 86400000000i64 + (hh * 3600i64 + mm * 60i64 + ss) * 1000000i64 + micros
+        },
+    }
+}
+
+pub fn interval_normalized(months: i64, days: i64, micros: i64) -> (i64, i64) {
+    let day_us = 86400000000i64
+    let carry = floor_div_i64(micros, day_us)
+    let rem = floor_mod_i64(micros, day_us)
+    (months * 30i64 + days + carry, rem)
+}
+
+pub fn interval_compare_values(am: i64, ad: i64, au: i64, bm: i64, bd: i64, bu: i64) -> Ordering {
+    let na = interval_normalized(am, ad, au)
+    let nb = interval_normalized(bm, bd, bu)
+    if na.0 < nb.0 {
+        .Less
+    } else if na.0 > nb.0 {
+        .Greater
+    } else if na.1 < nb.1 {
+        .Less
+    } else if na.1 > nb.1 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn interval_plural(n: i64, one: str, many: str) -> str {
+    if n == 1i64 || n == -1i64 { one.clone() } else { many.clone() }
+}
+
+pub fn format_interval(months: i64, days: i64, micros: i64) -> str {
+    let out = ""
+    let years = months / 12i64
+    let rem_months = months % 12i64
+    if years != 0i64 {
+        out.push("${years} ")
+        out.push(interval_plural(years, "year", "years"))
+    }
+    if rem_months != 0i64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${rem_months} ")
+        out.push(interval_plural(rem_months, "month", "months"))
+    }
+    if days != 0i64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("${days} ")
+        out.push(interval_plural(days, "day", "days"))
+    }
+    if micros != 0i64 || out.len() == 0u64 {
+        if out.len() > 0u64 { out.push(" ") }
+        let neg = micros < 0i64
+        let abs_us = if neg { 0i64 - micros } else { micros }
+        let total_sec = abs_us / 1000000i64
+        let us = abs_us % 1000000i64
+        let hh = total_sec / 3600i64
+        let mm = (total_sec % 3600i64) / 60i64
+        let ss = total_sec % 60i64
+        if neg { out.push("-") }
+        out.push(pad_digits(hh, 2u64))
+        out.push(":")
+        out.push(pad_digits(mm, 2u64))
+        out.push(":")
+        out.push(pad_digits(ss, 2u64))
+        if us != 0i64 {
+            let frac = pad_digits(us, 6u64)
+            let end = frac.len()
+            while end > 0u64 && frac.byte(end - 1u64) == '0' {
+                end -= 1u64
+            }
+            out.push(".")
+            if end > 0u64 { out.push(frac[0..end].clone()) }
+        }
+    }
+    out
+}
+
+fn interval_norm_unit(unit: str) -> str {
+    let u = ascii_lower(unit.trim())
+    if u == "millennium" || u == "millenniums" || u == "millennia" {
+        "millennium"
+    } else if u == "century" || u == "centuries" {
+        "century"
+    } else if u == "decade" || u == "decades" {
+        "decade"
+    } else if u == "y" || u == "yr" || u == "yrs" || u == "year" || u == "years" {
+        "year"
+    } else if u == "mon" || u == "mons" || u == "month" || u == "months" {
+        "month"
+    } else if u == "w" || u == "wk" || u == "wks" || u == "week" || u == "weeks" {
+        "week"
+    } else if u == "d" || u == "day" || u == "days" {
+        "day"
+    } else if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" {
+        "hour"
+    } else if u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes" {
+        "minute"
+    } else if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" {
+        "second"
+    } else if u == "ms" || u == "msec" || u == "msecs" || u == "msecond" || u == "mseconds" || u == "millisecond" || u == "milliseconds" {
+        "millisecond"
+    } else if u == "us" || u == "usec" || u == "usecs" || u == "usecond" || u == "useconds" || u == "microsecond" || u == "microseconds" {
+        "microsecond"
+    } else {
+        ""
+    }
+}
+
+pub fn is_interval_unit_word(w: str) -> bool {
+    interval_norm_unit(w).len() > 0u64
+}
+
+fn interval_unit_value(amount: str, unit: str) -> (i64, i64, i64) fails { SqlError } {
+    let u = interval_norm_unit(unit)
+    if u.len() == 0u64 {
+        fail SqlError { message: "interval extract specifier '$unit' not recognized" }
+    }
+    let t = amount.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "invalid interval amount '$amount'" }
+    }
+    let as_int: Option<i64> = try { .Some(std.num.parse_i64(t.clone())?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+    if as_int is .Some(n) {
+        if u == "millennium" { return (n * 12000i64, 0i64, 0i64) }
+        if u == "century" { return (n * 1200i64, 0i64, 0i64) }
+        if u == "decade" { return (n * 120i64, 0i64, 0i64) }
+        if u == "year" { return (n * 12i64, 0i64, 0i64) }
+        if u == "month" { return (n, 0i64, 0i64) }
+        if u == "week" { return (0i64, n * 7i64, 0i64) }
+        if u == "day" { return (0i64, n, 0i64) }
+        if u == "hour" { return (0i64, 0i64, n * 3600000000i64) }
+        if u == "minute" { return (0i64, 0i64, n * 60000000i64) }
+        if u == "second" { return (0i64, 0i64, n * 1000000i64) }
+        if u == "millisecond" { return (0i64, 0i64, n * 1000i64) }
+        return (0i64, 0i64, n)
+    }
+    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+        fail SqlError { message: "interval value out of range" }
+    }
+    let f = std.num.parse_f64(t.clone()) catch { _ => fail SqlError { message: "invalid interval amount '$amount'" } }
+    if !std.f64.is_finite(f) || f >= 9223372036854775808.0 || f < -9223372036854775808.0 {
+        fail SqlError { message: "interval value out of range" }
+    }
+    if u == "millennium" || u == "century" || u == "decade" {
+        let factor = if u == "millennium" { 12000.0 } else if u == "century" { 1200.0 } else { 120.0 }
+        let months_f = (f * factor).round()
+        if months_f > 2147483647.0 || months_f < -2147483648.0 {
+            fail SqlError { message: "interval value out of range" }
+        }
+        return (months_f.to_i64(), 0i64, 0i64)
+    }
+    if u == "year" {
+        let months_f = (f * 12.0).round()
+        if months_f > 2147483647.0 || months_f < -2147483648.0 {
+            fail SqlError { message: "interval value out of range" }
+        }
+        return (months_f.to_i64(), 0i64, 0i64)
+    }
+    if u == "month" {
+        let total_days_f = f * 30.0
+        let whole_days = total_days_f.to_i64()
+        let frac = total_days_f - whole_days.to_f64()
+        let micros = (frac * 86400000000.0).round().to_i64()
+        return (0i64, whole_days, micros)
+    }
+    if u == "week" { return (0i64, 0i64, (f * 604800000000.0).round().to_i64()) }
+    if u == "day" { return (0i64, 0i64, (f * 86400000000.0).round().to_i64()) }
+    if u == "hour" { return (0i64, 0i64, (f * 3600000000.0).round().to_i64()) }
+    if u == "minute" { return (0i64, 0i64, (f * 60000000.0).round().to_i64()) }
+    if u == "second" { return (0i64, 0i64, (f * 1000000.0).round().to_i64()) }
+    if u == "millisecond" { return (0i64, 0i64, (f * 1000.0).round().to_i64()) }
+    (0i64, 0i64, f.to_i64())
+}
+
+fn interval_hms_us(token: str) -> i64 fails { SqlError } {
+    let t = token.trim()
+    let neg = t.starts_with("-")
+    let body = if neg || t.starts_with("+") { t[1u64..t.len()].clone() } else { t.clone() }
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    for i in 0..body.len() {
+        if body.byte(i) == ':' {
+            if c1 is .None { c1 = .Some(i) } else if c2 is .None { c2 = .Some(i) }
+        }
+    }
+    let p1 = match c1 { .Some(v) => v, .None => fail SqlError { message: "invalid interval '$token'" } }
+    let p2 = match c2 { .Some(v) => v, .None => fail SqlError { message: "invalid interval '$token'" } }
+    let hour_s = body[0..p1].clone().trim()
+    let min_s = body[p1 + 1u64..p2].clone().trim()
+    let sec_s = body[p2 + 1u64..body.len()].clone().trim()
+    let hh = if hour_s.len() == 0u64 { 0i64 } else { std.num.parse_i64(hour_s) catch { _ => fail SqlError { message: "invalid interval hour '$token'" } } }
+    let mm = if min_s.len() == 0u64 { 0i64 } else { std.num.parse_i64(min_s) catch { _ => fail SqlError { message: "invalid interval minute '$token'" } } }
+    let dot: Option<u64> = .None
+    for i in 0..sec_s.len() {
+        if sec_s.byte(i) == '.' { dot = .Some(i) }
+    }
+    let sec_whole_s = match dot { .Some(dp) => sec_s[0..dp].clone(), .None => sec_s.clone() }
+    let ss = if sec_whole_s.len() == 0u64 { 0i64 } else { std.num.parse_i64(sec_whole_s) catch { _ => fail SqlError { message: "invalid interval second '$token'" } } }
+    let us: i64 = match dot {
+        .Some(dp) => {
+            let padded = sec_s[dp + 1u64..sec_s.len()].clone()
+            while padded.len() < 6u64 { padded.push("0") }
+            parse_i64_part(padded[0..6u64].clone(), "INTERVAL fraction")?
+        },
+        .None => 0i64,
+    }
+    if hh < 0i64 || hh > 2147483647i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 59i64 {
+        fail SqlError { message: "invalid interval '$token'" }
+    }
+    let total = (hh * 3600i64 + mm * 60i64 + ss) * 1000000i64 + us
+    if neg { 0i64 - total } else { total }
+}
+
+fn split_interval_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= s.len() { break }
+        let start = i
+        while i < s.len() && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn parse_interval_text(s: str) -> (i64, i64, i64) fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to INTERVAL" }
+    }
+    let clean = if t.starts_with("@") { t[1u64..t.len()].clone() } else { t.clone() }
+    let low = ascii_lower(clean.clone())
+    let mut_body = clean.clone()
+    let negate = low.ends_with("ago")
+    if negate {
+        mut_body = clean[0..clean.len() - 3u64].trim().clone()
+    }
+    if mut_body.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to INTERVAL" }
+    }
+    let tokens = split_interval_tokens(mut_body)
+    let months: i64 = 0i64
+    let days: i64 = 0i64
+    let micros: i64 = 0i64
+    let i = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        if tok.contains(":") {
+            micros += interval_hms_us(tok)?
+            i += 1u64
+            continue
+        }
+        let num_end = 0u64
+        while num_end < tok.len() {
+            let b = tok.byte(num_end)
+            if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+                num_end += 1u64
+            } else {
+                break
+            }
+        }
+        if num_end == 0u64 {
+            fail SqlError { message: "Could not convert string '$s' to INTERVAL" }
+        }
+        let amount = tok[0..num_end].clone()
+        let suffix = tok[num_end..tok.len()].clone()
+        let unit = if suffix.len() > 0u64 {
+            suffix
+        } else if i + 1u64 < tokens.len() {
+            i += 1u64
+            tokens[i].clone()
+        } else {
+            "second"
+        }
+        let part = interval_unit_value(amount, unit)?
+        months += part.0
+        days += part.1
+        micros += part.2
+        i += 1u64
+    }
+    if negate && micros == -9223372036854775807i64 - 1i64 {
+        fail SqlError { message: "AGO interval value is out of range" }
+    }
+    let fm = if negate { 0i64 - months } else { months }
+    let fd = if negate { 0i64 - days } else { days }
+    let fu = if negate { 0i64 - micros } else { micros }
+    validate_interval_parts(fm, fd, fu)?
+}
+
+fn validate_interval_parts(months: i64, days: i64, micros: i64) -> (i64, i64, i64) fails { SqlError } {
+    if months < -2147483648i64 || months > 2147483647i64 {
+        fail SqlError { message: "interval months out of range" }
+    }
+    if days < -2147483648i64 || days > 2147483647i64 {
+        fail SqlError { message: "interval days out of range" }
+    }
+    (months, days, micros)
+}
+
+pub fn parse_interval_with_unit(s: str, unit: str) -> (i64, i64, i64) fails { SqlError } {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        fail SqlError { message: "Could not convert string '$s' to INTERVAL" }
+    }
+    let parts = interval_unit_value(t, unit)?
+    validate_interval_parts(parts.0, parts.1, parts.2)?
+}
+
+pub fn add_interval_to_timestamp_us(ts_us: i64, months: i64, days: i64, micros: i64) -> i64 fails { SqlError } {
+    let day_us = 86400000000i64
+    let old_days = floor_div_i64(ts_us, day_us)
+    let time_of_day = floor_mod_i64(ts_us, day_us)
+    let civil = civil_from_days(old_days)
+    let total_months = civil.0 * 12i64 + (civil.1 - 1i64) + months
+    let new_year = floor_div_i64(total_months, 12i64)
+    let new_month = floor_mod_i64(total_months, 12i64) + 1i64
+    let dim = days_in_month(new_year, new_month)
+    let new_day = if civil.2 > dim { dim } else { civil.2 }
+    let base_days = days_from_civil(new_year, new_month, new_day) + days
+    let added = time_of_day + micros
+    let carry_days = floor_div_i64(added, day_us)
+    let rem = floor_mod_i64(added, day_us)
+    let total_days = base_days + carry_days
+    if total_days > 106751991i64 || total_days < -106751991i64 {
+        fail SqlError { message: "interval result out of range for TIMESTAMP" }
+    }
+    total_days * day_us + rem
+}
+
+pub fn floor_mod_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        r + b
+    } else {
+        r
+    }
+}
+
+pub fn date_days_to_timestamp_us(days: i64) -> i64 fails { SqlError } {
+    if days > 106751991i64 || days < -106751991i64 {
+        fail SqlError { message: "Date out of range for TIMESTAMP" }
+    }
+    days * 86400000000i64
+}
+
+pub fn format_time_us(us: i64) -> str {
+    let rem = floor_mod_i64(us, 86400000000i64)
+    let total_sec = rem / 1000000i64
+    let micros = rem % 1000000i64
+    let hh = total_sec / 3600i64
+    let mm = (total_sec % 3600i64) / 60i64
+    let ss = total_sec % 60i64
+    let out = "${pad_digits(hh, 2u64)}:${pad_digits(mm, 2u64)}:${pad_digits(ss, 2u64)}"
+    if micros != 0i64 {
+        let frac = pad_digits(micros, 6u64)
+        let end = frac.len()
+        while end > 0u64 && frac.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        out.push(".")
+        if end > 0u64 {
+            out.push(frac[0..end].clone())
+        }
+    }
+    out
+}
+
+pub fn parse_time_component(time: str, full: str) -> i64 fails { SqlError } {
+    let t = time.trim()
+    if t.len() < 5u64 {
+        fail SqlError { message: "invalid TIME '$full'" }
+    }
+    let c1_opt: Option<u64> = .None
+    let c2_opt: Option<u64> = .None
+    for i in 0..t.len() {
+        if t.byte(i) == ':' {
+            if c1_opt is .None { c1_opt = .Some(i) } else if c2_opt is .None { c2_opt = .Some(i) }
+        }
+    }
+    let cp1 = match c1_opt { .Some(v) => v, .None => fail SqlError { message: "invalid TIME '$full'" } }
+    let cp2 = match c2_opt { .Some(v) => v, .None => fail SqlError { message: "invalid TIME '$full'" } }
+    let hh = parse_i64_part(t[0..cp1].clone(), "TIME hour")?
+    let mm = parse_i64_part(t[cp1 + 1u64..cp2].clone(), "TIME minute")?
+    let rest = t[cp2 + 1u64..t.len()].clone()
+    let dot: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == '.' {
+            dot = .Some(i)
+        }
+    }
+    let sec_str = match dot { .Some(dp) => rest[0..dp].clone(), .None => rest.clone() }
+    let ss = parse_i64_part(sec_str, "TIME second")?
+    if hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 59i64 {
+        fail SqlError { message: "invalid TIME '$full': time out of range" }
+    }
+    let micros: i64 = match dot {
+        .Some(dp) => {
+            let frac = rest[dp + 1u64..rest.len()].clone()
+            if frac.len() == 0u64 {
+                fail SqlError { message: "invalid TIME '$full': empty fraction" }
+            }
+            let padded = frac.clone()
+            while padded.len() < 6u64 {
+                padded.push("0")
+            }
+            parse_i64_part(padded[0..6u64].clone(), "TIME fraction")?
+        },
+        .None => 0i64,
+    }
+    (hh * 3600i64 + mm * 60i64 + ss) * 1000000i64 + micros
+}
+
+pub fn parse_time_text(s: str) -> i64 fails { SqlError } {
+    let t = s.trim()
+    let mut_clean = t.clone()
+    if mut_clean.len() > 0u64 && (mut_clean.byte(mut_clean.len() - 1u64) == 'Z' || mut_clean.byte(mut_clean.len() - 1u64) == 'z') {
+        mut_clean = mut_clean[0..mut_clean.len() - 1u64].clone()
+    }
+    parse_time_component(mut_clean, s)?
+}
+
+pub fn iso_week_info(days: i64) -> (i64, i64) {
+    let dow = floor_mod_i64(days + 4i64, 7i64)
+    let iso_dow = if dow == 0i64 { 7i64 } else { dow }
+    let thursday = days + (4i64 - iso_dow)
+    let iso_year = civil_from_days(thursday).0
+    let jan1 = days_from_civil(iso_year, 1i64, 1i64)
+    let thu_doy = thursday - jan1 + 1i64
+    let week = (thu_doy - 1i64) / 7i64 + 1i64
+    (iso_year, week)
+}
+
+pub fn date_part_value(part: str, v: Value) -> Value fails { SqlError } {
+    let p = ascii_lower(part.trim())
+    let time_us: i64 = match v {
+        .Time(us) => us,
+        .Timestamp(us) => floor_mod_i64(us, 86400000000i64),
+        .TimestampTz(us) => floor_mod_i64(us, 86400000000i64),
+        .Date(d) => d * 86400000000i64,
+        _ => fail SqlError { message: "date_part expects a DATE/TIME/TIMESTAMP argument" },
+    }
+    let days: i64 = match v {
+        .Date(d) => d,
+        .Timestamp(us) => floor_div_i64(us, 86400000000i64),
+        .TimestampTz(us) => floor_div_i64(us, 86400000000i64),
+        .Time(_) => 0i64,
+        _ => 0i64,
+    }
+    let parts = civil_from_days(days)
+    let y = parts.0
+    let mo = parts.1
+    let d = parts.2
+    let total_sec = time_us / 1000000i64
+    let micros = time_us % 1000000i64
+    let hh = total_sec / 3600i64
+    let mi = (total_sec % 3600i64) / 60i64
+    let ss = total_sec % 60i64
+    if p == "epoch" {
+        match v {
+            .Time(us) => return .Int(floor_div_i64(us, 1000000i64)),
+            .Timestamp(us) => return .Int(floor_div_i64(us, 1000000i64)),
+            .TimestampTz(us) => return .Int(floor_div_i64(us, 1000000i64)),
+            .Date(days) => return .Int(days * 86400i64),
+            _ => (),
+        }
+    } else if p == "hour" {
+        return .Int(hh)
+    } else if p == "minute" {
+        return .Int(mi)
+    } else if p == "second" || p == "seconds" {
+        return .Int(ss)
+    } else if p == "millisecond" || p == "milliseconds" {
+        return .Int(ss * 1000i64 + micros / 1000i64)
+    } else if p == "microsecond" || p == "microseconds" {
+        return .Int(ss * 1000000i64 + micros)
+    } else if p == "year" {
+        return .Int(y)
+    } else if p == "month" {
+        return .Int(mo)
+    } else if p == "day" || p == "dayofmonth" {
+        return .Int(d)
+    } else if p == "quarter" {
+        return .Int((mo - 1i64) / 3i64 + 1i64)
+    } else if p == "dow" || p == "dayofweek" {
+        return .Int(floor_mod_i64(days + 4i64, 7i64))
+    } else if p == "isodow" {
+        let dow = floor_mod_i64(days + 4i64, 7i64)
+        return .Int(if dow == 0i64 { 7i64 } else { dow })
+    } else if p == "doy" || p == "dayofyear" {
+        return .Int(days - days_from_civil(y, 1i64, 1i64) + 1i64)
+    } else if p == "week" || p == "weekofyear" {
+        return .Int(iso_week_info(days).1)
+    } else if p == "isoyear" {
+        return .Int(iso_week_info(days).0)
+    } else if p == "yearweek" {
+        let info = iso_week_info(days)
+        return .Int(info.0 * 100i64 + info.1)
+    } else if p == "decade" {
+        return .Int(floor_div_i64(y, 10i64))
+    } else if p == "century" {
+        return .Int(floor_div_i64(y - 1i64, 100i64) + 1i64)
+    } else if p == "millennium" {
+        return .Int(floor_div_i64(y - 1i64, 1000i64) + 1i64)
+    }
+    fail SqlError { message: "unsupported date_part field '$part'" }
+}
+
+pub fn date_trunc_timestamp_us(part: str, ts_us: i64) -> i64 fails { SqlError } {
+    let p = ascii_lower(part.trim())
+    let days = floor_div_i64(ts_us, 86400000000i64)
+    let rem = ts_us - days * 86400000000i64
+    let parts = civil_from_days(days)
+    let y = parts.0
+    let mo = parts.1
+    if p == "year" {
+        return date_days_to_timestamp_us(days_from_civil(y, 1i64, 1i64))?
+    } else if p == "quarter" {
+        let qm = ((mo - 1i64) / 3i64) * 3i64 + 1i64
+        return date_days_to_timestamp_us(days_from_civil(y, qm, 1i64))?
+    } else if p == "month" {
+        return date_days_to_timestamp_us(days_from_civil(y, mo, 1i64))?
+    } else if p == "week" {
+        let dow = floor_mod_i64(days + 4i64, 7i64)
+        let offset = floor_mod_i64(dow + 6i64, 7i64)
+        return date_days_to_timestamp_us(days - offset)?
+    } else if p == "isoyear" {
+        // ISO year of the Thursday in the current Monday-based week.
+        let dow = floor_mod_i64(days + 4i64, 7i64)
+        let offset = floor_mod_i64(dow + 6i64, 7i64)
+        let thu = days - offset + 3i64
+        let y_iso = civil_from_days(thu).0
+        return date_days_to_timestamp_us(days_from_civil(y_iso, 1i64, 1i64))?
+    } else if p == "day" {
+        return date_days_to_timestamp_us(days)?
+    } else if p == "hour" {
+        let hstart = rem - (rem % 3600000000i64)
+        return days * 86400000000i64 + hstart
+    } else if p == "minute" {
+        let mstart = rem - (rem % 60000000i64)
+        return days * 86400000000i64 + mstart
+    } else if p == "second" {
+        let sstart = rem - (rem % 1000000i64)
+        return days * 86400000000i64 + sstart
+    }
+    fail SqlError { message: "unsupported date_trunc field '$part'" }
+}
+
+test "values cast and render" {
+    assert value_identical(cast_value(.Text("42"), .Integer)?, .Int(42))
+    assert value_identical(cast_value(.Int(3), .Double)?, .Float(3.0))
+    assert value_identical(cast_value(.Bool(true), .Varchar)?, .Text("true"))
+    assert format_float(2.5) == "2.5"
+    assert format_float(2.0) == "2.0"
+}
+
+test "column stores typed values and nulls" {
+    let c = Column.new(.Integer)
+    c.push(.Int(7))
+    c.push(.Null)
+    c.push_cast(.Text("9"))?
+    assert c.len() == 3
+    assert value_identical(c.get(0), .Int(7))
+    assert value_identical(c.get(1), .Null)
+    assert value_identical(c.get(2), .Int(9))
+}
+
+test "schema resolves qualified and ambiguous names" {
+    let s = Schema.empty()
+    s.push(Field { name: "id", table: "a", ty: .Integer })
+    s.push(Field { name: "id", table: "b", ty: .Integer })
+    assert s.resolve("a", "ID")? == .Some(0)
+    assert s.resolve("b", "id")? == .Some(1)
+    let ambiguous = try {
+        let _ = s.resolve("", "id")?
+        false
+    } catch {
+        SqlError { .. } => true,
+    }
+    assert ambiguous
+}

@@ -1,0 +1,137 @@
+namespace duckblood.multi_schema_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "multi-schema tables views DML and search_path" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.t(a INTEGER, b VARCHAR); CREATE TABLE s2.t(a INTEGER, b VARCHAR); INSERT INTO s1.t VALUES (1,'one'),(2,'two'); INSERT INTO s2.t VALUES (10,'ten'),(20,'twenty');")?
+    assert row_str(q(mut s, "SELECT a, b FROM s1.t ORDER BY a")?, 0) == "1|one"
+    assert row_str(q(mut s, "SELECT a, b FROM s2.t ORDER BY a")?, 1) == "20|twenty"
+    assert expect_error(mut s, "SELECT * FROM t")
+    let _ = exec_script(mut s, "SET search_path = 's2, s1';")?
+    assert row_str(q(mut s, "SELECT a, b FROM t ORDER BY a")?, 0) == "10|ten"
+    let _ = exec_script(mut s, "SET search_path = 's1, main';")?
+    assert row_str(q(mut s, "SELECT a, b FROM t ORDER BY a")?, 0) == "1|one"
+    let _ = exec_script(mut s, "UPDATE s1.t SET b = 'ONE' WHERE a = 1; DELETE FROM s1.t WHERE a = 2; INSERT INTO s1.t VALUES (3, 'three');")?
+    let sr = q(mut s, "SELECT a, b FROM s1.t ORDER BY a")?
+    assert sr.rows() == 2 && row_str(sr, 0) == "1|ONE" && row_str(sr, 1) == "3|three"
+    let _ = exec_script(mut s, "CREATE VIEW s1.v(x, y) AS SELECT a, b FROM s1.t WHERE a > 0;")?
+    assert row_str(q(mut s, "SELECT x, y FROM s1.v ORDER BY x")?, 0) == "1|ONE"
+    let _ = exec_script(mut s, "UPDATE s1.v SET y = 'updated' WHERE x = 3; INSERT INTO s1.v VALUES (4, 'four');")?
+    assert row_str(q(mut s, "SELECT b FROM s1.t WHERE a = 3")?, 0) == "updated"
+    assert row_str(q(mut s, "SELECT y FROM s1.v WHERE x = 4")?, 0) == "four"
+    let _ = exec_script(mut s, "RESET search_path;")?
+    assert s.db.search_path == ["temp", "main"]
+    assert expect_error(mut s, "SELECT * FROM t")
+}
+
+test "schema cascade restrict indexes and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.t(a INTEGER, b INTEGER); INSERT INTO s1.t VALUES (1,10),(2,20); CREATE INDEX s1.idx ON s1.t(a); CREATE VIEW s1.v AS SELECT a FROM s1.t; CREATE TABLE s2.keep(k INTEGER); INSERT INTO s2.keep VALUES (7);")?
+    assert row_str(q(mut s, "SELECT b FROM s1.t WHERE a = 2")?, 0) == "20"
+    assert expect_error(mut s, "DROP SCHEMA s1")
+    let _ = exec_script(mut s, "DROP SCHEMA s1 CASCADE;")?
+    assert expect_error(mut s, "SELECT * FROM s1.t")
+    assert expect_error(mut s, "SELECT * FROM s1.v")
+    assert row_str(q(mut s, "SELECT k FROM s2.keep")?, 0) == "7"
+    let _ = exec_script(mut s, "CREATE SCHEMA s3; CREATE TABLE s3.x(v INTEGER); INSERT INTO s3.x VALUES (9);")?
+    assert expect_error(mut s, "SET search_path = 'missing_schema'")
+    assert !s.db.search_path.contains("missing_schema")
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/multi_schema.dbld")?
+        let loaded = duckblood.persist.load_database("/multi_schema.dbld")?
+        assert loaded.has_schema("s2") && loaded.has_schema("s3") && !loaded.has_schema("s1")
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT k FROM s2.keep")?, 0) == "7"
+        assert row_str(q(mut s2, "SELECT v FROM s3.x")?, 0) == "9"
+        let _ = exec_script(mut s2, "SET search_path = 's3, s2'; INSERT INTO x VALUES (11);")?
+        assert row_str(q(mut s2, "SELECT COUNT(*) FROM x")?, 0) == "2"
+        let _ = exec_script(mut s2, "DROP TABLE s3.x;")?
+        assert expect_error(mut s2, "SELECT * FROM s3.x")
+    }
+}
+
+test "multi-schema validation errors" {
+    let s = duckblood.executor.Session.new()
+    assert expect_error(mut s, "CREATE TABLE missing.t(a INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE temp.bad(a INTEGER)")
+    let _ = exec_script(mut s, "CREATE SCHEMA s1; CREATE TABLE s1.t(a INTEGER);")?
+    assert expect_error(mut s, "CREATE TABLE s1.t(a INTEGER)")
+    assert expect_error(mut s, "DROP TABLE s1.nope")
+    let _ = exec_script(mut s, "DROP TABLE IF EXISTS s1.nope; CREATE TABLE s1.t2(b INTEGER); DROP TABLE s1.t2;")?
+    assert expect_error(mut s, "SET search_path = ',,'")
+}
+
+test "nested schema paths parent validation and recursive drop" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA s1; CREATE SCHEMA s1.child; CREATE SCHEMA memory.s1.child2; CREATE SCHEMA s1.child.grandchild;")?
+    assert s.db.has_schema("s1") && s.db.has_schema("s1.child") && s.db.has_schema("s1.child2") && s.db.has_schema("s1.child.grandchild")
+    assert expect_error(mut s, "CREATE SCHEMA s1.child")
+    assert expect_error(mut s, "CREATE SCHEMA does_not_exist.child")
+    assert expect_error(mut s, "CREATE SCHEMA s1.missing.grandchild")
+    let _ = exec_script(mut s, "CREATE TABLE s1.child.t(i INTEGER); INSERT INTO s1.child.t VALUES (1),(2); CREATE TABLE s1.child.grandchild.g(v INTEGER); INSERT INTO s1.child.grandchild.g VALUES (9); CREATE TABLE s1.child2.c(k INTEGER); INSERT INTO s1.child2.c VALUES (4); CREATE VIEW s1.child.v AS SELECT i * 10 AS x FROM s1.child.t;")?
+    let _ = exec_script(mut s, "SET schema = 's1.child';")?
+    assert row_str(q(mut s, "SELECT current_schema()")?, 0) == "s1.child"
+    assert row_str(q(mut s, "SELECT i FROM t ORDER BY i")?, 1) == "2"
+    let _ = exec_script(mut s, "SET search_path = 's1.child.grandchild, main';")?
+    assert row_str(q(mut s, "SELECT current_setting('schema')")?, 0) == "s1.child.grandchild"
+    assert row_str(q(mut s, "SELECT v FROM g")?, 0) == "9"
+    let _ = exec_script(mut s, "RESET schema;")?
+    assert s.db.search_path == ["temp", "main"]
+    assert expect_error(mut s, "SET schema = 's1.missing'")
+    assert expect_error(mut s, "DROP SCHEMA s1.child")
+    assert expect_error(mut s, "DROP SCHEMA s1")
+    let _ = exec_script(mut s, "DROP SCHEMA s1 CASCADE;")?
+    assert !s.db.has_schema("s1") && !s.db.has_schema("s1.child") && !s.db.has_schema("s1.child2") && !s.db.has_schema("s1.child.grandchild")
+    assert expect_error(mut s, "SELECT * FROM s1.child.t")
+    assert expect_error(mut s, "SELECT * FROM s1.child.v")
+    provide { std.sys.MemFs } {
+        let _ = exec_script(mut s, "CREATE SCHEMA p1; CREATE SCHEMA p1.p2; CREATE TABLE p1.p2.t(q INTEGER); INSERT INTO p1.p2.t VALUES (7); CREATE INDEX p1.p2.idx ON p1.p2.t(q);")?
+        duckblood.persist.save_database(s.db, "/nested_schema.dbld")?
+        let loaded = duckblood.persist.load_database("/nested_schema.dbld")?
+        assert loaded.has_schema("p1") && loaded.has_schema("p1.p2")
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT q FROM p1.p2.t WHERE q = 7")?, 0) == "7"
+        let _ = exec_script(mut s2, "SET schema = 'p1.p2'; INSERT INTO t VALUES (8);")?
+        assert row_str(q(mut s2, "SELECT COUNT(*) FROM t")?, 0) == "2"
+    }
+}

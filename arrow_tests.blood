@@ -1,0 +1,409 @@
+namespace duckblood.arrow_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "Arrow IPC reads a pyarrow-generated multi-batch primitive fixture" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        let bytes = std.sys.Fs.read("tests/arrow_primitive_fixture.arrow")?
+        let t = duckblood.arrow.read_arrow_table(bytes.view_of())?
+        assert t.names.len() == 4
+        assert t.names[0] == "id" && t.names[1] == "score" && t.names[2] == "name" && t.names[3] == "flag"
+        assert t.types[0] == duckblood.types.DataType.Integer
+        assert t.types[1] == duckblood.types.DataType.Double
+        assert t.types[2] == duckblood.types.DataType.Varchar
+        assert t.types[3] == duckblood.types.DataType.Boolean
+        assert t.rows.len() == 4
+        assert t.rows[0][0].to_sql() == "1" && t.rows[0][1].to_sql() == "1.5"
+        assert t.rows[0][2].to_sql() == "ann" && t.rows[0][3].to_sql() == "true"
+        assert t.rows[1][1].is_null() && t.rows[1][3].to_sql() == "false"
+        assert t.rows[2][0].is_null() && t.rows[2][2].is_null() && t.rows[2][3].is_null()
+        assert t.rows[3][0].to_sql() == "4" && t.rows[3][2].to_sql() == "" && t.rows[3][3].to_sql() == "true"
+        s.db.add_file("/fixture.arrow", bytes)
+        let res = q(mut s, "SELECT id, score, name, flag FROM read_arrow('/fixture.arrow') ORDER BY id NULLS LAST")?
+        assert res.rows() == 4
+        assert row_str(res, 0) == "1|1.5|ann|true"
+        assert row_str(res, 1) == "2|NULL|bob|false"
+        assert row_str(res, 2) == "4|4.0||true"
+        assert row_str(res, 3) == "NULL|2.25|NULL|NULL"
+        let agg = q(mut s, "SELECT COUNT(*), SUM(id) FROM read_arrow('/fixture.arrow') WHERE flag IS TRUE OR flag = false")?
+        assert agg.rows() == 1 && row_str(agg, 0) == "3|7"
+        let proj = q(mut s, "SELECT name FROM read_arrow('/fixture.arrow') WHERE id = 2")?
+        assert proj.rows() == 1 && row_str(proj, 0) == "bob"
+    }
+}
+
+test "COPY FORMAT ARROW and read_arrow/read_ipc round trips and validation" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, score DOUBLE, name VARCHAR, flag BOOLEAN); INSERT INTO t VALUES (1, 1.5, 'ann', true), (2, NULL, 'bob', false), (NULL, 2.25, NULL, NULL), (4, 4.0, '', true);")?
+    let _ = exec_script(mut s, "COPY t TO '/arrow_out/t.arrow' (FORMAT ARROW); COPY (SELECT id, name FROM t WHERE id IS NOT NULL ORDER BY id) TO '/arrow_out/q.ipc' (FORMAT IPC);")?
+    let round = q(mut s, "SELECT id, score, name, flag FROM read_arrow('/arrow_out/t.arrow') ORDER BY id NULLS LAST")?
+    assert round.rows() == 4
+    assert row_str(round, 0) == "1|1.5|ann|true"
+    assert row_str(round, 1) == "2|NULL|bob|false"
+    assert row_str(round, 2) == "4|4.0||true"
+    assert row_str(round, 3) == "NULL|2.25|NULL|NULL"
+    let ipc = q(mut s, "SELECT id, name FROM read_ipc('/arrow_out/q.ipc') ORDER BY id")?
+    assert ipc.rows() == 3
+    assert row_str(ipc, 0) == "1|ann" && row_str(ipc, 2) == "4|"
+    let aliased = q(mut s, "SELECT a.x, a.z FROM read_arrow('/arrow_out/t.arrow') AS a(x, y, z, w) WHERE x = 1")?
+    assert aliased.rows() == 1 && row_str(aliased, 0) == "1|ann"
+    let filtered = q(mut s, "SELECT name FROM read_arrow('/arrow_out/t.arrow') WHERE id = 4")?
+    assert filtered.rows() == 1 && row_str(filtered, 0) == ""
+    // Multiple same-schema Arrow files can be glob-scanned.
+    let _ = exec_script(mut s, "COPY (SELECT 5 AS id, 5.5 AS score, 'eve' AS name, false AS flag) TO '/arrow_multi/a.arrow' (FORMAT ARROW); COPY (SELECT 6 AS id, 6.5 AS score, 'fay' AS name, true AS flag) TO '/arrow_multi/b.arrow' (FORMAT ARROW);")?
+    let multi = q(mut s, "SELECT COUNT(*), SUM(id), MIN(name), MAX(name) FROM read_arrow('/arrow_multi/*.arrow')")?
+    assert multi.rows() == 1 && row_str(multi, 0) == "2|11|eve|fay"
+    // Schema-only files preserve columns with zero rows.
+    let _ = exec_script(mut s, "COPY (SELECT id, score, name, flag FROM t WHERE 1 = 0) TO '/arrow_out/empty.arrow' (FORMAT ARROW);")?
+    let empty = q(mut s, "SELECT id, name FROM read_arrow('/arrow_out/empty.arrow')")?
+    assert empty.rows() == 0 && empty.schema.fields.len() == 2
+    // Validation errors.
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/missing.arrow')")
+    assert expect_error(mut s, "SELECT * FROM read_arrow()")
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/arrow_out/t.arrow', 'extra')")
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/arrow_out/t.arrow', columns={id:'BIGINT'})")
+    assert expect_error(mut s, "COPY t TO '/bad_comp.arrow' (FORMAT ARROW, COMPRESSION SNAPPY)")
+    assert expect_error(mut s, "COPY t TO '/bad_arr.arrow' (FORMAT ARROW, ARRAY TRUE)")
+    assert expect_error(mut s, "COPY (SELECT MAP {'a': 1} AS m) TO '/bad_type.arrow' (FORMAT ARROW)")
+    let _ = exec_script(mut s, "COPY (SELECT 1 AS other) TO '/arrow_multi/bad.arrow' (FORMAT ARROW);")?
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/arrow_multi/*.arrow')")
+    s.db.add_file("/bad_magic.arrow", std.bytes.of_str("not an arrow file"))
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/bad_magic.arrow')")
+    let _ = exec_script(mut s, "CREATE TABLE paths (p VARCHAR); INSERT INTO paths VALUES ('/arrow_out/t.arrow');")?
+    assert expect_error(mut s, "SELECT * FROM paths CROSS JOIN LATERAL read_arrow(p)")
+}
+
+test "Arrow IPC reads a PyArrow-generated nested list and struct fixture" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        let bytes = std.sys.Fs.read("tests/arrow_nested_fixture.arrow")?
+        let t = duckblood.arrow.read_arrow_table(bytes.view_of())?
+        assert t.names.len() == 4
+        assert t.names[0] == "id" && t.names[1] == "ints" && t.names[2] == "names" && t.names[3] == "info"
+        assert t.types[0] == duckblood.types.DataType.Integer
+        assert t.types[1] == duckblood.types.DataType.ListInteger
+        assert t.types[2] == duckblood.types.DataType.ListVarchar
+        assert t.types[3] == duckblood.types.DataType.Struct
+        assert t.rows.len() == 4
+        assert row_str_values(t.rows[0]) == "1|[1, 2]|[a, b]|{'a': 1, 'b': x}"
+        assert row_str_values(t.rows[1]) == "2|[]|NULL|{'a': NULL, 'b': y}"
+        assert row_str_values(t.rows[2]) == "3|NULL|[]|NULL"
+        assert row_str_values(t.rows[3]) == "NULL|[3]|[c, NULL]|{'a': 4, 'b': }"
+        s.db.add_file("/nested_fixture.arrow", bytes)
+        let sql_rows = q(mut s, "SELECT id, ints, names, info FROM read_arrow('/nested_fixture.arrow') ORDER BY id NULLS LAST")?
+        assert sql_rows.rows() == 4
+        assert row_str(sql_rows, 0) == "1|[1, 2]|[a, b]|{'a': 1, 'b': x}"
+        assert row_str(sql_rows, 1) == "2|[]|NULL|{'a': NULL, 'b': y}"
+        assert row_str(sql_rows, 2) == "3|NULL|[]|NULL"
+        assert row_str(sql_rows, 3) == "NULL|[3]|[c, NULL]|{'a': 4, 'b': }"
+        let fields = q(mut s, "SELECT r.id, r.info.a AS a, r.info.b AS b, len(r.ints) AS n FROM read_arrow('/nested_fixture.arrow') AS r ORDER BY r.id NULLS LAST")?
+        assert fields.rows() == 4
+        assert row_str(fields, 0) == "1|1|x|2"
+        assert row_str(fields, 1) == "2|NULL|y|0"
+        assert row_str(fields, 2) == "3|NULL|NULL|NULL"
+        assert row_str(fields, 3) == "NULL|4||1"
+    }
+}
+
+priv fn row_str_values(vals: Vec<duckblood.types.Value>) -> str {
+    let out = ""
+    for c in 0..vals.len() {
+        if c > 0 { out.push("|") }
+        out.push(vals[c].to_sql())
+    }
+    out
+}
+
+test "COPY FORMAT ARROW round trips nested lists and structs and rejects maps" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE nt (id BIGINT, ints BIGINT[], names VARCHAR[], info STRUCT(a BIGINT, b VARCHAR), deep BIGINT[][], extra STRUCT(a BIGINT, xs BIGINT[])); INSERT INTO nt VALUES (1, [1,2], ['a','b'], {'a': 1, 'b': 'x'}, [[1,2],[],[3]], {'a': 7, 'xs': [8,9]}), (2, [], NULL, {'a': NULL, 'b': 'y'}, [], {'a': 5, 'xs': NULL}), (NULL, NULL, ['c', NULL], NULL, NULL, NULL), (4, [3], [], {'a': 4, 'b': ''}, [[4]], {'a': 6, 'xs': []});")?
+    let _ = exec_script(mut s, "COPY nt TO '/arrow_nested_out/nt.arrow' (FORMAT ARROW);")?
+    let r = q(mut s, "SELECT id, ints, names, info, deep, extra FROM read_arrow('/arrow_nested_out/nt.arrow') ORDER BY id NULLS LAST")?
+    assert r.rows() == 4
+    assert row_str(r, 0) == "1|[1, 2]|[a, b]|{'a': 1, 'b': x}|[[1, 2], [], [3]]|{'a': 7, 'xs': [8, 9]}"
+    assert row_str(r, 1) == "2|[]|NULL|{'a': NULL, 'b': y}|[]|{'a': 5, 'xs': NULL}"
+    assert row_str(r, 2) == "4|[3]|[]|{'a': 4, 'b': }|[[4]]|{'a': 6, 'xs': []}"
+    assert row_str(r, 3) == "NULL|NULL|[c, NULL]|NULL|NULL|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE mt (m MAP(VARCHAR, BIGINT)); INSERT INTO mt VALUES (MAP {'a': 1});")?
+    assert expect_error(mut s, "COPY mt TO '/arrow_nested_out/map.arrow' (FORMAT ARROW)")
+    // Empty nested schema still preserves typed list columns.
+    let _ = exec_script(mut s, "COPY (SELECT ints, names, info FROM nt WHERE 1 = 0) TO '/arrow_nested_out/empty_nested.arrow' (FORMAT ARROW);")?
+    let e = q(mut s, "SELECT ints, names, info FROM read_arrow('/arrow_nested_out/empty_nested.arrow')")?
+    assert e.rows() == 0 && e.schema.fields.len() == 3
+}
+
+test "Arrow IPC reads PyArrow dictionary and stream fixtures" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        let dbytes = std.sys.Fs.read("tests/arrow_dictionary_fixture.arrow")?
+        let dt = duckblood.arrow.read_arrow_table(dbytes.view_of())?
+        assert dt.names.len() == 2 && dt.names[0] == "id" && dt.names[1] == "cat"
+        assert dt.types[0] == duckblood.types.DataType.Integer
+        assert dt.types[1] == duckblood.types.DataType.Varchar
+        assert dt.rows.len() == 6
+        assert row_str_values(dt.rows[0]) == "1|alpha"
+        assert row_str_values(dt.rows[1]) == "2|beta"
+        assert row_str_values(dt.rows[2]) == "3|NULL"
+        assert row_str_values(dt.rows[4]) == "5|gamma"
+        s.db.add_file("/dict_fixture.arrow", dbytes)
+        let dq = q(mut s, "SELECT id, cat FROM read_arrow('/dict_fixture.arrow') WHERE cat = 'alpha' ORDER BY id")?
+        assert dq.rows() == 2
+        assert row_str(dq, 0) == "1|alpha" && row_str(dq, 1) == "4|alpha"
+        let sbytes = std.sys.Fs.read("tests/arrow_stream_fixture.stream")?
+        assert sbytes.len() > 8u64 && sbytes[0] == 0xffu8 && sbytes[1] == 0xffu8
+        let st = duckblood.arrow.read_arrow_table(sbytes.view_of())?
+        assert st.names.len() == 4
+        assert st.names[0] == "id" && st.names[1] == "cat" && st.names[2] == "xs" && st.names[3] == "info"
+        assert st.types[0] == duckblood.types.DataType.Integer
+        assert st.types[1] == duckblood.types.DataType.Varchar
+        assert st.types[2] == duckblood.types.DataType.ListInteger
+        assert st.types[3] == duckblood.types.DataType.Struct
+        assert st.rows.len() == 4
+        assert row_str_values(st.rows[0]) == "1|red|[1, 2]|{'a': 1, 'b': x}"
+        assert row_str_values(st.rows[1]) == "2|blue|[]|{'a': NULL, 'b': y}"
+        assert row_str_values(st.rows[2]) == "3|NULL|NULL|NULL"
+        assert row_str_values(st.rows[3]) == "4|red|[3]|{'a': 4, 'b': }"
+        s.db.add_file("/stream_fixture.stream", sbytes)
+        let sq = q(mut s, "SELECT r.id, r.cat, r.xs, r.info.a AS a, r.info.b AS b FROM read_arrow('/stream_fixture.stream') AS r ORDER BY r.id")?
+        assert sq.rows() == 4
+        assert row_str(sq, 0) == "1|red|[1, 2]|1|x"
+        assert row_str(sq, 1) == "2|blue|[]|NULL|y"
+        assert row_str(sq, 2) == "3|NULL|NULL|NULL|NULL"
+        assert row_str(sq, 3) == "4|red|[3]|4|"
+    }
+}
+
+test "COPY FORMAT ARROW_STREAM writes stream-framed IPC and round trips" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE st (id BIGINT, cat VARCHAR, xs BIGINT[]); INSERT INTO st VALUES (1, 'red', [1,2]), (2, NULL, []), (3, 'blue', NULL);")?
+    let _ = exec_script(mut s, "COPY st TO '/arrow_stream_out/st.stream' (FORMAT ARROW_STREAM); COPY (SELECT id, cat FROM st WHERE id = 1) TO '/arrow_stream_out/ipc.ipc_stream' (FORMAT IPC_STREAM);")?
+    let bytes = s.db.output_bytes("/arrow_stream_out/st.stream") ?? []
+    assert bytes.len() > 16u64
+    assert bytes[0] == 0xffu8 && bytes[1] == 0xffu8
+    let r = q(mut s, "SELECT id, cat, xs FROM read_arrow('/arrow_stream_out/st.stream') ORDER BY id")?
+    assert r.rows() == 3
+    assert row_str(r, 0) == "1|red|[1, 2]"
+    assert row_str(r, 1) == "2|NULL|[]"
+    assert row_str(r, 2) == "3|blue|NULL"
+    let r2 = q(mut s, "SELECT id, cat FROM read_ipc('/arrow_stream_out/ipc.ipc_stream')")?
+    assert r2.rows() == 1 && row_str(r2, 0) == "1|red"
+    // Schema-only stream preserves the schema and reads as zero rows.
+    let _ = exec_script(mut s, "COPY (SELECT id, cat, xs FROM st WHERE 1 = 0) TO '/arrow_stream_out/empty.stream' (FORMAT ARROW_STREAM);")?
+    let e = q(mut s, "SELECT id, cat, xs FROM read_arrow('/arrow_stream_out/empty.stream')")?
+    assert e.rows() == 0 && e.schema.fields.len() == 3
+    assert expect_error(mut s, "COPY st TO '/arrow_stream_out/bad.stream' (FORMAT ARROW_STREAM, COMPRESSION SNAPPY)")
+    assert expect_error(mut s, "COPY st TO '/arrow_stream_out/bad.stream' (FORMAT ARROW_STREAM, ARRAY TRUE)")
+    assert expect_error(mut s, "SELECT * FROM read_arrow('/arrow_stream_out/missing.stream')")
+}
+
+test "COPY FORMAT ARROW DICTIONARY TRUE encodes VARCHAR columns in file and stream" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dt (id BIGINT, cat VARCHAR, note VARCHAR); INSERT INTO dt VALUES (1, 'alpha', 'x'), (2, 'beta', NULL), (3, 'alpha', 'y'), (4, NULL, 'x'), (5, 'gamma', ''), (6, 'beta', 'x');")?
+    let _ = exec_script(mut s, "COPY dt TO '/arrow_dict_out/d.arrow' (FORMAT ARROW, DICTIONARY TRUE); COPY dt TO '/arrow_dict_out/d.stream' (FORMAT ARROW_STREAM, DICTIONARY TRUE);")?
+    let f = q(mut s, "SELECT id, cat, note FROM read_arrow('/arrow_dict_out/d.arrow') ORDER BY id")?
+    assert f.rows() == 6
+    assert row_str(f, 0) == "1|alpha|x"
+    assert row_str(f, 1) == "2|beta|NULL"
+    assert row_str(f, 2) == "3|alpha|y"
+    assert row_str(f, 3) == "4|NULL|x"
+    assert row_str(f, 4) == "5|gamma|"
+    assert row_str(f, 5) == "6|beta|x"
+    let st = q(mut s, "SELECT id, cat, note FROM read_ipc('/arrow_dict_out/d.stream') ORDER BY id")?
+    assert st.rows() == 6
+    assert row_str(st, 5) == "6|beta|x"
+    // All-null VARCHAR dictionary and empty-string values round-trip.
+    let _ = exec_script(mut s, "CREATE TABLE dn (id BIGINT, s VARCHAR); INSERT INTO dn VALUES (1, NULL), (2, NULL), (3, ''); COPY dn TO '/arrow_dict_out/null.arrow' (FORMAT ARROW, DICTIONARY TRUE);")?
+    let n = q(mut s, "SELECT id, s FROM read_arrow('/arrow_dict_out/null.arrow') ORDER BY id")?
+    assert n.rows() == 3
+    assert row_str(n, 0) == "1|NULL"
+    assert row_str(n, 1) == "2|NULL"
+    assert row_str(n, 2) == "3|"
+    // Zero-row output keeps a valid schema (dictionary encoding is applied when rows exist).
+    let _ = exec_script(mut s, "COPY (SELECT id, cat FROM dt WHERE 1 = 0) TO '/arrow_dict_out/empty.arrow' (FORMAT ARROW, DICTIONARY TRUE);")?
+    let e = q(mut s, "SELECT id, cat FROM read_arrow('/arrow_dict_out/empty.arrow')")?
+    assert e.rows() == 0 && e.schema.fields.len() == 2
+    // Option validation.
+    assert expect_error(mut s, "COPY dt TO '/arrow_dict_out/bad.csv' (FORMAT CSV, DICTIONARY TRUE)")
+    assert expect_error(mut s, "COPY dt TO '/arrow_dict_out/bad.arrow' (FORMAT ARROW, DICTIONARY MAYBE)")
+    let _ = exec_script(mut s, "COPY dt TO '/arrow_dict_out/plain.arrow' (FORMAT ARROW, DICTIONARY FALSE);")?
+    let p = q(mut s, "SELECT COUNT(*) FROM read_arrow('/arrow_dict_out/plain.arrow')")?
+    assert p.rows() == 1 && row_str(p, 0) == "6"
+}
+
+test "Arrow IPC ZSTD compressed file stream and dictionary nested round trips" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        // PyArrow-generated ZSTD-compressed file and stream fixtures.
+        let fbytes = std.sys.Fs.read("tests/arrow_zstd_fixture.arrow")?
+        s.db.add_file("/zstd_fixture.arrow", fbytes)
+        let fr = q(mut s, "SELECT id, s FROM read_arrow('/zstd_fixture.arrow') ORDER BY id NULLS LAST")?
+        assert fr.rows() == 4
+        assert row_str(fr, 0) == "1|alpha" && row_str(fr, 2) == "3|alpha" && row_str(fr, 3) == "NULL|NULL"
+        let sbytes = std.sys.Fs.read("tests/arrow_zstd_fixture.stream")?
+        s.db.add_file("/zstd_fixture.stream", sbytes)
+        let sr = q(mut s, "SELECT id, s FROM read_ipc('/zstd_fixture.stream') ORDER BY id NULLS LAST")?
+        assert sr.rows() == 4 && row_str(sr, 1) == "2|beta"
+        // Our ZSTD writer compresses buffers for file and stream, including dictionary/list/date columns.
+        let _ = exec_script(mut s, "CREATE TABLE zt (id BIGINT, cat VARCHAR, xs BIGINT[], d DATE); INSERT INTO zt VALUES (1, 'alpha', [1,2], DATE '2024-02-29'), (2, 'beta', [], DATE '1969-12-31'), (3, NULL, NULL, NULL), (4, 'alpha', [3], DATE '2024-01-01'); COPY zt TO '/zstd_out/zt.arrow' (FORMAT ARROW, COMPRESSION ZSTD, DICTIONARY TRUE); COPY zt TO '/zstd_out/zt.stream' (FORMAT ARROW_STREAM, COMPRESSION ZSTD, DICTIONARY TRUE);")?
+        let back = q(mut s, "SELECT id, cat, xs, d FROM read_arrow('/zstd_out/zt.arrow') ORDER BY id")?
+        assert back.rows() == 4
+        assert row_str(back, 0) == "1|alpha|[1, 2]|2024-02-29"
+        assert row_str(back, 2) == "3|NULL|NULL|NULL"
+        let back2 = q(mut s, "SELECT id, cat, xs, d FROM read_ipc('/zstd_out/zt.stream') ORDER BY id")?
+        assert back2.rows() == 4 && row_str(back2, 3) == "4|alpha|[3]|2024-01-01"
+        // Uncompressed option still writes plain buffers; unsupported codecs fail.
+        let _ = exec_script(mut s, "COPY (SELECT 9 AS id) TO '/zstd_out/plain.arrow' (FORMAT ARROW, COMPRESSION UNCOMPRESSED);")?
+        let plain = q(mut s, "SELECT id FROM read_arrow('/zstd_out/plain.arrow')")?
+        assert plain.rows() == 1 && row_str(plain, 0) == "9"
+        assert expect_error(mut s, "COPY zt TO '/zstd_out/bad.arrow' (FORMAT ARROW, COMPRESSION SNAPPY)")
+        assert expect_error(mut s, "COPY zt TO '/zstd_out/bad.stream' (FORMAT ARROW_STREAM, COMPRESSION LZ4)")
+    }
+}
+
+test "Arrow IPC unsigned integers and TIME mappings with round trips" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        let fbytes = std.sys.Fs.read("tests/arrow_unsigned_time_fixture.arrow")?
+        s.db.add_file("/unsigned_time.arrow", fbytes)
+        let r = q(mut s, "SELECT t32s, t32ms, t64us, t64ns, u8, u16, u32, u64 FROM read_arrow('/unsigned_time.arrow')")?
+        assert r.rows() == 3
+        assert row_str(r, 0) == "00:00:00|00:00:00|00:00:00|00:00:00|0|0|0|0"
+        assert row_str(r, 1) == "08:56:40|01:01:01.5|01:01:01.5|01:01:01.5|255|65535|4294967295|18446744073709551615"
+        assert row_str(r, 2) == "NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL"
+        let _ = exec_script(mut s, "CREATE TABLE ut (id BIGINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER, u64 UBIGINT, t TIME); INSERT INTO ut VALUES (1, 0, 1000, 4000000000, 18446744073709551615, TIME '01:02:03.5'), (2, 255, 65535, 4294967295, 12345678901234567890, TIME '23:59:59'), (3, NULL, NULL, NULL, NULL, NULL);")?
+        let ty = q(mut s, "SELECT typeof(u8), typeof(u16), typeof(u32), typeof(u64), typeof(t) FROM ut LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "UTINYINT|USMALLINT|UINTEGER|UBIGINT|TIME"
+        let casts = q(mut s, "SELECT '255'::UTINYINT, '65535'::USMALLINT, '4294967295'::UINTEGER, '18446744073709551615'::UBIGINT, '01:02:03.5'::TIME")?
+        assert casts.rows() == 1 && row_str(casts, 0) == "255|65535|4294967295|18446744073709551615|01:02:03.5"
+        let order = q(mut s, "SELECT u64 FROM ut WHERE u64 IS NOT NULL ORDER BY u64")?
+        assert order.rows() == 2 && row_str(order, 0) == "12345678901234567890" && row_str(order, 1) == "18446744073709551615"
+        assert expect_error(mut s, "SELECT '256'::UTINYINT")
+        assert expect_error(mut s, "SELECT '-1'::UBIGINT")
+        assert expect_error(mut s, "SELECT 18446744073709551616::UBIGINT")
+        let _ = exec_script(mut s, "COPY ut TO '/ut_out/ut.arrow' (FORMAT ARROW, COMPRESSION ZSTD); COPY ut TO '/ut_out/ut.stream' (FORMAT ARROW_STREAM);")?
+        let af = q(mut s, "SELECT id, u8, u16, u32, u64, t FROM read_arrow('/ut_out/ut.arrow') ORDER BY id")?
+        assert af.rows() == 3
+        assert row_str(af, 0) == "1|0|1000|4000000000|18446744073709551615|01:02:03.5"
+        assert row_str(af, 1) == "2|255|65535|4294967295|12345678901234567890|23:59:59"
+        assert row_str(af, 2) == "3|NULL|NULL|NULL|NULL|NULL"
+        let ast = q(mut s, "SELECT id, u8, u16, u32, u64, t FROM read_ipc('/ut_out/ut.stream') ORDER BY id")?
+        assert ast.rows() == 3 && row_str(ast, 1) == "2|255|65535|4294967295|12345678901234567890|23:59:59"
+        provide { std.sys.MemFs } {
+            duckblood.persist.save_database(s.db, "/unsigned_time.dbld")?
+            let loaded = duckblood.persist.load_database("/unsigned_time.dbld")?
+            let s2 = duckblood.executor.Session.new()
+            s2.db = loaded
+            let rr = q(mut s2, "SELECT id, u8, u16, u32, u64, t FROM ut ORDER BY id")?
+            assert rr.rows() == 3 && row_str(rr, 1) == "2|255|65535|4294967295|12345678901234567890|23:59:59"
+        }
+    }
+}
+
+test "unsigned arithmetic checked overflow TRY fallback and trig wrappers" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT (20)::UTINYINT + (200)::USMALLINT, (200)::UTINYINT * (200)::USMALLINT, (200)::UTINYINT - (20)::USMALLINT, 100::UTINYINT // 20::UBIGINT, 100::UTINYINT % 30::UTINYINT, 100000000::INTEGER + 100::UBIGINT, 200::UTINYINT + 0.5")?
+    assert r.rows() == 1
+    assert row_str(r, 0) == "220|40000|180|5|10|100000100|200.5"
+    assert expect_error(mut s, "SELECT (200)::UTINYINT + (200)::UTINYINT")
+    assert expect_error(mut s, "SELECT (200)::UTINYINT - (201)::USMALLINT")
+    assert expect_error(mut s, "SELECT (200)::UTINYINT * (200)::UTINYINT")
+    assert expect_error(mut s, "SELECT (18446744073709551615)::UBIGINT + 1::UBIGINT")
+    assert expect_error(mut s, "SELECT (18446744073709551615)::UBIGINT * 3::UBIGINT")
+    assert expect_error(mut s, "SELECT 100::UTINYINT // 0::UTINYINT")
+    assert expect_error(mut s, "SELECT 100::UTINYINT % 0::UTINYINT")
+    let t = q(mut s, "SELECT TRY(100::UTINYINT // 0::UTINYINT), TRY(100::UTINYINT // 20::UTINYINT), TRY('x'::UTINYINT), TRY('255'::UTINYINT), cos(100::UTINYINT), sin(0::USMALLINT), tan(0::UINTEGER)")?
+    assert t.rows() == 1
+    let parts = row_str(t, 0)
+    assert parts.starts_with("NULL|5|NULL|255|0.8623")
+    let af = q(mut s, "SELECT typeof(200::UTINYINT + 200::USMALLINT), typeof(200::UTINYINT + 200::UTINYINT)")?
+    assert af.rows() == 1 && row_str(af, 0) == "USMALLINT|UTINYINT"
+}
+
+test "Arrow IPC decimal128 decimal256 and TIMESTAMPTZ fixture and writer round trips" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/dec_tz.arrow", std.sys.Fs.read("tests/arrow_decimal_tz_fixture.arrow")?)
+        s.db.add_file("/dec_tz.stream", std.sys.Fs.read("tests/arrow_decimal_tz_fixture.stream")?)
+        let r = q(mut s, "SELECT d128, d256, tz FROM read_arrow('/dec_tz.arrow')")?
+        assert r.rows() == 3
+        assert row_str(r, 0) == "123.45|99999999999999999999999999999999999999|2021-11-15 00:30:00+00"
+        assert row_str(r, 1) == "-0.01|-170141183460469231731687303715884105728|NULL"
+        assert row_str(r, 2) == "NULL|NULL|2025-01-01 00:00:00+00"
+        let st = q(mut s, "SELECT d128, d256, tz FROM read_ipc('/dec_tz.stream')")?
+        assert st.rows() == 3 && row_str(st, 1) == "-0.01|-170141183460469231731687303715884105728|NULL"
+        let _ = exec_script(mut s, "CREATE TABLE adt (id BIGINT, d DECIMAL(10,2), s DECIMAL(38,10), h HUGEINT, u UHUGEINT, tz TIMESTAMPTZ); INSERT INTO adt VALUES (1, 123.45, 9999999999999999899999999999.9999999999, '-170141183460469231731687303715884105728'::HUGEINT, '340282366920938463463374607431768211455'::UHUGEINT, TIMESTAMPTZ '2021-11-15 02:30:00+02'), (2, -42.50, -1.23, 42::HUGEINT, 42::UHUGEINT, NULL), (3, NULL, NULL, NULL, NULL, '2025-01-01 08:00:00+08'::TIMESTAMPTZ); COPY adt TO '/adt_out/adt.arrow' (FORMAT ARROW); COPY adt TO '/adt_out/adt.stream' (FORMAT ARROW_STREAM, COMPRESSION ZSTD);")?
+        let fr = q(mut s, "SELECT id, d, s, h, u, tz FROM read_arrow('/adt_out/adt.arrow') ORDER BY id")?
+        assert fr.rows() == 3
+        assert row_str(fr, 0) == "1|123.45|9999999999999999899999999999.9999999999|-170141183460469231731687303715884105728|340282366920938463463374607431768211455|2021-11-15 00:30:00+00"
+        assert row_str(fr, 1) == "2|-42.50|-1.2300000000|42|42|NULL"
+        assert row_str(fr, 2) == "3|NULL|NULL|NULL|NULL|2025-01-01 00:00:00+00"
+        let sr = q(mut s, "SELECT id, d, s, h, u, tz FROM read_ipc('/adt_out/adt.stream') ORDER BY id")?
+        assert sr.rows() == 3 && row_str(sr, 0) == row_str(fr, 0)
+        let ty = q(mut s, "SELECT typeof(d), typeof(h), typeof(tz) FROM read_arrow('/adt_out/adt.arrow') LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "DECIMAL(10,2)|DECIMAL(39,0)|TIMESTAMP WITH TIME ZONE"
+    }
+}
+
+test "Arrow IPC month_day_nano INTERVAL fixture and writer round trips" {
+    provide { std.sys.Host } {
+        let s = duckblood.executor.Session.new()
+        s.db.add_file("/iv.arrow", std.sys.Fs.read("tests/arrow_interval_fixture.arrow")?)
+        let r = q(mut s, "SELECT iv FROM read_arrow('/iv.arrow')")?
+        assert r.rows() == 3
+        assert r.cell(0, 0).to_sql() == "2 years 1 month 3 days 04:05:06.5"
+        assert r.cell(0, 1).is_null()
+        assert r.cell(0, 2).to_sql() == "05:12:34.56789"
+        let _ = exec_script(mut s, "CREATE TABLE ivt (id BIGINT, iv INTERVAL); INSERT INTO ivt VALUES (1, INTERVAL '2 years 1 month 3 days 04:05:06.5'), (2, INTERVAL '05:12:34.56789'), (3, NULL); COPY ivt TO '/iv_out/iv.arrow' (FORMAT ARROW); COPY ivt TO '/iv_out/iv.stream' (FORMAT ARROW_STREAM, COMPRESSION ZSTD);")?
+        let fr = q(mut s, "SELECT id, iv FROM read_arrow('/iv_out/iv.arrow') ORDER BY id")?
+        assert fr.rows() == 3
+        assert row_str(fr, 0) == "1|2 years 1 month 3 days 04:05:06.5"
+        assert row_str(fr, 1) == "2|05:12:34.56789"
+        assert row_str(fr, 2) == "3|NULL"
+        let sr = q(mut s, "SELECT id, iv FROM read_ipc('/iv_out/iv.stream') ORDER BY id")?
+        assert sr.rows() == 3 && row_str(sr, 1) == "2|05:12:34.56789"
+        let ty = q(mut s, "SELECT typeof(iv) FROM read_arrow('/iv_out/iv.arrow') LIMIT 1")?
+        assert ty.rows() == 1 && row_str(ty, 0) == "INTERVAL"
+    }
+}

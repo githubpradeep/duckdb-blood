@@ -1,0 +1,117 @@
+namespace duckblood.pg_catalog_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "pg_catalog namespace class attribute type views settings sequences indexes constraints" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE SCHEMA ms; CREATE TABLE ms.t(id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE, amount DECIMAL(10,2), ref INTEGER, FOREIGN KEY (ref) REFERENCES ms.t(id)); INSERT INTO ms.t VALUES (1, 'a', 1.25, 1); CREATE VIEW ms.v AS SELECT id FROM ms.t; CREATE SEQUENCE ms.seq START 4 INCREMENT BY 2; CREATE INDEX ms.idx ON ms.t(name); SET default_null_order='nulls_first';")?
+    let oid1 = q(mut s, "SELECT oid FROM pg_namespace WHERE nspname = 'ms'")?.cell(0, 0).to_sql()
+    let _ = exec_script(mut s, "CREATE SCHEMA other;")?
+    let oid2 = q(mut s, "SELECT oid FROM pg_namespace WHERE nspname = 'ms'")?.cell(0, 0).to_sql()
+    assert oid1 == oid2
+    let ns = q(mut s, "SELECT COUNT(*) FROM pg_catalog.pg_namespace WHERE nspname = 'ms'")?
+    assert row_str(ns, 0) == "1"
+    let cls = q(mut s, "SELECT relname, relkind FROM pg_class WHERE relname IN ('t','v','seq','idx') ORDER BY relname")?
+    assert cls.rows() == 4
+    assert row_str(cls, 0) == "idx|i"
+    assert row_str(cls, 1) == "seq|S"
+    assert row_str(cls, 2) == "t|r"
+    assert row_str(cls, 3) == "v|v"
+    let attrs = q(mut s, "SELECT c.relname, a.attname, a.attnum, a.atttypid, t.typname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_type t ON t.oid = a.atttypid WHERE c.relname = 't' ORDER BY a.attnum")?
+    assert attrs.rows() == 4
+    assert row_str(attrs, 0) == "t|id|1|23|int4|int4|true"
+    assert row_str(attrs, 1) == "t|name|2|1043|varchar|varchar|true"
+    assert row_str(attrs, 2) == "t|amount|3|1700|numeric|numeric|false"
+    assert row_str(attrs, 3) == "t|ref|4|23|int4|int4|false"
+    let tys = q(mut s, "SELECT oid, typname FROM pg_type WHERE typname IN ('int8','bytea','bit','bool','varchar','date','float8','float4','uuid','int4','int2','interval','time','timestamp','timestamptz','timetz','numeric') ORDER BY oid")?
+    assert tys.rows() == 17
+    assert row_str(tys, 0) == "16|bool"
+    assert q(mut s, "SELECT pg_catalog.format_pg_type('DECIMAL', 'test')")?.cell(0, 0).to_sql() == "numeric"
+    assert row_str(q(mut s, "SELECT format_type(1700, 655366)")?, 0) == "numeric(10,2)"
+    let cons = q(mut s, "SELECT contype, COUNT(*) FROM pg_constraint WHERE conrelid = (SELECT oid FROM pg_class WHERE relname = 't') GROUP BY contype ORDER BY contype")?
+    assert cons.rows() == 4
+    assert row_str(cons, 0) == "f|1"
+    assert row_str(cons, 1) == "n|2"
+    assert row_str(cons, 2) == "p|1"
+    assert row_str(cons, 3) == "u|1"
+    let vw = q(mut s, "SELECT schemaname, viewname, viewowner, definition FROM pg_views WHERE viewname = 'v'")?
+    assert row_str(vw, 0) == "ms|v|duckdb|SELECT id FROM ms.t"
+    let st = q(mut s, "SELECT name, setting FROM pg_settings WHERE name = 'default_null_order'")?
+    assert row_str(st, 0) == "default_null_order|NULLS_FIRST"
+    let sq = q(mut s, "SELECT schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle FROM pg_sequences WHERE sequencename = 'seq'")?
+    assert row_str(sq, 0) == "ms|seq|bigint|4|1|9223372036854775807|2|false"
+    let pgseq = q(mut s, "SELECT seqstart, seqincrement, seqmax, seqmin, seqcycle FROM pg_sequence WHERE seqrelid = (SELECT oid FROM pg_class WHERE relname = 'seq')")?
+    assert row_str(pgseq, 0) == "4|2|9223372036854775807|1|false"
+    let idx = q(mut s, "SELECT schemaname, tablename, indexname FROM pg_indexes WHERE indexname = 'idx'")?
+    assert row_str(idx, 0) == "ms|t|idx"
+    let pgi = q(mut s, "SELECT indnatts, indisunique FROM pg_index WHERE indexrelid = (SELECT oid FROM pg_class WHERE relname = 'idx')")?
+    assert row_str(pgi, 0) == "1|false"
+    let db = q(mut s, "SELECT datname FROM pg_database ORDER BY oid")?
+    assert row_str(db, 0) == "memory" && row_str(db, 1) == "temp"
+}
+
+test "pg_catalog includes attached schema objects and supports bare and qualified names" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "ATTACH ':memory:' AS pc; CREATE SCHEMA pc.s; CREATE TABLE pc.s.pt(a INTEGER); CREATE TABLE pc.s.other(b INTEGER); CREATE VIEW pc.s.pv AS SELECT a FROM pc.s.pt; CREATE TRIGGER p_tr AFTER INSERT ON pc.s.pt FOR EACH STATEMENT INSERT INTO pc.s.other VALUES (1); INSERT INTO pc.s.pt VALUES (7);")?
+    let cls = q(mut s, "SELECT relname, relkind, relhastriggers FROM pg_class WHERE relname IN ('pt','other','pv') ORDER BY relname")?
+    assert row_str(cls, 0) == "other|r|false"
+    assert row_str(cls, 1) == "pt|r|true"
+    assert row_str(cls, 2) == "pv|v|false"
+    let join = q(mut s, "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'pt'")?
+    assert row_str(join, 0) == "s|pt"
+    let attr = q(mut s, "SELECT a.attname, t.typname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid WHERE c.relname = 'pt'")?
+    assert row_str(attr, 0) == "a|int4"
+    let vw = q(mut s, "SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE viewname = 'pv'")?
+    assert row_str(vw, 0) == "s|pv"
+    let tabs = q(mut s, "SELECT tablename, hastriggers FROM pg_tables WHERE tablename IN ('pt','other') ORDER BY tablename")?
+    assert row_str(tabs, 0) == "other|false" && row_str(tabs, 1) == "pt|true"
+    let db = q(mut s, "SELECT datname FROM pg_database WHERE datname = 'pc'")?
+    assert row_str(db, 0) == "pc"
+}
+
+test "pg_catalog empty compatibility tables and read-only system catalog" {
+    let s = duckblood.executor.Session.new()
+    assert q(mut s, "SELECT COUNT(*) FROM pg_enum")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM pg_catalog.pg_tablespace")?.cell(0, 0).to_sql() == "0"
+    assert q(mut s, "SELECT COUNT(*) FROM pg_depend")?.cell(0, 0).to_sql() == "0"
+    assert expect_error(mut s, "CREATE TABLE pg_catalog.bad(i INTEGER)")
+    assert expect_error(mut s, "CREATE TABLE system.pg_catalog.bad(i INTEGER)")
+    assert expect_error(mut s, "SELECT * FROM pg_class(1)")
+}

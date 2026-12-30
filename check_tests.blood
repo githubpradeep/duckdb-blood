@@ -1,0 +1,105 @@
+namespace duckblood.check_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn error_message(mut s: duckblood.executor.Session, sql: str) -> str {
+    let msg = "__NO_ERROR__"
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { message } => {
+            failed = true
+            msg = message.clone()
+        },
+    }
+    if failed { msg } else { "__NO_ERROR__" }
+}
+
+test "check constraints enforce insert update and boolean coercion" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE chk(id INTEGER, a INTEGER CHECK(a > 0), b INTEGER, CHECK(a <= b)); INSERT INTO chk VALUES (1, 1, 2), (2, NULL, 5);")?
+    assert q(mut s, "SELECT COUNT(*) FROM chk")?.cell(0, 0).to_sql() == "2"
+    let m1 = error_message(mut s, "INSERT INTO chk VALUES (3, 0, 4)")
+    assert m1.contains("Constraint Error: CHECK constraint failed on table \"chk\"")
+    assert m1.contains("CHECK((a > 0))")
+    assert error_message(mut s, "INSERT INTO chk VALUES (3, 5, 4)").contains("CHECK((a <= b))")
+    assert error_message(mut s, "UPDATE chk SET a = 0 WHERE id = 1").contains("CHECK((a > 0))")
+    assert row_str(q(mut s, "SELECT a, b FROM chk WHERE id = 1")?, 0) == "1|2"
+    let _ = exec_script(mut s, "UPDATE chk SET a = 2, b = 4 WHERE id = 1;")?
+    assert row_str(q(mut s, "SELECT a, b FROM chk WHERE id = 1")?, 0) == "2|4"
+    let _ = exec_script(mut s, "CREATE TABLE chk_u(a INTEGER, b INTEGER, c INTEGER, CHECK(a = b), CHECK(b = c)); INSERT INTO chk_u VALUES (1, 1, 1);")?
+    let m2 = error_message(mut s, "UPDATE chk_u SET c = 2")
+    assert m2.contains("CHECK constraint failed on table \"chk_u\"")
+    assert row_str(q(mut s, "SELECT a, b, c FROM chk_u")?, 0) == "1|1|1"
+    let _ = exec_script(mut s, "UPDATE chk_u SET a = 3, b = 3, c = 3;")?
+    assert row_str(q(mut s, "SELECT a, b, c FROM chk_u")?, 0) == "3|3|3"
+    let _ = exec_script(mut s, "CREATE TABLE chk_d(x DOUBLE, CHECK(x)); INSERT INTO chk_d VALUES (0.4), (0.6), (-0.1), (NULL); CREATE TABLE chk_s(s VARCHAR, CHECK(s)); INSERT INTO chk_s VALUES ('true'), ('t'), ('1'), (NULL); CREATE TABLE chk_date(d DATE, CHECK(d)); INSERT INTO chk_date VALUES (NULL); CREATE TABLE chk_c(i INTEGER, CHECK(1), CHECK(NULL)); INSERT INTO chk_c VALUES (1);")?
+    assert error_message(mut s, "INSERT INTO chk_d VALUES (0.0)").contains("CHECK constraint failed")
+    assert error_message(mut s, "INSERT INTO chk_s VALUES ('false')").contains("CHECK constraint failed")
+    let m3 = error_message(mut s, "INSERT INTO chk_s VALUES ('hello')")
+    assert m3.contains("CHECK constraint failed") && m3.contains("Could not convert string 'hello' to BOOL")
+    let m4 = error_message(mut s, "INSERT INTO chk_date VALUES (DATE '2020-01-01')")
+    assert m4.contains("CHECK constraint failed") && m4.contains("Unimplemented type for cast (DATE -> BOOLEAN)")
+    assert error_message(mut s, "CREATE TABLE chk_f(i INTEGER, CHECK(0)); INSERT INTO chk_f VALUES (1)").contains("CHECK constraint failed")
+    let _ = exec_script(mut s, "CREATE TABLE gp(id INTEGER PRIMARY KEY, ceiling INTEGER, payload VARCHAR, parsed INTEGER GENERATED ALWAYS AS (CAST(payload AS INTEGER)) VIRTUAL, CHECK(id <= ceiling)); INSERT INTO gp (id, ceiling, payload) VALUES (1, 2, '7');")?
+    assert error_message(mut s, "UPDATE gp SET payload = 'bad'").contains("generated column")
+    assert row_str(q(mut s, "SELECT parsed FROM gp")?, 0) == "7"
+}
+
+test "check metadata validation persistence and update-from per-match checks" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE cm(a INTEGER CHECK(a > 0), b INTEGER, sv STRUCT(x INTEGER), CHECK(b < 10), CHECK(sv.x > 0)); INSERT INTO cm (a, b, sv) VALUES (1, 2, {'x': 3});")?
+    let cons = q(mut s, "SELECT constraint_type, constraint_name, constraint_text, constraint_column_names FROM duckdb_constraints() WHERE table_name = 'cm' AND constraint_type = 'CHECK' ORDER BY constraint_name")?
+    assert cons.rows() == 3
+    assert row_str(cons, 0) == "CHECK|cm_a_check|CHECK((a > 0))|[a]"
+    assert row_str(cons, 1) == "CHECK|cm_b_check|CHECK((b < 10))|[b]"
+    assert row_str(cons, 2) == "CHECK|cm_sv_check|CHECK((sv.x > 0))|[sv]"
+    assert row_str(q(mut s, "SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_name = 'cm_sv_check'")?, 0) == "cm_sv_check|CHECK((sv.x > 0))"
+    assert row_str(q(mut s, "SELECT check_constraint_count FROM duckdb_tables WHERE table_name = 'cm'")?, 0) == "3"
+    assert row_str(q(mut s, "SELECT relchecks FROM pg_class WHERE relname = 'cm'")?, 0) == "3"
+    assert error_message(mut s, "CREATE TABLE cm_sub(i INTEGER, CHECK(i > (SELECT 1)))").contains("subquery")
+    assert error_message(mut s, "CREATE TABLE cm_agg(i INTEGER, CHECK(SUM(i) > 0))").contains("aggregates")
+    assert error_message(mut s, "CREATE TABLE cm_bad(i INTEGER, CHECK(missing > 0))").contains("not found")
+    let _ = exec_script(mut s, "CREATE TABLE cm_tq(x INTEGER, CHECK(cm_tq.x > 0)); CREATE TABLE cm_uf(id INTEGER, v INTEGER CHECK(v > 0)); INSERT INTO cm_uf VALUES (1, 1); CREATE TABLE cm_src(id INTEGER, v INTEGER); INSERT INTO cm_src VALUES (1, -1), (1, 5);")?
+    assert error_message(mut s, "UPDATE cm_uf SET v = cm_src.v FROM cm_src WHERE cm_uf.id = cm_src.id").contains("CHECK constraint failed")
+    assert row_str(q(mut s, "SELECT v FROM cm_uf")?, 0) == "1"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/checks.dbld")?
+        let loaded = duckblood.persist.load_database("/checks.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT COUNT(*) FROM duckdb_constraints WHERE constraint_type = 'CHECK' AND table_name = 'cm'")?, 0) == "3"
+        assert error_message(mut s2, "INSERT INTO cm (a, b, sv) VALUES (0, 2, {'x': 3})").contains("CHECK((a > 0))")
+        assert error_message(mut s2, "INSERT INTO cm_tq VALUES (-1)").contains("CHECK((cm_tq.x > 0))")
+        let _ = exec_script(mut s2, "INSERT INTO cm (a, b, sv) VALUES (5, 6, {'x': 7});")?
+        assert q(mut s2, "SELECT COUNT(*) FROM cm")?.cell(0, 0).to_sql() == "2"
+    }
+}

@@ -1,0 +1,96 @@
+namespace duckblood.dml_cte_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "dml cte insert update delete returning and side effects" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dc(i INTEGER, j INTEGER);")?
+    let r1 = q(mut s, "WITH ins AS (INSERT INTO dc VALUES (1, 10), (2, 20) RETURNING i) SELECT * FROM ins ORDER BY i")?
+    assert r1.rows() == 2 && row_str(r1, 0) == "1" && row_str(r1, 1) == "2"
+    let r2 = q(mut s, "WITH del AS (DELETE FROM dc WHERE i = 1 RETURNING i) SELECT * FROM del")?
+    assert r2.rows() == 1 && row_str(r2, 0) == "1"
+    let r3 = q(mut s, "WITH upd AS (UPDATE dc SET j = 99 WHERE i = 2 RETURNING i, j) SELECT * FROM upd")?
+    assert r3.rows() == 1 && row_str(r3, 0) == "2|99"
+    let r4 = q(mut s, "WITH ins AS (INSERT INTO dc VALUES (3, 30) RETURNING i, j) SELECT i, j FROM dc ORDER BY i")?
+    assert r4.rows() == 2 && row_str(r4, 0) == "2|99" && row_str(r4, 1) == "3|30"
+    let _ = exec_script(mut s, "WITH ins AS (INSERT INTO dc VALUES (4, 40)) SELECT 1;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dc")?, 0) == "3"
+    let r5 = q(mut s, "WITH ins AS (INSERT INTO dc VALUES (5, 50)) SELECT 1 AS x FROM ins")?
+    assert r5.rows() == 1 && row_str(r5, 0) == "1"
+    let _ = exec_script(mut s, "CREATE TABLE dcsrc(v INTEGER); INSERT INTO dcsrc VALUES (100), (200); CREATE TABLE dcaux(i INTEGER, j INTEGER);")?
+    let r6 = q(mut s, "WITH ins AS (INSERT INTO dcaux SELECT v, v * 2 FROM dcsrc RETURNING i, j) SELECT * FROM ins ORDER BY i")?
+    assert r6.rows() == 2 && row_str(r6, 0) == "100|200" && row_str(r6, 1) == "200|400"
+    let _ = exec_script(mut s, "CREATE TABLE dcg(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2));")?
+    let r7 = q(mut s, "WITH ins AS (INSERT INTO dcg (id, a) VALUES (1, 5) RETURNING id, a, total) SELECT * FROM ins")?
+    assert r7.rows() == 1 && row_str(r7, 0) == "1|5|10"
+}
+
+test "dml cte cross references outer dml triggers rollback and errors" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dx(i INTEGER, j INTEGER); CREATE TABLE da(i INTEGER, j INTEGER); INSERT INTO da VALUES (1, 10), (2, 20), (3, 30);")?
+    let r1 = q(mut s, "WITH ins AS (INSERT INTO dx VALUES (1, 100), (2, 200) RETURNING i), del AS (DELETE FROM da WHERE i IN (SELECT i FROM ins) RETURNING i) SELECT * FROM del ORDER BY i")?
+    assert r1.rows() == 2 && row_str(r1, 0) == "1" && row_str(r1, 1) == "2"
+    assert row_str(q(mut s, "SELECT i, j FROM dx ORDER BY i")?, 1) == "2|200"
+    assert row_str(q(mut s, "SELECT i, j FROM da")?, 0) == "3|30"
+    let _ = exec_script(mut s, "CREATE TABLE dt2(i INTEGER, j INTEGER);")?
+    let r2 = q(mut s, "WITH ins AS (INSERT INTO dt2 VALUES (1, 10), (2, 20) RETURNING i), sel AS (SELECT * FROM dt2) SELECT * FROM sel ORDER BY i")?
+    assert r2.rows() == 2 && row_str(r2, 1) == "2|20"
+    let _ = exec_script(mut s, "CREATE TABLE dt3(i INTEGER, j INTEGER); INSERT INTO dt3 VALUES (1, 1), (2, 2); CREATE TABLE dm(k INTEGER); INSERT INTO dm VALUES (10);")?
+    let r3 = q(mut s, "WITH m2 AS (INSERT INTO dm VALUES (20) RETURNING k) UPDATE dt3 SET j = dt3.i * m2.k FROM m2 WHERE dt3.i <= 2 RETURNING i, j")?
+    assert r3.rows() == 2 && row_str(r3, 0) == "1|20" && row_str(r3, 1) == "2|40"
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dm")?, 0) == "2"
+    let _ = exec_script(mut s, "CREATE TABLE dt4(i INTEGER, j INTEGER); INSERT INTO dt4 VALUES (1, 10), (2, 20), (3, 30); CREATE TABLE dtd(k INTEGER); INSERT INTO dtd VALUES (2);")?
+    let r4 = q(mut s, "WITH extra AS (INSERT INTO dtd VALUES (3) RETURNING k) DELETE FROM dt4 WHERE i IN (SELECT k FROM extra) RETURNING i")?
+    assert r4.rows() == 1 && row_str(r4, 0) == "3"
+    assert row_str(q(mut s, "SELECT i, j FROM dt4 ORDER BY i")?, 1) == "2|20"
+    let _ = exec_script(mut s, "CREATE TABLE dtt(i INTEGER); CREATE TABLE dlog(i INTEGER, tag INTEGER); CREATE TRIGGER dtr AFTER INSERT ON dtt REFERENCING NEW TABLE AS nr FOR EACH STATEMENT INSERT INTO dlog SELECT i, 5 FROM nr;")?
+    let r5 = q(mut s, "WITH ins AS (INSERT INTO dtt VALUES (7) RETURNING i) SELECT * FROM ins")?
+    assert r5.rows() == 1 && row_str(r5, 0) == "7"
+    assert row_str(q(mut s, "SELECT i, tag FROM dlog")?, 0) == "7|5"
+    let _ = exec_script(mut s, "CREATE TABLE dtrx(i INTEGER); INSERT INTO dtrx VALUES (1); BEGIN; WITH ins AS (INSERT INTO dtrx VALUES (2) RETURNING i) SELECT * FROM ins; ROLLBACK;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dtrx")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE TABLE dta(i INTEGER); CREATE TABLE dtb(u INTEGER UNIQUE); INSERT INTO dtb VALUES (1);")?
+    assert expect_error(mut s, "WITH a AS (INSERT INTO dta VALUES (1)), b AS (INSERT INTO dtb VALUES (1)) SELECT 1")
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dta")?, 0) == "0"
+    assert expect_error(mut s, "WITH RECURSIVE ins AS (INSERT INTO dtrx VALUES (3) RETURNING i) SELECT * FROM ins")
+    assert expect_error(mut s, "SELECT * FROM (WITH ins AS (INSERT INTO dtrx VALUES (3) RETURNING i) SELECT * FROM ins) sub")
+    assert expect_error(mut s, "CREATE VIEW dvbad AS WITH ins AS (INSERT INTO dtrx VALUES (3) RETURNING i) SELECT * FROM ins")
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM duckdb_tables WHERE table_name LIKE '__dml_cte_tmp_%'")?, 0) == "0"
+}

@@ -1,0 +1,84 @@
+namespace duckblood.truncate_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "truncate table syntax counts aliases rollback indexes and persistence" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE tr(i INTEGER, v VARCHAR); CREATE INDEX tr_idx ON tr(i); INSERT INTO tr VALUES (1, 'a'), (2, 'b'); CREATE TABLE tr_log(i INTEGER); CREATE TRIGGER tr_ins AFTER INSERT ON tr FOR EACH ROW INSERT INTO tr_log VALUES (NEW.i);")?
+    let r1 = q(mut s, "TRUNCATE TABLE tr")?
+    assert r1.rows() == 1 && row_str(r1, 0) == "2"
+    assert q(mut s, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "INSERT INTO tr VALUES (1, 'a');")?
+    assert q(mut s, "SELECT COUNT(*) FROM tr WHERE i = 1")?.cell(0, 0).to_sql() == "1"
+    assert row_str(q(mut s, "SELECT i FROM tr_log")?, 0) == "1"
+    let _ = exec_script(mut s, "TRUNCATE tr AS ignored_alias RESTRICT;")?
+    assert q(mut s, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "INSERT INTO tr VALUES (42, 'x'); TRUNCATE TABLE tr \"cascade\";")?
+    assert q(mut s, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "INSERT INTO tr VALUES (1, 'a'), (2, 'b');")?
+    assert expect_error(mut s, "TRUNCATE tr CASCADE")
+    assert q(mut s, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "2"
+    let _ = exec_script(mut s, "BEGIN; TRUNCATE tr; ROLLBACK;")?
+    assert q(mut s, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "2"
+    assert row_str(q(mut s, "SELECT i FROM tr ORDER BY i")?, 0) == "1"
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/truncate.dbld")?
+        let loaded = duckblood.persist.load_database("/truncate.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert q(mut s2, "SELECT COUNT(*) FROM tr")?.cell(0, 0).to_sql() == "2"
+        let _ = exec_script(mut s2, "TRUNCATE TABLE tr; INSERT INTO tr VALUES (9, 'z');")?
+        assert row_str(q(mut s2, "SELECT i, v FROM tr")?, 0) == "9|z"
+    }
+}
+
+test "truncate enforces inbound foreign keys and readonly catalogs" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER, pid INTEGER REFERENCES parent(id)); INSERT INTO parent VALUES (1), (2); INSERT INTO child VALUES (10, 1);")?
+    assert expect_error(mut s, "TRUNCATE parent")
+    assert q(mut s, "SELECT COUNT(*) FROM parent")?.cell(0, 0).to_sql() == "2"
+    let _ = exec_script(mut s, "UPDATE child SET pid = NULL; TRUNCATE parent;")?
+    assert q(mut s, "SELECT COUNT(*) FROM parent")?.cell(0, 0).to_sql() == "0"
+    let _ = exec_script(mut s, "CREATE TABLE self_ref(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES self_ref(id)); INSERT INTO self_ref VALUES (1, NULL), (2, 1);")?
+    assert expect_error(mut s, "TRUNCATE self_ref")
+    assert q(mut s, "SELECT COUNT(*) FROM self_ref")?.cell(0, 0).to_sql() == "2"
+    assert expect_error(mut s, "TRUNCATE missing_table")
+    assert expect_error(mut s, "TRUNCATE TABLE")
+}

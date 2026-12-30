@@ -1,0 +1,103 @@
+namespace duckblood.cascade_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn check(r: duckblood.types.ResultSet, col: u64, row: u64, expected: duckblood.types.Value) -> () fails { duckblood.types.SqlError } {
+    if !duckblood.types.value_identical(r.cell(col, row), expected) {
+        fail duckblood.types.SqlError { message: "unexpected value at column $col row $row: got '${r.cell(col, row).to_sql()}'" }
+    }
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "ON DELETE CASCADE and SET NULL with self references and chained actions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR); CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES dept(id) ON DELETE CASCADE, mgr_id BIGINT REFERENCES emp(id) ON DELETE SET NULL); INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'); INSERT INTO emp VALUES (1, 1, NULL), (2, 1, 1), (3, 2, 1); DELETE FROM dept WHERE id = 1;")?
+    let dept = q(mut s, "SELECT id FROM dept ORDER BY id")?
+    assert dept.rows() == 1
+    check(dept, 0, 0, .Int(2))?
+    let emp = q(mut s, "SELECT id, dept_id, mgr_id FROM emp ORDER BY id")?
+    // emp 1 and 2 are cascade-deleted with dept 1; emp 3 survives and its manager becomes NULL.
+    assert emp.rows() == 1
+    check(emp, 0, 0, .Int(3))?
+    check(emp, 1, 0, .Int(2))?
+    check(emp, 2, 0, .Null)?
+    // Self-referencing tree cascade delete removes the whole subtree.
+    let _ = exec_script(mut s, "CREATE TABLE tree (id BIGINT PRIMARY KEY, parent BIGINT REFERENCES tree(id) ON DELETE CASCADE); INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 1), (5, 3), (6, NULL); DELETE FROM tree WHERE id = 1;")?
+    let tree = q(mut s, "SELECT id FROM tree ORDER BY id")?
+    assert tree.rows() == 1
+    check(tree, 0, 0, .Int(6))?
+    // Chained ON UPDATE CASCADE and SET NULL actions across three tables.
+    let _ = exec_script(mut s, "CREATE TABLE a (id BIGINT PRIMARY KEY, name VARCHAR); CREATE TABLE b (id BIGINT PRIMARY KEY, a_id BIGINT UNIQUE REFERENCES a(id) ON UPDATE CASCADE ON DELETE SET NULL); CREATE TABLE c (id BIGINT PRIMARY KEY, b_a BIGINT REFERENCES b(a_id) ON UPDATE CASCADE); INSERT INTO a VALUES (1, 'x'); INSERT INTO b VALUES (10, 1); INSERT INTO c VALUES (100, 1); UPDATE a SET id = 5 WHERE id = 1;")?
+    let b1 = q(mut s, "SELECT a_id FROM b WHERE id = 10")?
+    check(b1, 0, 0, .Int(5))?
+    let c1 = q(mut s, "SELECT b_a FROM c WHERE id = 100")?
+    check(c1, 0, 0, .Int(5))?
+    let _ = exec_script(mut s, "DELETE FROM a WHERE id = 5;")?
+    let b2 = q(mut s, "SELECT a_id FROM b WHERE id = 10")?
+    check(b2, 0, 0, .Null)?
+    let c2 = q(mut s, "SELECT COUNT(*), MIN(b_a), MAX(b_a) FROM c")?
+    check(c2, 0, 0, .Int(1))?
+    check(c2, 1, 0, .Null)?
+    check(c2, 2, 0, .Null)?
+    // ON UPDATE SET NULL.
+    let _ = exec_script(mut s, "CREATE TABLE p (id BIGINT PRIMARY KEY); CREATE TABLE ch (id BIGINT PRIMARY KEY, p_id BIGINT REFERENCES p(id) ON UPDATE SET NULL); INSERT INTO p VALUES (7); INSERT INTO ch VALUES (1, 7); UPDATE p SET id = 8 WHERE id = 7;")?
+    let ch = q(mut s, "SELECT p_id FROM ch")?
+    check(ch, 0, 0, .Null)?
+    // Default NO ACTION / RESTRICT still rejects and rolls back the whole statement.
+    let _ = exec_script(mut s, "CREATE TABLE r (id BIGINT PRIMARY KEY); CREATE TABLE rc (id BIGINT PRIMARY KEY, r_id BIGINT REFERENCES r(id)); INSERT INTO r VALUES (1); INSERT INTO rc VALUES (10, 1);")?
+    assert expect_error(mut s, "DELETE FROM r WHERE id = 1")
+    let still = q(mut s, "SELECT COUNT(*) FROM r")?
+    check(still, 0, 0, .Int(1))?
+}
+
+test "cascade actions persist and roll back with transactions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE dept (id BIGINT PRIMARY KEY); CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES dept(id) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO dept VALUES (1), (2); INSERT INTO emp VALUES (10, 1), (20, 1), (30, 2);")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/cascade.dbld")?
+        let loaded = duckblood.persist.load_database("/cascade.dbld")?
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let _ = exec_script(mut s2, "BEGIN; DELETE FROM dept WHERE id = 1; ROLLBACK;")?
+        let before = q(mut s2, "SELECT COUNT(*) FROM emp")?
+        check(before, 0, 0, .Int(3))?
+        let _ = exec_script(mut s2, "UPDATE dept SET id = 9 WHERE id = 1;")?
+        let after_upd = q(mut s2, "SELECT dept_id FROM emp WHERE id = 10")?
+        check(after_upd, 0, 0, .Int(9))?
+        let _ = exec_script(mut s2, "DELETE FROM dept WHERE id = 9;")?
+        let after_del = q(mut s2, "SELECT id FROM emp ORDER BY id")?
+        assert after_del.rows() == 1
+        check(after_del, 0, 0, .Int(30))?
+    }
+}

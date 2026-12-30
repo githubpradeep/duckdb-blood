@@ -1,0 +1,5274 @@
+# A runnable DuckDB sqllogictest-format subset for duckblood.
+# Run with: ./duckblood --sqllogictest tests/duckdb_subset.test
+# Modeled on upstream suites under duckdb/test/sql (aggregate, join, subquery, setops,
+# order, window, cte, view, constraints). `require`/`mode` directives are ignored.
+
+require duckblood
+
+statement ok
+CREATE TABLE sales (region VARCHAR, product VARCHAR, amount BIGINT);
+INSERT INTO sales VALUES ('east', 'a', 10), ('east', 'a', 20), ('east', 'b', NULL), ('west', 'a', 5), ('west', 'b', 15), ('west', 'b', 15);
+
+query TII
+SELECT region, COUNT(*), COUNT(amount) FROM sales GROUP BY region ORDER BY region;
+----
+east	3	2
+west	3	3
+
+query TII
+SELECT region, SUM(amount), COUNT(DISTINCT amount) FROM sales GROUP BY region ORDER BY SUM(amount) DESC;
+----
+west	35	2
+east	30	2
+
+query II
+SELECT COUNT(*), SUM(amount) FROM sales WHERE region = 'north';
+----
+0	NULL
+
+query T
+SELECT region FROM sales GROUP BY region ORDER BY SUM(amount) DESC;
+----
+west
+east
+
+query T
+SELECT product FROM sales WHERE region = 'west' ORDER BY amount DESC, product LIMIT 2;
+----
+b
+b
+
+statement ok
+CREATE TABLE dept (id BIGINT PRIMARY KEY, name VARCHAR);
+CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT REFERENCES dept(id), mgr_id BIGINT REFERENCES emp(id), salary BIGINT);
+INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'empty');
+INSERT INTO emp VALUES (1, 1, NULL, 100), (2, 1, 1, 200), (3, 2, 1, 80), (4, 2, 1, 120);
+
+query TI
+SELECT d.name, COUNT(e.id) FROM dept AS d LEFT JOIN emp AS e ON d.id = e.dept_id GROUP BY d.name ORDER BY d.name;
+----
+empty	0
+eng	2
+sales	2
+
+query II
+SELECT e.id, m.id FROM emp AS e LEFT JOIN emp AS m ON e.mgr_id = m.id ORDER BY e.id;
+----
+1	NULL
+2	1
+3	1
+4	1
+
+query I
+SELECT COUNT(*) FROM dept CROSS JOIN emp;
+----
+12
+
+query T
+SELECT d.name FROM dept AS d WHERE d.id IN (SELECT e.dept_id FROM emp AS e) ORDER BY d.name;
+----
+eng
+sales
+
+query T
+SELECT d.name FROM dept AS d WHERE NOT EXISTS (SELECT 1 FROM emp AS e WHERE e.dept_id = d.id) ORDER BY d.name;
+----
+empty
+
+query TI
+SELECT d.name, (SELECT MAX(e.salary) FROM emp AS e WHERE e.dept_id = d.id) FROM dept AS d ORDER BY d.name;
+----
+empty	NULL
+eng	200
+sales	120
+
+query II
+SELECT e.id, e.salary FROM emp AS e WHERE e.salary > (SELECT AVG(x.salary) FROM emp AS x WHERE x.dept_id = e.dept_id) ORDER BY e.id;
+----
+2	200
+4	120
+
+query I
+SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT NULL UNION ALL SELECT 3;
+----
+1
+2
+NULL
+3
+
+query I
+SELECT 1 UNION SELECT 2 UNION SELECT NULL UNION SELECT 3 ORDER BY 1;
+----
+1
+2
+3
+NULL
+
+query I
+SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) AS u ORDER BY x DESC;
+----
+2
+1
+
+statement ok
+CREATE VIEW totals AS SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
+CREATE TABLE summary AS SELECT region, total FROM totals;
+
+query TI
+SELECT region, total FROM totals ORDER BY total DESC;
+----
+west	35
+east	30
+
+statement ok
+INSERT INTO sales VALUES ('north', 'c', 100);
+
+query TI
+SELECT region, total FROM totals ORDER BY total DESC;
+----
+north	100
+west	35
+east	30
+
+query TI
+SELECT region, total FROM summary ORDER BY total DESC;
+----
+west	35
+east	30
+
+statement ok
+CREATE TABLE nums (dept VARCHAR, salary BIGINT);
+INSERT INTO nums VALUES ('x', 100), ('x', 120), ('x', 120), ('y', 80), ('y', 90);
+
+query II
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x, x * 2 FROM cnt ORDER BY x;
+----
+1	2
+2	4
+3	6
+4	8
+5	10
+
+statement ok
+CREATE TABLE edges (src BIGINT, dst BIGINT);
+INSERT INTO edges VALUES (1, 2), (2, 3), (3, 1), (2, 4);
+
+query I
+WITH RECURSIVE reach(n) AS (SELECT 1 UNION SELECT e.dst FROM edges AS e JOIN reach AS r ON e.src = r.n) SELECT n FROM reach ORDER BY n;
+----
+1
+2
+3
+4
+
+query IIII
+SELECT dept, salary, RANK() OVER (PARTITION BY dept ORDER BY salary DESC), DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) FROM (SELECT * FROM nums WHERE dept = 'x') AS u ORDER BY salary DESC;
+----
+x	120	1	1
+x	120	1	1
+x	100	3	2
+
+query II
+SELECT dept, SUM(salary) FROM nums GROUP BY dept ORDER BY dept;
+----
+x	340
+y	170
+
+query II
+SELECT salary, SUM(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT DISTINCT salary FROM nums) AS u ORDER BY salary;
+----
+80	80
+90	170
+100	270
+120	390
+
+query II
+SELECT salary, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM nums ORDER BY salary, dept;
+----
+80	170
+90	270
+100	190
+120	240
+120	240
+
+query II
+SELECT dept, AVG(salary) FROM nums GROUP BY dept ORDER BY dept;
+----
+x	113.33333333333333
+y	85.0
+
+query III
+SELECT dept, SUM(salary), RANK() OVER (ORDER BY SUM(salary) DESC) FROM nums GROUP BY dept ORDER BY 3;
+----
+x	340	1
+y	170	2
+
+query TI
+SELECT dept, SUM(salary) FROM nums GROUP BY dept HAVING SUM(salary) > 200 ORDER BY dept;
+----
+x	340
+
+query II
+SELECT salary, SUM(salary) OVER (ORDER BY salary GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (SELECT DISTINCT salary FROM nums) AS u ORDER BY salary;
+----
+80	80
+90	170
+100	190
+120	220
+
+query II
+SELECT salary, COUNT(*) OVER (ORDER BY salary ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (SELECT DISTINCT salary FROM nums) AS u ORDER BY salary;
+----
+80	1
+90	2
+100	2
+120	2
+
+statement error
+INSERT INTO emp VALUES (5, 99, NULL, 50);
+----
+FOREIGN KEY
+
+statement error
+DELETE FROM dept WHERE id = 1;
+----
+FOREIGN KEY
+
+statement error
+DROP TABLE dept;
+----
+FOREIGN KEY
+
+statement error
+SELECT missing_column FROM dept;
+----
+column
+
+query II
+SELECT id, salary FROM emp WHERE id IN (SELECT id FROM emp WHERE salary >= 100) ORDER BY id;
+----
+1	100
+2	200
+4	120
+
+query I
+SELECT CASE WHEN 3 > 2 THEN 'yes' ELSE 'no' END;
+----
+yes
+
+query I
+SELECT 7 // 2;
+----
+3
+
+query II
+SELECT COUNT(*), SUM(amount) FROM sales WHERE 1 = 0;
+----
+0	NULL
+
+statement ok
+CREATE TABLE jp (id BIGINT, name VARCHAR, score DOUBLE);
+INSERT INTO jp VALUES (1, 'ann', 1.5), (2, 'bob', NULL), (3, NULL, 2.25);
+COPY jp TO '/sqllogic_json/people.json' (FORMAT JSON);
+
+query ITI
+SELECT id, name, score FROM read_json('/sqllogic_json/people.json') ORDER BY id;
+----
+1	ann	1.5
+2	bob	NULL
+3	NULL	2.25
+
+statement ok
+COPY (SELECT 1 AS id, {'a': 1, 'b': 'x'} AS info, [10, 20] AS nums) TO '/sqllogic_json/nested.json' (FORMAT JSON);
+
+query ITT
+SELECT id, info, nums FROM read_json('/sqllogic_json/nested.json');
+----
+1	{'a': 1, 'b': x}	[10, 20]
+
+statement ok
+COPY (SELECT 1 AS id, 'x' AS name UNION ALL SELECT 2, 'y') TO '/sqllogic_json/options.json' (FORMAT JSON, ARRAY TRUE);
+
+query IT
+SELECT id, name FROM read_json('/sqllogic_json/options.json', format='array', columns={id:'BIGINT', name:'VARCHAR'}) ORDER BY id;
+----
+1	x
+2	y
+
+statement ok
+CREATE TABLE arrow_t (id BIGINT, name VARCHAR, score DOUBLE, ok BOOLEAN);
+INSERT INTO arrow_t VALUES (1, 'ann', 1.5, true), (2, NULL, NULL, false);
+COPY arrow_t TO '/sqllogic_arrow/t.arrow' (FORMAT ARROW);
+
+query ITDI
+SELECT id, name, score, ok FROM read_arrow('/sqllogic_arrow/t.arrow') ORDER BY id;
+----
+1	ann	1.5	true
+2	NULL	NULL	false
+
+statement ok
+COPY (SELECT 7 AS id, 'ipc' AS label) TO '/sqllogic_arrow/q.ipc' (FORMAT IPC);
+
+query IT
+SELECT id, label FROM read_ipc('/sqllogic_arrow/q.ipc');
+----
+7	ipc
+
+statement ok
+CREATE TABLE arrow_nested (id BIGINT, xs BIGINT[], info STRUCT(a BIGINT, b VARCHAR));
+INSERT INTO arrow_nested VALUES (1, [1, 2], {'a': 1, 'b': 'x'}), (2, [], {'a': NULL, 'b': 'y'});
+COPY arrow_nested TO '/sqllogic_arrow/nested.arrow' (FORMAT ARROW);
+
+query IITI
+SELECT r.id, r.info.a, r.info.b, len(r.xs) FROM read_arrow('/sqllogic_arrow/nested.arrow') AS r ORDER BY r.id;
+----
+1	1	x	2
+2	NULL	y	0
+
+statement ok
+CREATE TABLE arrow_stream (id BIGINT, cat VARCHAR, xs BIGINT[]);
+INSERT INTO arrow_stream VALUES (1, 'red', [1, 2]), (2, NULL, []);
+COPY arrow_stream TO '/sqllogic_arrow/s.stream' (FORMAT ARROW_STREAM);
+
+query ITT
+SELECT id, cat, xs FROM read_arrow('/sqllogic_arrow/s.stream') ORDER BY id;
+----
+1	red	[1, 2]
+2	NULL	[]
+
+statement ok
+CREATE TABLE arrow_dict (id BIGINT, cat VARCHAR);
+INSERT INTO arrow_dict VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, NULL);
+COPY arrow_dict TO '/sqllogic_arrow/d.stream' (FORMAT ARROW_STREAM, DICTIONARY TRUE);
+
+query IT
+SELECT id, cat FROM read_arrow('/sqllogic_arrow/d.stream') ORDER BY id;
+----
+1	a
+2	b
+3	a
+4	NULL
+
+statement ok
+CREATE TABLE alter_t (i INTEGER, j INTEGER);
+INSERT INTO alter_t VALUES (1, 10), (2, 20);
+ALTER TABLE alter_t ADD COLUMN k INTEGER DEFAULT 5;
+ALTER TABLE alter_t RENAME COLUMN i TO a;
+ALTER TABLE alter_t DROP COLUMN j;
+
+query II
+SELECT a, k FROM alter_t ORDER BY a;
+----
+1	5
+2	5
+
+statement ok
+BEGIN;
+ALTER TABLE alter_t RENAME TO alter_t2;
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM alter_t;
+----
+2
+
+statement ok
+CREATE TABLE ac (i INTEGER, j INTEGER);
+INSERT INTO ac VALUES (1, 10), (2, 20);
+ALTER TABLE ac ADD PRIMARY KEY (i);
+ALTER TABLE ac ADD UNIQUE (j);
+
+query I
+SELECT COUNT(*) FROM ac;
+----
+2
+
+statement error
+INSERT INTO ac VALUES (1, 30);
+
+statement error
+INSERT INTO ac VALUES (3, 10);
+
+statement ok
+CREATE TABLE an (a VARCHAR, b INTEGER DEFAULT NULL);
+INSERT INTO an VALUES ('10', 1), ('20', 2);
+ALTER TABLE an ALTER COLUMN a TYPE INTEGER USING a::INTEGER;
+ALTER TABLE an ALTER COLUMN b SET NOT NULL;
+ALTER TABLE an ALTER COLUMN b DROP NOT NULL;
+
+query II
+SELECT a, b FROM an ORDER BY a;
+----
+10	1
+20	2
+
+query ITTTTT
+SELECT typeof(1), concat_ws('.', list_reverse(string_split('1.2..3', '.'))), str_split('foo', '')[2], list_slice([1,2,3,4,5], 5, 1, -9223372036854775808), [1,2,3,4,5][5:1:-2], list_slice([1,2,3,4,5], 1, 5, 2);
+----
+INTEGER	3..2.1	o	[5]	[5, 3, 1]	[1, 3, 5]
+
+query TIT
+SELECT typeof('x'), len(str_split('', '')), concat_ws('-', 'a', NULL, 'b');
+----
+VARCHAR	0	a-b
+
+query IIII
+SELECT len(string_split('1.2..3', '.')), len(regexp_split_to_array('', ',')), len(str_split('foo', '')), len(string_split('', ','));
+----
+4	1	3	1
+
+statement ok
+CREATE TABLE dt_values (id BIGINT, d DATE, ts TIMESTAMP);
+INSERT INTO dt_values VALUES (1, DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56.123'), (2, DATE '1993-08-14', TIMESTAMP '1993-08-14 00:00:01'), (3, NULL, NULL);
+
+query ITT
+SELECT id, d, ts FROM dt_values WHERE d >= DATE '2024-01-01' ORDER BY id;
+----
+1	2024-02-29	2024-02-29 12:34:56.123
+
+query TT
+SELECT DATE '2024-02-29'::TIMESTAMP, TIMESTAMP '2024-02-29 23:59:59.999999'::DATE;
+----
+2024-02-29 00:00:00	2024-02-29
+
+statement error
+SELECT '2023-02-29'::DATE;
+
+statement ok
+COPY (SELECT 1 AS id, 'alpha' AS name UNION ALL SELECT 2, NULL) TO '/sqllogic_arrow/zstd.arrow' (FORMAT ARROW, COMPRESSION ZSTD);
+COPY (SELECT 3 AS id, 'beta' AS name) TO '/sqllogic_arrow/zstd.stream' (FORMAT ARROW_STREAM, COMPRESSION ZSTD);
+
+query IT
+SELECT id, name FROM read_arrow('/sqllogic_arrow/zstd.arrow') ORDER BY id;
+----
+1	alpha
+2	NULL
+
+query IT
+SELECT id, name FROM read_ipc('/sqllogic_arrow/zstd.stream');
+----
+3	beta
+
+query TIII
+SELECT TIME '14:21:13', epoch(TIME '14:21:13'), extract(epoch from TIME '14:21:13'), extract(seconds from TIME '14:21:13');
+----
+14:21:13	51673	51673	13
+
+query TTT
+SELECT make_time(1, 2, 3.5), make_timestamp(-9223372036854775806)::TIME, date_trunc('week', DATE '2024-10-06');
+----
+01:02:03.5	19:59:05.224194	2024-09-30 00:00:00
+
+statement error
+SELECT make_time(1, 2, 'nan'::DOUBLE);
+
+query IIIIIIIIII
+SELECT EXTRACT(year FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(month FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(day FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(week FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(quarter FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(decade FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(century FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(millennium FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(dow FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(doy FROM TIMESTAMP '1993-08-14 08:22:33.42');
+----
+1993	8	14	32	3	199	20	2	6	226
+
+query IIIII
+SELECT EXTRACT(second FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(minute FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(hour FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(milliseconds FROM TIMESTAMP '1993-08-14 08:22:33.42'), EXTRACT(microseconds FROM TIMESTAMP '1993-08-14 08:22:33.42');
+----
+33	22	8	33420	33420000
+
+statement ok
+CREATE TABLE ut_values (id BIGINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER, u64 UBIGINT, t TIME);
+INSERT INTO ut_values VALUES (1, 255, 65535, 4294967295, 18446744073709551615, TIME '01:02:03.5'), (2, NULL, NULL, NULL, NULL, NULL);
+COPY ut_values TO '/sqllogic_arrow/ut.stream' (FORMAT ARROW_STREAM);
+
+query ITTTTT
+SELECT id, u8, u16, u32, u64, t FROM read_arrow('/sqllogic_arrow/ut.stream') ORDER BY id;
+----
+1	255	65535	4294967295	18446744073709551615	01:02:03.5
+2	NULL	NULL	NULL	NULL	NULL
+
+query IIIIII
+SELECT (20)::UTINYINT + (200)::USMALLINT, (200)::UTINYINT * (200)::USMALLINT, (200)::UTINYINT - (20)::USMALLINT, 100::UTINYINT // 20::UBIGINT, 100::UTINYINT % 30::UTINYINT, TRY(100::UTINYINT // 0::UTINYINT);
+----
+220	40000	180	5	10	NULL
+
+statement error
+SELECT (200)::UTINYINT + (200)::UTINYINT;
+----
+<REGEX>:Out of Range Error.*Overflow in addition of UINT8.*
+
+statement error
+SELECT (200)::UTINYINT - (201)::USMALLINT;
+----
+<REGEX>:Out of Range Error.*Overflow in subtraction of UINT16.*
+
+statement error
+SELECT (18446744073709551615)::UBIGINT * 3::UBIGINT;
+----
+<REGEX>:Out of Range Error.*Overflow in multiplication of UINT64.*
+
+query TTTTT
+SELECT INTERVAL '2 years', INTERVAL '2Y 1 M', INTERVAL '05:12:34.567890', INTERVAL '0.05 MONTH', INTERVAL '0.00005 MILLENNIUM';
+----
+2 years	2 years 00:01:00	05:12:34.56789	1 day 12:00:00	1 month
+
+query TTTTTTT
+SELECT INTERVAL '30' DAY = INTERVAL '1' MONTH, INTERVAL '1' YEAR = INTERVAL '12' MONTH, DATE '1992-03-01' + INTERVAL '1' YEAR, DATE '2008-05-17' + INTERVAL '1' MONTH, DATE '2008-05-17' + INTERVAL '30' DAY, TRY_CAST('   ' AS INTERVAL), typeof(INTERVAL '1' DAY);
+----
+true	true	1993-03-01 00:00:00	2008-06-17 00:00:00	2008-06-16 00:00:00	NULL	INTERVAL
+
+query T
+SELECT TRY_CAST('42.5' AS INTERVAL);
+----
+00:00:42.5
+
+statement error
+SELECT CAST('2147483648 days' AS INTERVAL);
+
+statement ok
+CREATE TABLE iv_values (id BIGINT, t INTERVAL);
+INSERT INTO iv_values VALUES (1, INTERVAL '20' DAY), (2, INTERVAL '1' YEAR), (3, INTERVAL '1' MONTH);
+UPDATE iv_values SET t = INTERVAL '1' MONTH WHERE t = INTERVAL '20' DAY;
+
+query TI
+SELECT t, COUNT(*) FROM iv_values GROUP BY t ORDER BY t;
+----
+1 month	2
+1 year	1
+
+query TTTT
+SELECT '1.023450000001'::DECIMAL(5,4), '1.234499999'::DECIMAL(4,3), '1.23499999'::DECIMAL(4,3), '-1.023450000001'::DECIMAL(5,4);
+----
+1.0235	1.234	1.235	-1.0235
+
+query TTTTTTT
+SELECT CAST(9.49 AS DECIMAL(1,0)), typeof(100::DECIMAL(3,0)), typeof(1.25::DECIMAL(5,2)), 100::UTINYINT * 100::DECIMAL(3,0), CAST(176030871715840 AS DECIMAL), CAST(2.2 AS DECIMAL), CAST(1.25::DOUBLE AS DECIMAL());
+----
+9	DECIMAL(3,0)	DECIMAL(5,2)	10000	176030871715840.000	2.200	1.250
+
+statement error
+SELECT CAST(9.5 AS DECIMAL(1,0));
+
+statement ok
+CREATE TABLE dec_values (id BIGINT, d DECIMAL(18,1));
+INSERT INTO dec_values VALUES (1, 99000000000000000.0), (2, 2.2);
+
+query IT
+SELECT id, d FROM dec_values ORDER BY id;
+----
+1	99000000000000000.0
+2	2.2
+
+query IT
+SELECT d + 1000000000000000.0, typeof(d + 1000000000000000.0) FROM dec_values WHERE id = 1;
+----
+100000000000000000.0	DECIMAL(19,1)
+
+statement error
+SELECT 2 * d FROM dec_values WHERE id = 1;
+
+statement ok
+CREATE TABLE dec_big (big DECIMAL(38,10));
+INSERT INTO dec_big VALUES (9999999999999999899999999999.9999999999);
+
+query T
+SELECT big FROM dec_big;
+----
+9999999999999999899999999999.9999999999
+
+query TTTTTT
+SELECT typeof(100::HUGEINT), 10000000000000000000::HUGEINT + 100::BIGINT, 100::HUGEINT + 0.5, typeof(100::UHUGEINT), 100::UHUGEINT + 0.5, concat('hello number ', 100::HUGEINT);
+----
+HUGEINT	10000000000000000100	100.5	UHUGEINT	100.5	hello number 100
+
+query TTTTTTT
+SELECT abs('-1329227995784915872903807060280344576'::HUGEINT), sign('-1329227995784915872903807060280344576'::HUGEINT), round(1::HUGEINT,0), floor(1::UHUGEINT), ceil(0::UHUGEINT), LEAST(1::HUGEINT, '-1329227995784915872903807060280344576'::HUGEINT, 0::HUGEINT), GREATEST(1::UHUGEINT, '1329227995784915872903807060280344576'::UHUGEINT, 0::UHUGEINT);
+----
+1329227995784915872903807060280344576	-1	1	1	0	-1329227995784915872903807060280344576	1329227995784915872903807060280344576
+
+query TTT
+SELECT TRY_CAST('170141183460469231731687303715884105728' AS HUGEINT), TRY_CAST('340282366920938463463374607431768211456' AS UHUGEINT), TRY_CAST('-1' AS UHUGEINT);
+----
+NULL	NULL	NULL
+
+statement error
+SELECT CAST('170141183460469231731687303715884105728' AS HUGEINT);
+
+statement error
+SELECT CAST('-1' AS UHUGEINT);
+
+statement ok
+CREATE TABLE huge_values (h HUGEINT, u UHUGEINT);
+INSERT INTO huge_values VALUES (42::HUGEINT, 42::UHUGEINT), ('1267650600228229401496703205376'::HUGEINT, '1267650600228229401496703205376'::UHUGEINT);
+CREATE TABLE dec_agg (d DECIMAL(4,1));
+INSERT INTO dec_agg VALUES (0.1), (0.2);
+
+query TT
+SELECT h, u FROM huge_values ORDER BY h;
+----
+42	42
+1267650600228229401496703205376	1267650600228229401496703205376
+
+query TT
+SELECT SUM(d)::VARCHAR, typeof(SUM(d)) FROM dec_agg;
+----
+0.3	DECIMAL(38,1)
+
+statement ok
+CREATE TABLE ua(id INTEGER, a VARCHAR);
+INSERT INTO ua VALUES (1,'x'),(2,'y'),(3,'z');
+CREATE TABLE ub(id INTEGER, b VARCHAR);
+INSERT INTO ub VALUES (2,'p'),(3,'q'),(4,'r');
+
+query ITT
+SELECT * FROM ua JOIN ub USING(id) ORDER BY id;
+----
+2	y	p
+3	z	q
+
+query ITT
+SELECT * FROM ua LEFT JOIN ub USING(id) ORDER BY id;
+----
+1	x	NULL
+2	y	p
+3	z	q
+
+query ITT
+SELECT * FROM ua RIGHT JOIN ub USING(id) ORDER BY id;
+----
+2	y	p
+3	z	q
+4	NULL	r
+
+query ITT
+SELECT * FROM ua FULL JOIN ub USING(id) ORDER BY id;
+----
+1	x	NULL
+2	y	p
+3	z	q
+4	NULL	r
+
+statement ok
+CREATE TABLE iv_using(i INTERVAL);
+INSERT INTO iv_using VALUES (INTERVAL '1' MONTH), (INTERVAL '1' MONTH), (INTERVAL '1' YEAR);
+CREATE TABLE hv_using(h HUGEINT);
+INSERT INTO hv_using VALUES (42::HUGEINT), ('1267650600228229401496703205376'::HUGEINT);
+
+query I
+SELECT COUNT(*) FROM iv_using i1 JOIN iv_using i2 USING(i);
+----
+5
+
+query T
+SELECT * FROM hv_using h1 JOIN hv_using h2 USING(h) ORDER BY 1;
+----
+42
+1267650600228229401496703205376
+
+query TTTTT
+SELECT TIMESTAMPTZ '2021-11-15 02:30:00', '1880-05-15T12:00:00+00:50:20'::TIMESTAMPTZ, '2025-01-01T08:00:00+08'::TIMESTAMPTZ, '2025-01-01T08:00:00+08'::TIMESTAMP, typeof(TIMESTAMPTZ '2021-11-15 02:30:00');
+----
+2021-11-15 02:30:00+00	1880-05-15 11:09:40+00	2025-01-01 00:00:00+00	2025-01-01 08:00:00	TIMESTAMP WITH TIME ZONE
+
+query TTT
+SELECT '2021-05-25 04:55:03.382494 EST'::TIMESTAMPTZ, '2020-12-31 21:25:58.745232-0215'::TIMESTAMPTZ, '2020-01-01 12:30:45+05:30'::TIMESTAMP;
+----
+2021-05-25 09:55:03.382494+00	2020-12-31 23:40:58.745232+00	2020-01-01 12:30:45
+
+statement ok
+SET TimeZone='UTC';
+
+statement error
+SELECT '2021-04-29 10:50:09-05'::TIMESTAMPTZ::DATE;
+
+statement error
+SELECT '2020-01-01 12:30:45+05:'::TIMESTAMP;
+
+statement ok
+CREATE TABLE tz_values (id BIGINT, t TIMESTAMPTZ);
+INSERT INTO tz_values VALUES (1, TIMESTAMPTZ '2021-11-15 02:30:00+00'), (2, '2025-01-01 08:00:00+08'::TIMESTAMPTZ), (3, NULL);
+
+query IT
+SELECT id, t FROM tz_values ORDER BY id;
+----
+1	2021-11-15 02:30:00+00
+2	2025-01-01 00:00:00+00
+3	NULL
+
+query TTTTTTTT
+SELECT decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1)), typeof(decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1))), decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 0), decimal_division(12.34::DECIMAL(4,2), 3.5::DECIMAL(4,1), 10), decimal_division(1::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(3::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(5::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(7::DECIMAL(2,0), 8::DECIMAL(1,0), 2);
+----
+3.5257143	DECIMAL(10,7)	4	3.5257142857	0.12	0.38	0.62	0.88
+
+query TTTT
+SELECT decimal_division(-1::DECIMAL(2,0), 8::DECIMAL(1,0), 2), decimal_division(3::DECIMAL(2,0), -8::DECIMAL(1,0), 2), decimal_division(-5::DECIMAL(2,0), -8::DECIMAL(1,0), 2), decimal_division(-7::DECIMAL(2,0), 8::DECIMAL(1,0), 2);
+----
+-0.12	-0.38	0.62	-0.88
+
+statement error
+SELECT decimal_division(1.00::DECIMAL(5,2), 0.00::DECIMAL(5,2));
+
+statement ok
+CREATE TABLE avg_prices(v DECIMAL(10,2));
+INSERT INTO avg_prices VALUES (10.00),(20.00),(NULL);
+CREATE TABLE odd_dec(v DECIMAL(5,0));
+INSERT INTO odd_dec VALUES (3),(4);
+CREATE TABLE even_dec(v DECIMAL(5,0));
+INSERT INTO even_dec VALUES (2),(3);
+
+query TT
+SELECT decimal_average(v), typeof(decimal_average(v)) FROM avg_prices;
+----
+15.00	DECIMAL(10,2)
+
+query TTT
+SELECT (SELECT decimal_average(v) FROM odd_dec), (SELECT decimal_average(v) FROM even_dec), (SELECT decimal_average(v) FROM avg_prices WHERE v > 1000);
+----
+4	2	NULL
+
+query TTTT
+SELECT avg(x := 1.5::DECIMAL(4,1)), sum(arg := 2.5), sum(arg := i::HUGEINT), avg(i) FROM range(3) t(i);
+----
+1.5	7.5	3	1.0
+
+statement ok
+CREATE TABLE arrow_pq_types (id BIGINT, d DECIMAL(10,2), h HUGEINT, u UHUGEINT, tz TIMESTAMPTZ);
+INSERT INTO arrow_pq_types VALUES (1, 123.45, '-170141183460469231731687303715884105728'::HUGEINT, '340282366920938463463374607431768211455'::UHUGEINT, TIMESTAMPTZ '2021-11-15 02:30:00+02'), (2, -42.50, 42::HUGEINT, 42::UHUGEINT, NULL), (3, NULL, NULL, NULL, '2025-01-01 08:00:00+08'::TIMESTAMPTZ);
+COPY arrow_pq_types TO '/sqllogic_arrow/types_ser.arrow' (FORMAT ARROW);
+COPY arrow_pq_types TO '/sqllogic_arrow/types_ser.stream' (FORMAT ARROW_STREAM, COMPRESSION ZSTD);
+COPY arrow_pq_types TO '/sqllogic_parquet/types_ser.parquet' (FORMAT PARQUET);
+
+query ITTTT
+SELECT id, d, h, u, tz FROM read_arrow('/sqllogic_arrow/types_ser.arrow') ORDER BY id;
+----
+1	123.45	-170141183460469231731687303715884105728	340282366920938463463374607431768211455	2021-11-15 00:30:00+00
+2	-42.50	42	42	NULL
+3	NULL	NULL	NULL	2025-01-01 00:00:00+00
+
+query ITTTT
+SELECT id, d, h, u, tz FROM read_ipc('/sqllogic_arrow/types_ser.stream') ORDER BY id;
+----
+1	123.45	-170141183460469231731687303715884105728	340282366920938463463374607431768211455	2021-11-15 00:30:00+00
+2	-42.50	42	42	NULL
+3	NULL	NULL	NULL	2025-01-01 00:00:00+00
+
+query ITTTT
+SELECT id, d, h, u, tz FROM read_parquet('/sqllogic_parquet/types_ser.parquet') ORDER BY id;
+----
+1	123.45	-170141183460469231731687303715884105728	340282366920938463463374607431768211455	2021-11-15 00:30:00+00
+2	-42.50	42	42	NULL
+3	NULL	NULL	NULL	2025-01-01 00:00:00+00
+
+query TTT
+SELECT typeof(d), typeof(h), typeof(tz) FROM read_parquet('/sqllogic_parquet/types_ser.parquet') LIMIT 1;
+----
+DECIMAL(10,2)	DECIMAL(39,0)	TIMESTAMP WITH TIME ZONE
+
+statement ok
+CREATE TABLE arrow_pq_iv (id BIGINT, iv INTERVAL);
+INSERT INTO arrow_pq_iv VALUES (1, INTERVAL '2 years 1 month 3 days 04:05:06.5'), (2, INTERVAL '05:12:34.567'), (3, NULL);
+COPY arrow_pq_iv TO '/sqllogic_arrow/iv_ser.arrow' (FORMAT ARROW);
+COPY arrow_pq_iv TO '/sqllogic_parquet/iv_ser.parquet' (FORMAT PARQUET);
+
+query TI
+SELECT id, iv FROM read_arrow('/sqllogic_arrow/iv_ser.arrow') ORDER BY id;
+----
+1	2 years 1 month 3 days 04:05:06.5
+2	05:12:34.567
+3	NULL
+
+query TI
+SELECT id, iv FROM read_parquet('/sqllogic_parquet/iv_ser.parquet') ORDER BY id;
+----
+1	2 years 1 month 3 days 04:05:06.5
+2	05:12:34.567
+3	NULL
+
+statement ok
+CREATE TABLE ql_t (id INTEGER, grp VARCHAR, v INTEGER);
+INSERT INTO ql_t VALUES (1, 'a', 30), (2, 'a', 10), (3, 'b', 20), (4, 'b', 5), (5, 'c', 1);
+
+query IT
+SELECT id, grp FROM ql_t QUALIFY row_number() OVER (PARTITION BY grp ORDER BY v DESC) = 1 ORDER BY id;
+----
+1	a
+3	b
+5	c
+
+query IT
+SELECT id, row_number() OVER (ORDER BY v DESC) AS rn FROM ql_t QUALIFY rn <= 3 ORDER BY rn;
+----
+1	1
+3	2
+2	3
+
+query TI
+SELECT grp, SUM(v) AS total FROM ql_t GROUP BY grp QUALIFY rank() OVER (ORDER BY SUM(v) DESC) <= 2 ORDER BY grp;
+----
+a	40
+b	25
+
+statement error
+SELECT id FROM ql_t QUALIFY id > 1;
+
+query TIIIII
+SELECT grp, v, lag(v) OVER (PARTITION BY grp ORDER BY v) AS lg, lead(v, 1, -1) OVER (PARTITION BY grp ORDER BY v) AS ld, first_value(v) OVER (PARTITION BY grp ORDER BY v) AS fv, last_value(v) OVER (PARTITION BY grp ORDER BY v) AS lv FROM ql_t WHERE grp = 'a' ORDER BY v;
+----
+a	10	NULL	30	10	10
+a	30	10	-1	10	30
+
+query IRRR
+SELECT id, cume_dist() OVER (ORDER BY v) AS cd, percent_rank() OVER (ORDER BY v) AS pr, nth_value(v, 2) OVER (ORDER BY v) AS nv FROM ql_t ORDER BY v;
+----
+5	0.2	0.0	NULL
+4	0.4	0.25	5
+2	0.6	0.5	5
+3	0.8	0.75	5
+1	1.0	1.0	5
+
+query TI
+SELECT grp, SUM(v) FROM ql_t GROUP BY ALL ORDER BY ALL;
+----
+a	40
+b	25
+c	1
+
+query II
+INSERT INTO ql_t VALUES (6, 'c', 15) RETURNING id, v;
+----
+6	15
+
+query TT
+UPDATE ql_t SET grp = 'z' WHERE id = 5 RETURNING grp, grp || '!';
+----
+z	z!
+
+query IT
+DELETE FROM ql_t WHERE id = 6 RETURNING id, grp;
+----
+6	c
+
+query ITI
+SELECT id, grp, v FROM ql_t WINDOW w AS (PARTITION BY grp ORDER BY v DESC) QUALIFY row_number() OVER w = 1 ORDER BY id;
+----
+1	a	30
+3	b	20
+5	z	1
+
+query TII
+SELECT grp, COUNT(*) FILTER (WHERE v > 10) high, SUM(v) FILTER (WHERE grp <> 'z') active FROM ql_t GROUP BY grp ORDER BY grp;
+----
+a	1	40
+b	1	25
+z	0	NULL
+
+query I
+SELECT COUNT(*) FILTER (WHERE false) FROM ql_t;
+----
+0
+
+query TII
+SELECT grp, COUNT(*) FILTER (WHERE v > 10) OVER (PARTITION BY grp) high, SUM(v) FILTER (WHERE v < 15) OVER (PARTITION BY grp) low FROM ql_t ORDER BY grp, id;
+----
+a	1	10
+a	1	10
+b	1	5
+b	1	5
+z	0	1
+
+query TI
+SELECT grp, COUNT(*) FROM ql_t GROUP BY ROLLUP (grp) ORDER BY grp NULLS FIRST, 2;
+----
+NULL	5
+a	2
+b	2
+z	1
+
+query ITI
+SELECT GROUPING(grp), grp, COUNT(*) FROM ql_t GROUP BY GROUPING SETS ((grp), ()) ORDER BY 1, 2 NULLS LAST;
+----
+0	a	2
+0	b	2
+0	z	1
+1	NULL	5
+
+query I
+SELECT 7 FROM range(0) GROUP BY GROUPING SETS ((), ());
+----
+7
+7
+
+statement ok
+CREATE TABLE pvt (k INTEGER, cat VARCHAR, v INTEGER);
+INSERT INTO pvt VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 5);
+
+query III
+SELECT * FROM pvt PIVOT(SUM(v) FOR cat IN ('x' AS x_total, 'y' AS y_total)) AS p ORDER BY k;
+----
+1	10	20
+2	5	NULL
+
+query ITI
+SELECT k, cat, v FROM (SELECT * FROM (VALUES (1, 10, 20), (2, 5, NULL)) t(k, x, y)) UNPIVOT(v FOR cat IN (x, y)) AS u(k, cat, v) ORDER BY k, cat;
+----
+1	x	10
+1	y	20
+2	x	5
+
+statement ok
+CREATE TABLE pbf_sq (id BIGINT, flag BOOLEAN, score DOUBLE);
+INSERT INTO pbf_sq VALUES (1, true, 1.5), (2, false, NULL), (3, NULL, 2.5);
+COPY pbf_sq TO '/sqllogic_parquet/pbf_sq.parquet' (FORMAT PARQUET);
+
+query ITT
+SELECT id, flag, score FROM read_parquet('/sqllogic_parquet/pbf_sq.parquet') ORDER BY id;
+----
+1	true	1.5
+2	false	NULL
+3	NULL	2.5
+
+statement ok
+CREATE TABLE nested_sq (id BIGINT, tags BIGINT[], info STRUCT(x INTEGER, y VARCHAR));
+INSERT INTO nested_sq VALUES (1, [1,2], {'x': 10, 'y': 'a'}), (2, NULL, NULL), (3, [], {'x': NULL, 'y': 'b'});
+COPY nested_sq TO '/sqllogic_parquet/nested_sq.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);
+
+query ITT
+SELECT id, tags, info FROM read_parquet('/sqllogic_parquet/nested_sq.parquet') ORDER BY id;
+----
+1	[1, 2]	{'x': 10, 'y': a}
+2	NULL	NULL
+3	[]	{'x': NULL, 'y': b}
+
+statement ok
+CREATE TABLE crt_t (a INTEGER);
+INSERT INTO crt_t VALUES (1);
+CREATE OR REPLACE TABLE crt_t (a INTEGER, b INTEGER);
+
+query I
+SELECT COUNT(*) FROM crt_t;
+----
+0
+
+statement ok
+CREATE TEMP TABLE crt_tmp AS SELECT 5 AS v;
+
+query I
+SELECT v FROM crt_tmp;
+----
+5
+
+statement ok
+CREATE VIEW crt_v AS SELECT 1 AS x;
+CREATE OR REPLACE TEMPORARY VIEW crt_v AS SELECT 2 AS x;
+
+query I
+SELECT x FROM crt_v;
+----
+2
+
+statement ok
+CREATE TABLE wr_date(k DATE, x INTEGER);
+INSERT INTO wr_date VALUES ('2024-01-01', 1), ('2024-01-02', 2), ('2024-01-03', 4), ('2024-01-05', 8);
+CREATE TABLE wr_ts(k TIMESTAMP, x INTEGER);
+INSERT INTO wr_ts VALUES ('2024-01-31 00:00:00', 1), ('2024-02-29 00:00:00', 2), ('2024-03-31 00:00:00', 4), ('2024-04-30 00:00:00', 8);
+CREATE TABLE wr_time(k TIME, x INTEGER);
+INSERT INTO wr_time VALUES ('00:30:00', 1), ('00:31:00', 2), ('01:30:00', 4), ('04:30:00', 8);
+
+query TI
+SELECT k, SUM(x) OVER (ORDER BY k RANGE BETWEEN INTERVAL 2 DAY PRECEDING AND CURRENT ROW) FROM wr_date ORDER BY k;
+----
+2024-01-01	1
+2024-01-02	3
+2024-01-03	7
+2024-01-05	12
+
+query TI
+SELECT k, SUM(x) OVER (ORDER BY k RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) FROM wr_ts ORDER BY k;
+----
+2024-01-31 00:00:00	1
+2024-02-29 00:00:00	3
+2024-03-31 00:00:00	6
+2024-04-30 00:00:00	12
+
+query TI
+SELECT k, SUM(x) OVER (ORDER BY k DESC RANGE BETWEEN INTERVAL 2 DAY PRECEDING AND CURRENT ROW) FROM wr_date ORDER BY k DESC;
+----
+2024-01-05	8
+2024-01-03	12
+2024-01-02	6
+2024-01-01	7
+
+query TT
+SELECT k, FIRST_VALUE(k) OVER (ORDER BY k RANGE INTERVAL 2 HOUR PRECEDING) FROM wr_time ORDER BY k;
+----
+00:30:00	00:30:00
+00:31:00	00:30:00
+01:30:00	00:30:00
+04:30:00	04:30:00
+
+query II
+WITH src(id, k, x) AS (VALUES (1, INTERVAL '26' DAY, 10), (2, INTERVAL '30' DAY, 1))
+SELECT id, SUM(x) OVER (ORDER BY k RANGE BETWEEN INTERVAL '4' DAY PRECEDING AND CURRENT ROW) FROM src ORDER BY id;
+----
+1	10
+2	11
+
+statement ok
+CREATE TABLE wr_frac(a DOUBLE, b INTEGER);
+INSERT INTO wr_frac VALUES (5, 10), (10, 20), (13, 26), (13, 26), (15, 30), (20, 40), (22, 80), (30, 90);
+
+query II
+SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE BETWEEN 5.1 PRECEDING AND 5.3 FOLLOWING) FROM wr_frac ORDER BY a, b;
+----
+5	30
+10	112
+13	102
+13	102
+15	142
+20	150
+22	120
+30	90
+
+query II
+SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a RANGE BETWEEN 10.2 PRECEDING AND 5.4 PRECEDING) FROM wr_frac ORDER BY a, b;
+----
+5	NULL
+10	NULL
+13	10
+13	10
+15	10
+20	72
+22	82
+30	120
+
+query II
+SELECT CAST(a AS INTEGER), SUM(b) OVER (ORDER BY a DESC RANGE BETWEEN 5.7 PRECEDING AND 5.8 FOLLOWING) FROM wr_frac ORDER BY a DESC, b;
+----
+30	90
+22	120
+20	150
+15	142
+13	102
+13	102
+10	112
+5	30
+
+query I
+SELECT SUM(y) OVER (ORDER BY x NULLS FIRST RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING)
+FROM (VALUES (CAST(NULL AS DOUBLE), 1), (CAST(NULL AS DOUBLE), 2), (1.0, 4), (1.5, 8), (2.0, 16)) AS t(x, y)
+ORDER BY x NULLS FIRST, y;
+----
+3
+3
+12
+28
+24
+
+query II
+SELECT k, SUM(x) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING)
+FROM (VALUES (1, 10), (2, 20), (4, 40)) AS t(k, x) ORDER BY k;
+----
+1	30
+2	30
+4	40
+
+statement ok
+CREATE TABLE shadow_t AS SELECT 1 AS n;
+CREATE TEMP TABLE shadow_t AS SELECT 2 AS n;
+
+query I
+SELECT n FROM shadow_t;
+----
+2
+
+query I
+SELECT n FROM temp.main.shadow_t;
+----
+2
+
+query I
+SELECT n FROM main.shadow_t;
+----
+1
+
+statement ok
+DROP TABLE temp.main.shadow_t;
+
+query I
+SELECT n FROM shadow_t;
+----
+1
+
+statement ok
+CREATE VIEW shadow_v AS SELECT 1 AS x;
+CREATE TEMP VIEW shadow_v AS SELECT 2 AS x;
+
+query I
+SELECT x FROM shadow_v;
+----
+2
+
+query I
+SELECT x FROM main.shadow_v;
+----
+1
+
+statement ok
+CREATE TABLE wr_dyn(id INTEGER, off INTEGER, k INTEGER, d DOUBLE, iv INTERVAL, t TIMESTAMP, v INTEGER);
+INSERT INTO wr_dyn VALUES
+  (1, 1, 1, 1.0, INTERVAL '1' DAY, TIMESTAMP '2024-01-01 00:00:00', 10),
+  (2, 1, 2, 1.0, INTERVAL '1' DAY, TIMESTAMP '2024-01-02 00:00:00', 20),
+  (3, 2, 3, 1.0, INTERVAL '2' DAY, TIMESTAMP '2024-01-04 00:00:00', 30),
+  (4, 1, 5, 1.0, INTERVAL '1' DAY, TIMESTAMP '2024-01-06 00:00:00', 40);
+
+query II
+SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN off PRECEDING AND off FOLLOWING) FROM wr_dyn ORDER BY id;
+----
+1	30
+2	60
+3	100
+4	70
+
+query II
+SELECT id, SUM(v) OVER (ORDER BY k RANGE BETWEEN d PRECEDING AND d + d FOLLOWING) FROM wr_dyn ORDER BY id;
+----
+1	60
+2	60
+3	90
+4	40
+
+query II
+SELECT id, SUM(v) OVER (ORDER BY t RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND iv FOLLOWING) FROM wr_dyn ORDER BY id;
+----
+1	30
+2	30
+3	70
+4	40
+
+query II
+SELECT id, SUM(v) OVER (ORDER BY t RANGE BETWEEN iv PRECEDING AND iv FOLLOWING) FROM wr_dyn ORDER BY id;
+----
+1	30
+2	30
+3	90
+4	40
+
+query I
+SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 - 1 PRECEDING AND 1 + 1 FOLLOWING) FROM wr_dyn ORDER BY id;
+----
+60
+100
+90
+70
+
+query I
+SELECT SUM(v) OVER (ORDER BY k GROUPS BETWEEN off PRECEDING AND CURRENT ROW) FROM wr_dyn ORDER BY k;
+----
+10
+30
+60
+70
+
+statement ok
+CREATE TABLE mv_base(id INTEGER, v INTEGER);
+INSERT INTO mv_base VALUES (1, 10), (2, 20);
+CREATE MATERIALIZED VIEW mv_snap AS SELECT id, v * 2 AS d FROM mv_base;
+
+query II
+SELECT id, d FROM mv_snap ORDER BY id;
+----
+1	20
+2	40
+
+statement ok
+INSERT INTO mv_base VALUES (3, 30);
+UPDATE mv_base SET v = 5 WHERE id = 1;
+
+query I
+SELECT SUM(d) FROM mv_snap;
+----
+60
+
+statement ok
+REFRESH MATERIALIZED VIEW mv_snap;
+
+query II
+SELECT id, d FROM mv_snap ORDER BY id;
+----
+1	10
+2	40
+3	60
+
+statement ok
+DROP MATERIALIZED VIEW mv_snap;
+
+query TT
+SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York';
+----
+2024-01-15 17:00:00+00	2024-07-01 16:00:00+00
+
+query TT
+SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-07-01 16:00:00+00' AT TIME ZONE 'America/New_York';
+----
+2024-01-15 12:00:00	2024-07-01 12:00:00
+
+query TT
+SELECT TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'Europe/London', TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Australia/Sydney';
+----
+2024-07-01 11:00:00+00	2024-01-15 01:00:00+00
+
+statement ok
+SET TimeZone = 'america/los_angeles';
+
+query T
+SELECT current_setting('TimeZone');
+----
+America/Los_Angeles
+
+query TT
+SELECT CAST(TIMESTAMP '2024-07-01 12:00:00' AS TIMESTAMPTZ), CAST(TIMESTAMPTZ '2024-07-01 19:00:00+00' AS VARCHAR);
+----
+2024-07-01 19:00:00+00	2024-07-01 12:00:00-07
+
+statement ok
+SET TimeZone = 'America/Phoenix';
+
+query I
+SELECT DATE_DIFF('HOUR', TIMESTAMP '2010-07-07 10:20:00' AT TIME ZONE 'Asia/Bangkok', TIMESTAMP '2010-07-07 10:20:00+00');
+----
+14
+
+statement ok
+CREATE TABLE wr_ex(k INTEGER, id INTEGER, v INTEGER);
+INSERT INTO wr_ex VALUES (1, 1, 10), (1, 2, 20), (2, 3, 30), (3, 4, 40);
+
+query IIII
+SELECT id,
+  SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+  SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+  SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+FROM wr_ex ORDER BY id;
+----
+1	90	70	80
+2	80	70	90
+3	70	70	100
+4	60	60	100
+
+query IIII
+SELECT id,
+  SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES),
+  COUNT(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP),
+  SUM(v) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+FROM wr_ex ORDER BY id;
+----
+1	10	0	10
+2	20	0	20
+3	30	0	30
+4	40	0	40
+
+query IIII
+SELECT id,
+  FIRST_VALUE(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+  LAST_VALUE(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+  NTH_VALUE(v, 2) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+FROM wr_ex ORDER BY id;
+----
+1	20	40	30
+2	10	40	30
+3	10	40	20
+4	10	30	20
+
+query ITI
+SELECT id,
+  SUM(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES),
+  SUM(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+FROM wr_ex ORDER BY id;
+----
+1	10	NULL
+2	20	NULL
+3	30	NULL
+4	40	NULL
+
+query II
+SELECT id, SUM(v) FILTER (WHERE v > 10) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+FROM wr_ex ORDER BY id;
+----
+1	90
+2	70
+3	60
+4	50
+
+statement ok
+CREATE TABLE wo_u(o INTEGER, v INTEGER);
+INSERT INTO wo_u VALUES (1, 10), (2, 20), (3, 30), (4, NULL);
+CREATE TABLE wo_t(id INTEGER, val INTEGER);
+INSERT INTO wo_t VALUES (1, NULL), (2, 2), (3, NULL), (4, 4);
+CREATE TABLE wo_n(id INTEGER, v INTEGER);
+INSERT INTO wo_n VALUES (1, 1), (2, 2), (3, NULL), (4, NULL), (5, 5);
+
+query IIII
+SELECT id,
+  FIRST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),
+  LAST_VALUE(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),
+  NTH_VALUE(v, 1 IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+FROM wo_n ORDER BY id;
+----
+1	2	5	2
+2	5	5	5
+3	5	5	5
+4	5	5	5
+5	NULL	NULL	NULL
+
+query IIII
+SELECT o,
+  FIRST_VALUE(v ORDER BY v DESC NULLS LAST) OVER (),
+  LAST_VALUE(v ORDER BY v DESC IGNORE NULLS) OVER (),
+  NTH_VALUE(v, 2 ORDER BY v DESC IGNORE NULLS) OVER ()
+FROM wo_u ORDER BY o;
+----
+1	30	10	20
+2	30	10	20
+3	30	10	20
+4	30	10	20
+
+query III
+SELECT id,
+  LAG(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+  LEAD(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM wo_t ORDER BY id;
+----
+1	2	NULL
+2	4	NULL
+3	4	2
+4	NULL	2
+
+query III
+SELECT id,
+  LAG(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id),
+  LEAD(val, 1, NULL ORDER BY id DESC IGNORE NULLS) OVER (ORDER BY id)
+FROM wo_t ORDER BY id;
+----
+1	NULL	NULL
+2	NULL	NULL
+3	NULL	2
+4	NULL	2
+
+query III
+SELECT o,
+  LEAD(v, 2, 999 ORDER BY v IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+  LAG(v, 0, -1 IGNORE NULLS) OVER (ORDER BY o)
+FROM wo_u ORDER BY o;
+----
+1	30	10
+2	999	20
+3	999	30
+4	999	NULL
+
+statement ok
+CREATE TEMP TABLE cur_del(i INTEGER) ON COMMIT DELETE ROWS;
+INSERT INTO cur_del VALUES (1);
+
+query I
+SELECT COUNT(*) FROM cur_del;
+----
+1
+
+statement ok
+BEGIN;
+INSERT INTO cur_del VALUES (2);
+
+query I
+SELECT COUNT(*) FROM cur_del;
+----
+2
+
+statement ok
+COMMIT;
+
+query I
+SELECT COUNT(*) FROM cur_del;
+----
+0
+
+statement ok
+CREATE TEMP TABLE cur_pres(i INTEGER) ON COMMIT PRESERVE ROWS;
+INSERT INTO cur_pres VALUES (9);
+BEGIN;
+INSERT INTO cur_pres VALUES (10);
+COMMIT;
+
+query I
+SELECT COUNT(*) FROM cur_pres;
+----
+2
+
+statement ok
+CREATE SCHEMA sc1;
+CREATE SCHEMA IF NOT EXISTS sc1;
+DROP SCHEMA sc1 CASCADE;
+
+statement error
+CREATE TEMP SCHEMA bad_schema;
+----
+Temporary schemas are not supported
+
+statement ok
+CREATE TABLE wo_oa(id INTEGER, q INTEGER, v INTEGER);
+INSERT INTO wo_oa VALUES (1, 1, 10), (2, 3, 20), (3, 2, 30), (4, 4, NULL);
+CREATE TABLE wo_nl(id INTEGER, v INTEGER);
+INSERT INTO wo_nl VALUES (1, NULL), (2, 10), (3, NULL), (4, 20);
+
+query IIIII
+SELECT id,
+  FIRST(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  LAST(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  FIRST(v ORDER BY q DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  LAST(v ORDER BY q DESC IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wo_oa ORDER BY id;
+----
+1	10	10	10	10
+2	20	10	20	10
+3	20	10	20	10
+4	NULL	10	20	10
+
+query IIII
+SELECT id,
+  SUM(v ORDER BY q DESC) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  COUNT(v ORDER BY q) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  SUM(DISTINCT v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM wo_oa ORDER BY id;
+----
+1	10	1	60
+2	30	2	60
+3	60	3	60
+4	60	3	60
+
+query ITT
+SELECT id,
+  FIRST(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  LAST(v IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wo_nl ORDER BY id;
+----
+1	NULL	NULL
+2	10	10
+3	10	10
+4	10	20
+
+query II
+SELECT id,
+  SUM(v ORDER BY q DESC) FILTER (WHERE v > 10) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wo_oa ORDER BY id;
+----
+1	NULL
+2	20
+3	50
+4	50
+
+statement ok
+CREATE TABLE uv_base(a INTEGER, b INTEGER);
+INSERT INTO uv_base VALUES (1, 10), (2, 20), (3, 30);
+CREATE VIEW uv_v(x, y) AS SELECT a, b FROM uv_base WHERE a < 3;
+
+query II
+SELECT x, y FROM uv_v ORDER BY x;
+----
+1	10
+2	20
+
+statement ok
+UPDATE uv_v SET y = 99 WHERE x = 1;
+DELETE FROM uv_v WHERE x = 2;
+
+query II
+SELECT a, b FROM uv_base ORDER BY a;
+----
+1	99
+3	30
+
+statement ok
+INSERT INTO uv_v VALUES (2, 25);
+
+query II
+SELECT x, y FROM uv_v ORDER BY x;
+----
+1	99
+2	25
+
+statement ok
+CREATE VIEW uv_bad AS SELECT a + 1 AS c FROM uv_base;
+
+statement error
+UPDATE uv_bad SET c = 5;
+----
+not updatable
+
+statement ok
+CREATE SCHEMA ms1;
+CREATE SCHEMA ms2;
+CREATE TABLE ms1.t(a INTEGER);
+INSERT INTO ms1.t VALUES (1);
+CREATE TABLE ms2.t(a INTEGER);
+INSERT INTO ms2.t VALUES (2);
+CREATE VIEW ms1.v(x) AS SELECT a FROM ms1.t;
+
+query I
+SELECT a FROM ms1.t;
+----
+1
+
+query I
+SELECT a FROM ms2.t;
+----
+2
+
+statement ok
+SET search_path = 'ms2, ms1';
+UPDATE t SET a = 20 WHERE a = 2;
+INSERT INTO t VALUES (30);
+
+query I
+SELECT a FROM t ORDER BY a;
+----
+20
+30
+
+query I
+SELECT a FROM ms1.t;
+----
+1
+
+statement ok
+RESET search_path;
+DROP SCHEMA ms1 CASCADE;
+
+statement error
+SELECT * FROM ms1.v;
+----
+does not exist
+
+statement ok
+CREATE SCHEMA ns1;
+CREATE SCHEMA ns1.ns2;
+CREATE TABLE ns1.ns2.t(v INTEGER);
+INSERT INTO ns1.ns2.t VALUES (5);
+CREATE VIEW ns1.ns2.v AS SELECT v * 2 AS x FROM ns1.ns2.t;
+
+query I
+SELECT v FROM ns1.ns2.t;
+----
+5
+
+query I
+SELECT x FROM ns1.ns2.v;
+----
+10
+
+statement ok
+SET schema = 'ns1.ns2';
+UPDATE t SET v = 6;
+INSERT INTO t VALUES (7);
+
+query I
+SELECT v FROM t ORDER BY v;
+----
+6
+7
+
+query T
+SELECT current_schema();
+----
+ns1.ns2
+
+statement error
+CREATE SCHEMA ns1.missing.x;
+----
+does not exist
+
+statement ok
+RESET schema;
+
+statement error
+DROP SCHEMA ns1;
+----
+not empty
+
+statement ok
+DROP SCHEMA ns1 CASCADE;
+
+statement error
+SELECT * FROM ns1.ns2.v;
+----
+does not exist
+
+statement ok
+ATTACH ':memory:' AS cat2;
+CREATE SCHEMA cat2.s;
+CREATE TABLE cat2.s.t(a INTEGER);
+INSERT INTO cat2.s.t VALUES (1), (2);
+CREATE VIEW cat2.s.v AS SELECT a * 10 AS x FROM cat2.s.t;
+
+query I
+SELECT a FROM cat2.s.t ORDER BY a;
+----
+1
+2
+
+query I
+SELECT x FROM cat2.s.v ORDER BY x;
+----
+10
+20
+
+statement ok
+UPDATE cat2.s.t SET a = 3 WHERE a = 2;
+INSERT INTO cat2.s.t VALUES (4);
+
+query I
+SELECT a FROM cat2.s.t ORDER BY a;
+----
+1
+3
+4
+
+statement ok
+USE cat2.s;
+INSERT INTO t VALUES (5);
+
+query T
+SELECT current_schema();
+----
+s
+
+query I
+SELECT COUNT(*) FROM t;
+----
+4
+
+statement ok
+USE memory;
+DETACH cat2;
+
+statement error
+SELECT * FROM cat2.s.t;
+----
+does not exist
+
+statement ok
+CREATE TABLE ag(g INTEGER, v INTEGER, s VARCHAR);
+INSERT INTO ag VALUES (1,1,'a'),(1,2,'b'),(1,NULL,NULL),(2,5,'x');
+
+query TTT
+SELECT g, list(v), array_agg(s) FROM ag GROUP BY g ORDER BY g;
+----
+1	[1, 2, NULL]	[a, b, NULL]
+2	[5]	[x]
+
+query TTTT
+SELECT g, string_agg(s), string_agg(s, '|'), group_concat(s, '/') FROM ag GROUP BY g ORDER BY g;
+----
+1	a,b	a|b	a/b
+2	x	x	x
+
+query TT
+SELECT list(v), string_agg(s) FROM ag WHERE false;
+----
+NULL	NULL
+
+query TT
+SELECT string_agg(DISTINCT s, '|'), list(DISTINCT v) FROM (VALUES ('a',1),('a',1),('b',2)) AS t(s,v);
+----
+a|b	[1, 2]
+
+query TT
+SELECT v, list(v) OVER (PARTITION BY g ORDER BY v NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ag WHERE g = 1 ORDER BY v NULLS LAST;
+----
+1	[1]
+2	[1, 2]
+NULL	[1, 2, NULL]
+
+query TT
+SELECT v, string_agg(s, '|') OVER (PARTITION BY g ORDER BY v NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ag WHERE g = 1 ORDER BY v NULLS LAST;
+----
+1	a
+2	a|b
+NULL	a|b
+
+query TT
+SELECT v, list(v ORDER BY v DESC) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM ag WHERE g = 1 ORDER BY v NULLS LAST;
+----
+1	[2, 1, NULL]
+2	[2, 1, NULL]
+NULL	[2, 1, NULL]
+
+query T
+SELECT lpad('7', 3, '0') || '|' || lpad('abcdef', 4, 'x') || '|' || rpad('7', 3, '0') || '|' || rpad('ab', 5, 'xy');
+----
+007|abcd|700|abxyx
+
+statement error
+SELECT string_agg(s, s) FROM ag;
+----
+must be a constant expression
+
+statement error
+SELECT string_agg(s, s) OVER () FROM ag;
+----
+must be a constant expression
+
+statement ok
+CREATE SCHEMA intro_s;
+CREATE TABLE intro_s.intro_t(i INTEGER PRIMARY KEY, j VARCHAR);
+INSERT INTO intro_s.intro_t VALUES (1,'a');
+CREATE TEMP TABLE intro_tmp(z INTEGER);
+CREATE VIEW intro_s.intro_v AS SELECT i FROM intro_s.intro_t;
+CREATE UNIQUE INDEX intro_idx ON intro_s.intro_t(j);
+
+query I
+SELECT COUNT(*) FROM duckdb_schemas WHERE schema_name = 'intro_s';
+----
+1
+
+query T
+SELECT schema_name FROM duckdb_schemas() WHERE schema_name = 'intro_s';
+----
+intro_s
+
+query TTTTT
+SELECT database_name, schema_name, table_name, temporary, has_primary_key FROM duckdb_tables WHERE schema_name = 'intro_s' OR table_name = 'intro_tmp' ORDER BY table_name;
+----
+memory	intro_s	intro_t	false	true
+temp	main	intro_tmp	true	false
+
+query TTT
+SELECT schema_name, view_name, temporary FROM duckdb_views() WHERE schema_name = 'intro_s' AND NOT internal;
+----
+intro_s	intro_v	false
+
+query TTTT
+SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns WHERE table_name IN ('intro_t','intro_tmp') ORDER BY table_name, column_index;
+----
+intro_s	intro_t	i	BIGINT
+intro_s	intro_t	j	VARCHAR
+main	intro_tmp	z	BIGINT
+
+query TTTT
+SELECT database_name, schema_name, index_name, expressions FROM duckdb_indexes() WHERE index_name = 'intro_idx';
+----
+memory	intro_s	intro_idx	j
+
+query TTT
+SELECT c.schema_name, c.column_name, t.table_name FROM duckdb_columns c JOIN duckdb_tables t USING (table_oid) WHERE t.table_name = 'intro_t' ORDER BY c.column_index;
+----
+intro_s	i	intro_t
+intro_s	j	intro_t
+
+statement ok
+ATTACH ':memory:' AS intro_cat;
+CREATE SCHEMA intro_cat.intro_a;
+CREATE TABLE intro_cat.intro_a.intro_tt(x INTEGER);
+CREATE VIEW intro_cat.intro_a.intro_vv AS SELECT x FROM intro_cat.intro_a.intro_tt;
+USE intro_cat.intro_a;
+
+query T
+SELECT current_database();
+----
+intro_cat
+
+query TTT
+SELECT database_name, schema_name, table_name FROM duckdb_tables WHERE database_name = 'intro_cat';
+----
+intro_cat	intro_a	intro_tt
+
+query TTT
+SELECT database_name, schema_name, view_name FROM duckdb_views WHERE database_name = 'intro_cat';
+----
+intro_cat	intro_a	intro_vv
+
+query TTT
+SELECT database_name, path, internal FROM duckdb_databases WHERE database_name IN ('memory','temp','intro_cat') ORDER BY database_oid;
+----
+memory	NULL	false
+temp	NULL	true
+intro_cat	:memory:	false
+
+statement ok
+USE memory;
+DETACH intro_cat;
+
+query I
+SELECT COUNT(*) FROM duckdb_tables WHERE database_name = 'intro_cat';
+----
+0
+
+statement error
+SELECT * FROM duckdb_tables(1);
+----
+expects no arguments
+
+statement ok
+CREATE TABLE stat_ag(g INTEGER, v INTEGER, s VARCHAR);
+INSERT INTO stat_ag VALUES (1,3,'b'),(1,7,'a'),(1,3,'b'),(1,NULL,NULL),(2,15,'z'),(2,31,'z');
+
+query TTTTTT
+SELECT g, mode(v), mode(s), any_value(v), any_value(s), product(v) FROM stat_ag GROUP BY g ORDER BY g;
+----
+1	3	b	3	b	63.0
+2	15	z	15	z	465.0
+
+query TTTTTTTT
+SELECT median(v), quantile_cont(v, 0.25), quantile_cont(v, 0.5), quantile_cont(v, 0.75), quantile_cont(v, -0.25), quantile_disc(v, 0.25), quantile_disc(v, 0.5), quantile_disc(v, -0.5) FROM (VALUES (1),(4),(2),(3)) t(v);
+----
+2.5	1.75	2.5	3.25	3.25	1	2	3
+
+query TTTTTT
+SELECT median(NULL), quantile_cont(NULL, 0.5), quantile_disc(NULL, 0.5), median(1), quantile_cont(42, 0.5), quantile_disc(42, 0.5);
+----
+NULL	NULL	NULL	1.0	42.0	42
+
+query TT
+SELECT median(v), quantile_disc(v, 0.5) FROM stat_ag WHERE false;
+----
+NULL	NULL
+
+query TTTT
+SELECT v, median(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), mode(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), product(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2),(4),(8)) t(v) ORDER BY v;
+----
+1	1.0	1	1.0
+2	1.5	1	2.0
+4	3.0	2	8.0
+8	6.0	4	32.0
+
+query TTTTTT
+SELECT bit_and(v), bit_and(DISTINCT v), bit_or(v), bit_xor(v), bit_xor(DISTINCT v), bit_or(1) FROM (VALUES (3),(7),(15),(31),(3),(15)) t(v);
+----
+3	3	31	24	20	1
+
+query TTTT
+SELECT stddev_pop(v), stddev_samp(v), var_pop(v), var_samp(v) FROM (VALUES (1),(3),(5)) t(v);
+----
+1.632993161855452	2.0	2.6666666666666665	4.0
+
+query TTTTTT
+SELECT stddev(1), stddev_pop(1), var_samp(1), var_pop(1), stddev(NULL), var_pop(NULL);
+----
+NULL	0.0	NULL	0.0	NULL	NULL
+
+query TT
+SELECT stddev(v), variance(v) FROM (VALUES (1e301),(-1e301)) t(v);
+----
+inf	inf
+
+statement error
+SELECT quantile_cont(v, q) FROM (VALUES (1, 1)) t(v, q);
+----
+must be a constant expression
+
+statement error
+SELECT quantile_cont(v, 1.5) FROM (VALUES (1)) t(v);
+----
+range [-1, 1]
+
+statement error
+SELECT quantile_cont(1, NULL);
+----
+must not be NULL
+
+statement error
+SELECT bit_xor(s) FROM stat_ag;
+----
+INTEGER
+
+statement error
+SELECT product(s) FROM stat_ag;
+----
+numeric
+
+statement ok
+CREATE TABLE meta_p(id INTEGER PRIMARY KEY);
+CREATE TABLE meta_t(a INTEGER NOT NULL, b INTEGER UNIQUE, c INTEGER, d INTEGER, PRIMARY KEY(a,b), CONSTRAINT meta_uq UNIQUE(c), FOREIGN KEY (d) REFERENCES meta_p(id) ON DELETE CASCADE);
+RESET TimeZone;
+RESET null_order;
+
+query TTTTTT
+SELECT table_name, constraint_name, constraint_type, constraint_text, constraint_column_names, constraint_column_indexes FROM duckdb_constraints WHERE table_name IN ('meta_p','meta_t') ORDER BY constraint_oid;
+----
+meta_p	meta_p_id_not_null	NOT NULL	NOT NULL	[id]	[0]
+meta_p	meta_p_id_pkey	PRIMARY KEY	PRIMARY KEY(id)	[id]	[0]
+meta_t	meta_t_a_not_null	NOT NULL	NOT NULL	[a]	[0]
+meta_t	meta_t_b_not_null	NOT NULL	NOT NULL	[b]	[1]
+meta_t	meta_t_b_key	UNIQUE	UNIQUE(b)	[b]	[1]
+meta_t	meta_t_a_b_pkey	PRIMARY KEY	PRIMARY KEY(a,b)	[a, b]	[0, 1]
+meta_t	meta_t_c_key	UNIQUE	UNIQUE(c)	[c]	[2]
+meta_t	meta_t_d_id_fkey	FOREIGN KEY	FOREIGN KEY (d) REFERENCES meta_p(id) ON DELETE CASCADE	[d]	[3]
+
+query TTT
+SELECT table_name, constraint_type, constraint_text FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND table_name = 'meta_t';
+----
+meta_t	FOREIGN KEY	FOREIGN KEY (d) REFERENCES meta_p(id) ON DELETE CASCADE
+
+query TTT
+SELECT type_name, logical_type, type_size FROM duckdb_types WHERE type_name IN ('BOOLEAN','BIGINT','TIMESTAMPTZ','LIST') ORDER BY type_oid;
+----
+BOOLEAN	BOOLEAN	1
+BIGINT	BIGINT	8
+TIMESTAMPTZ	TIMESTAMPTZ	8
+LIST	LIST	-1
+
+query TT
+SELECT COUNT(*), COUNT(DISTINCT type_oid) FROM duckdb_types();
+----
+19	19
+
+query TTTT
+SELECT name, value, input_type, scope FROM duckdb_settings WHERE name IN ('TimeZone','Calendar','null_order','search_path','schema') ORDER BY name;
+----
+Calendar	gregorian	VARCHAR	LOCAL
+TimeZone	UTC	VARCHAR	LOCAL
+null_order	NULLS_LAST	VARCHAR	LOCAL
+schema	main	VARCHAR	LOCAL
+search_path	temp,main	VARCHAR	LOCAL
+
+statement ok
+SET TimeZone='pacific/honolulu';
+SET null_order='NULLS_FIRST';
+
+query TTTT
+SELECT (SELECT value FROM duckdb_settings WHERE name = 'TimeZone'), (SELECT value FROM duckdb_settings WHERE name = 'default_null_order'), current_setting('TimeZone'), current_setting('null_order');
+----
+Pacific/Honolulu	NULLS_FIRST	Pacific/Honolulu	NULLS_FIRST
+
+statement ok
+RESET null_order;
+RESET TimeZone;
+
+query TT
+SELECT current_setting('null_order'), current_setting('TimeZone');
+----
+NULLS_LAST	UTC
+
+statement error
+SET null_order='sideways';
+----
+Invalid null order
+
+statement error
+SELECT * FROM duckdb_types(1);
+----
+expects no arguments
+
+statement ok
+CREATE SCHEMA sys_s;
+CREATE TABLE sys_s.parent(id INTEGER PRIMARY KEY);
+CREATE TABLE sys_s.child(a INTEGER NOT NULL, b INTEGER, c INTEGER, PRIMARY KEY(a,b), UNIQUE(c), FOREIGN KEY (b) REFERENCES sys_s.parent(id));
+CREATE TEMP TABLE sys_tmp(x INTEGER);
+CREATE VIEW sys_s.v AS SELECT a, b FROM sys_s.child;
+
+query TT
+SELECT function_type, COUNT(*) FROM duckdb_functions GROUP BY function_type ORDER BY function_type;
+----
+AGGREGATE	30
+SCALAR	91
+TABLE	12
+WINDOW	10
+
+query TTTT
+SELECT function_name, function_type, return_type, schema_name FROM duckdb_functions WHERE function_name IN ('abs','count','read_parquet','row_number') ORDER BY function_name;
+----
+abs	SCALAR	ANY	main
+count	AGGREGATE	BIGINT	main
+read_parquet	TABLE	TABLE	main
+row_number	WINDOW	BIGINT	main
+
+query TT
+SELECT COUNT(*), COUNT(DISTINCT function_name) FROM duckdb_functions();
+----
+143	143
+
+query TT
+SELECT (SELECT COUNT(*) FROM duckdb_sequences), (SELECT COUNT(*) FROM duckdb_triggers());
+----
+0	0
+
+query TTTTTT
+SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, temporary FROM information_schema.tables WHERE table_schema = 'sys_s' ORDER BY table_name;
+----
+memory	sys_s	child	BASE TABLE	YES	NO
+memory	sys_s	parent	BASE TABLE	YES	NO
+memory	sys_s	v	VIEW	NO	NO
+
+query TTTTT
+SELECT table_catalog, table_schema, table_name, column_name, is_nullable FROM information_schema.columns WHERE table_schema = 'sys_s' AND table_name = 'child' ORDER BY ordinal_position;
+----
+memory	sys_s	child	a	NO
+memory	sys_s	child	b	NO
+memory	sys_s	child	c	YES
+
+query TTTT
+SELECT table_catalog, table_schema, table_name, view_definition FROM information_schema.views WHERE table_schema = 'sys_s';
+----
+memory	sys_s	v	SELECT a, b FROM sys_s.child
+
+query TTT
+SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'sys_s' AND table_name = 'child' ORDER BY constraint_name;
+----
+child	child_a_b_pkey	PRIMARY KEY
+child	child_a_not_null	NOT NULL
+child	child_b_id_fkey	FOREIGN KEY
+child	child_b_not_null	NOT NULL
+child	child_c_key	UNIQUE
+
+query TTTT
+SELECT constraint_name, table_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE table_schema = 'sys_s' AND table_name = 'child' AND constraint_name IN ('child_a_b_pkey','child_b_id_fkey') ORDER BY constraint_name, ordinal_position;
+----
+child_a_b_pkey	child	a	1
+child_a_b_pkey	child	b	2
+child_b_id_fkey	child	b	1
+
+statement ok
+ATTACH ':memory:' AS syscat;
+CREATE SCHEMA syscat.sys_a;
+CREATE TABLE syscat.sys_a.meta(x INTEGER NOT NULL, y INTEGER UNIQUE, PRIMARY KEY(x));
+
+query TTTT
+SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'syscat';
+----
+syscat	sys_a	meta	BASE TABLE
+
+query TTTT
+SELECT constraint_catalog, constraint_schema, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_catalog = 'syscat' ORDER BY constraint_name;
+----
+syscat	sys_a	meta_x_not_null	NOT NULL
+syscat	sys_a	meta_x_pkey	PRIMARY KEY
+syscat	sys_a	meta_y_key	UNIQUE
+
+statement error
+SELECT * FROM information_schema.tables(1);
+----
+expects no arguments
+
+statement ok
+DETACH syscat;
+
+statement ok
+CREATE TABLE refp(a INTEGER PRIMARY KEY, b INTEGER UNIQUE);
+CREATE TABLE refc(x INTEGER, y INTEGER, z INTEGER NOT NULL, FOREIGN KEY (x) REFERENCES refp(a) ON DELETE CASCADE, FOREIGN KEY (y) REFERENCES refp(b) ON UPDATE SET NULL, FOREIGN KEY (z) REFERENCES refp(a));
+CREATE TABLE refp2(a INTEGER, b INTEGER, PRIMARY KEY(a,b));
+CREATE TABLE refc2(x INTEGER, y INTEGER, FOREIGN KEY (x,y) REFERENCES refp2(a,b));
+
+query TTTTT
+SELECT constraint_name, unique_constraint_name, update_rule, delete_rule, match_option FROM information_schema.referential_constraints WHERE constraint_name IN ('refc_x_a_fkey','refc_y_b_fkey','refc_z_a_fkey','refc2_x_y_a_b_fkey') ORDER BY constraint_name;
+----
+refc2_x_y_a_b_fkey	refp2_a_b_pkey	NO ACTION	NO ACTION	NONE
+refc_x_a_fkey	refp_a_pkey	NO ACTION	CASCADE	NONE
+refc_y_b_fkey	refp_b_key	SET NULL	NO ACTION	NONE
+refc_z_a_fkey	refp_a_pkey	NO ACTION	NO ACTION	NONE
+
+query TTT
+SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'refc' ORDER BY constraint_name, column_name;
+----
+refc	x	refc_x_a_fkey
+refc	y	refc_y_b_fkey
+refc	z	refc_z_a_fkey
+
+query TTT
+SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'refc2' ORDER BY constraint_name, column_name;
+----
+refc2	x	refc2_x_y_a_b_fkey
+refc2	y	refc2_x_y_a_b_fkey
+
+query TTTT
+SELECT column_name, constraint_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE constraint_name IN ('refc2_x_y_a_b_fkey','refc_z_a_fkey') ORDER BY constraint_name, ordinal_position;
+----
+x	refc2_x_y_a_b_fkey	1	1
+y	refc2_x_y_a_b_fkey	2	2
+z	refc_z_a_fkey	1	1
+
+statement ok
+CREATE MACRO m_add1(x) AS x + 1;
+CREATE MACRO m_add2(x) AS m_add1(x) + 1;
+CREATE MACRO m_cat(a, b) AS a || b;
+CREATE MACRO m_42() AS 42;
+CREATE MACRO m_pick(x, y) AS CASE WHEN x > y THEN x ELSE y END;
+
+query TTTTT
+SELECT m_add1(4), m_add2(3), m_cat('x','y'), m_42(), m_pick(2,5);
+----
+5	5	xy	42	5
+
+query I
+SELECT m_add1(v * 2) FROM (VALUES (1),(2)) t(v) ORDER BY 1;
+----
+3
+5
+
+query TTTT
+SELECT function_name, function_type, parameters, macro_definition FROM duckdb_functions WHERE function_name IN ('m_add1','m_add2','m_cat','m_42','m_pick') ORDER BY function_name;
+----
+m_42	MACRO	[]	42
+m_add1	MACRO	[x]	x + 1
+m_add2	MACRO	[x]	m_add1(x) + 1
+m_cat	MACRO	[a, b]	a || b
+m_pick	MACRO	[x, y]	CASE WHEN x > y THEN x ELSE y END
+
+statement ok
+CREATE OR REPLACE MACRO m_add1(x) AS x + 10;
+
+query TT
+SELECT m_add1(3), m_add2(3);
+----
+13	14
+
+statement error
+SELECT m_add1(1, 2);
+----
+expects 1 argument
+
+statement error
+CREATE MACRO m_add1(x) AS x + 1;
+----
+already exists
+
+statement error
+CREATE MACRO m_bad(x) AS x +;
+----
+expected an expression
+
+statement ok
+CREATE SCHEMA m_s;
+SET schema = 'm_s';
+CREATE MACRO m_sm(x) AS x * 2;
+
+query I
+SELECT m_sm(5);
+----
+10
+
+query TT
+SELECT database_name, schema_name FROM duckdb_functions WHERE function_name = 'm_sm';
+----
+memory	m_s
+
+statement ok
+RESET schema;
+DROP SCHEMA m_s CASCADE;
+
+query I
+SELECT COUNT(*) FROM duckdb_functions WHERE function_name = 'm_sm';
+----
+0
+
+statement ok
+DROP MACRO m_add1;
+
+statement error
+SELECT m_add1(2);
+----
+unknown function
+
+statement ok
+CREATE MACRO tm_add(x) AS TABLE SELECT x AS v, x + 1 AS w;
+CREATE MACRO tm_nested(x) AS TABLE SELECT * FROM tm_add(x) WHERE v > 0;
+CREATE MACRO tm_nums(n) AS TABLE SELECT range AS i FROM range(n);
+CREATE MACRO tm_glob(pattern) AS TABLE SELECT pattern AS file, 'pattern' AS literal;
+CREATE MACRO tm_zero() AS TABLE SELECT 42 AS z;
+CREATE TEMP MACRO tm_tmp(x) AS TABLE SELECT x AS y;
+
+query TT
+SELECT v, w FROM tm_add(1 + 4);
+----
+5	6
+
+query TT
+SELECT t.a, t.b FROM tm_add(2) AS t(a, b);
+----
+2	3
+
+query II
+SELECT a.v, b.w FROM tm_add(1) a JOIN tm_nested(2) b ON a.v < b.v;
+----
+1	3
+
+query I
+SELECT i FROM tm_nums(3) ORDER BY i;
+----
+0
+1
+2
+
+query TT
+SELECT file, literal FROM tm_glob('not replaced');
+----
+not replaced	pattern
+
+query I
+SELECT z FROM tm_zero();
+----
+42
+
+query I
+SELECT y FROM tm_tmp(9);
+----
+9
+
+query TTTT
+SELECT function_name, function_type, parameters, return_type FROM duckdb_functions WHERE function_name IN ('tm_add','tm_nested','tm_nums','tm_glob','tm_zero') ORDER BY function_name;
+----
+tm_add	TABLE_MACRO	[x]	TABLE
+tm_glob	TABLE_MACRO	[pattern]	TABLE
+tm_nested	TABLE_MACRO	[x]	TABLE
+tm_nums	TABLE_MACRO	[n]	TABLE
+tm_zero	TABLE_MACRO	[]	TABLE
+
+statement error
+SELECT * FROM tm_add(1, 2);
+----
+expects 1 argument
+
+statement error
+SELECT * FROM tm_add(CAST('bad' AS INTEGER));
+----
+
+statement ok
+CREATE SCHEMA tm_s;
+CREATE MACRO tm_s.m(x) AS TABLE SELECT x * 2 AS y;
+
+query I
+SELECT y FROM tm_s.m(5);
+----
+10
+
+statement ok
+DROP SCHEMA tm_s CASCADE;
+DROP MACRO TABLE tm_add;
+
+statement error
+SELECT * FROM tm_add(1);
+----
+does not exist
+
+statement ok
+CREATE SEQUENCE sq_seq;
+CREATE TEMPORARY SEQUENCE sq_cyc MINVALUE 3 MAXVALUE 5 START WITH 4 CYCLE;
+CREATE SEQUENCE sq_min INCREMENT BY -1 MINVALUE -5 MAXVALUE 5 CYCLE;
+CREATE SEQUENCE sq_xx START 100 INCREMENT BY 2;
+CREATE TABLE sq_ins(i INTEGER);
+
+query TT
+SELECT nextval('sq_seq'), nextval('sq_seq');
+----
+1	2
+
+query I
+SELECT currval('sq_seq');
+----
+2
+
+query TTTTT
+SELECT nextval('sq_cyc'), nextval('sq_cyc'), nextval('sq_cyc'), nextval('sq_cyc'), currval('sq_cyc');
+----
+4	5	3	4	4
+
+query I
+SELECT nextval('sq_min') FROM generate_series(0, 12);
+----
+5
+4
+3
+2
+1
+0
+-1
+-2
+-3
+-4
+-5
+5
+4
+
+query TT
+SELECT nextval('sq_xx'), nextval('sq_xx');
+----
+100	102
+
+statement ok
+INSERT INTO sq_ins VALUES (nextval('sq_seq')), (nextval('sq_seq'));
+
+query I
+SELECT i FROM sq_ins ORDER BY i;
+----
+3
+4
+
+query TTTTTTTTTT
+SELECT database_name, schema_name, sequence_name, temporary, start_value, min_value, max_value, increment_by, cycle, last_value FROM duckdb_sequences WHERE sequence_name LIKE 'sq_%' ORDER BY sequence_name;
+----
+temp	main	sq_cyc	true	4	3	5	1	true	4
+memory	main	sq_min	false	5	-5	5	-1	true	4
+memory	main	sq_seq	false	1	1	9223372036854775807	1	false	4
+memory	main	sq_xx	false	100	1	9223372036854775807	2	false	102
+
+query I
+SELECT currval('sq_seq');
+----
+4
+
+statement error
+CREATE SEQUENCE sq_seq;
+----
+already exists
+
+statement ok
+CREATE SEQUENCE IF NOT EXISTS sq_seq;
+CREATE OR REPLACE SEQUENCE sq_replace START 50;
+
+query I
+SELECT nextval('sq_replace');
+----
+50
+
+statement error
+SELECT currval('sq_replace2');
+----
+does not exist
+
+statement ok
+CREATE SEQUENCE sq_replace2;
+
+statement error
+SELECT currval('sq_replace2');
+----
+not yet defined
+
+statement error
+CREATE SEQUENCE sq_bad_inc INCREMENT BY 0;
+----
+
+statement error
+DROP SEQUENCE sq_missing;
+----
+does not exist
+
+statement ok
+DROP SEQUENCE IF EXISTS sq_missing;
+DROP SEQUENCE sq_replace;
+DROP SEQUENCE sq_replace2;
+DROP SEQUENCE sq_xx;
+
+statement error
+SELECT nextval('sq_xx');
+----
+does not exist
+
+statement ok
+CREATE SEQUENCE se_sv;
+
+query I
+SELECT setval('se_sv', 42);
+----
+42
+
+query I
+SELECT nextval('se_sv');
+----
+43
+
+query I
+SELECT currval('se_sv');
+----
+43
+
+query I
+SELECT setval('se_sv', 100, false);
+----
+100
+
+query I
+SELECT currval('se_sv');
+----
+43
+
+query TT
+SELECT nextval('se_sv'), nextval('se_sv');
+----
+100	101
+
+query III
+SELECT setval('se_sv', 200, true), currval('se_sv'), nextval('se_sv');
+----
+200	200	201
+
+statement ok
+CREATE SEQUENCE se_b MINVALUE 10 MAXVALUE 20;
+SELECT setval('se_b', 20, false);
+
+query I
+SELECT nextval('se_b');
+----
+20
+
+statement error
+SELECT setval('se_b', 9, false);
+----
+out of bounds
+
+statement error
+SELECT setval(NULL, 1);
+----
+NULL
+
+statement error
+SELECT setval('se_sv', 1, 'maybe');
+----
+BOOLEAN
+
+statement ok
+CREATE SEQUENCE se_al START 2 INCREMENT BY 2 MAXVALUE 8 CYCLE;
+
+query TT
+SELECT nextval('se_al'), nextval('se_al');
+----
+2	4
+
+statement ok
+ALTER SEQUENCE se_al INCREMENT BY 3 MINVALUE 1 MAXVALUE 10;
+
+query TTT
+SELECT nextval('se_al'), nextval('se_al'), nextval('se_al');
+----
+7	10	1
+
+statement ok
+ALTER SEQUENCE se_al RESTART WITH 9;
+
+query TT
+SELECT nextval('se_al'), nextval('se_al');
+----
+9	1
+
+statement ok
+ALTER SEQUENCE se_al NO CYCLE;
+
+query I
+SELECT nextval('se_al');
+----
+4
+
+statement ok
+ALTER SEQUENCE se_al RENAME TO se_al2;
+ALTER SEQUENCE IF EXISTS se_missing INCREMENT BY 2;
+
+query I
+SELECT nextval('se_al2');
+----
+7
+
+statement error
+SELECT nextval('se_al');
+----
+does not exist
+
+statement error
+ALTER SEQUENCE se_al2 INCREMENT BY 0;
+----
+zero
+
+statement error
+ALTER SEQUENCE se_al2 MINVALUE 20 MAXVALUE 10;
+----
+less than maxvalue
+
+statement ok
+DROP SEQUENCE se_al2;
+DROP SEQUENCE se_sv;
+DROP SEQUENCE se_b;
+
+statement ok
+CREATE TABLE trg_target(id INTEGER, val INTEGER);
+CREATE TABLE trg_log(seq INTEGER, label VARCHAR);
+CREATE SEQUENCE trg_seq;
+CREATE TRIGGER trg_bi BEFORE INSERT ON trg_target FOR EACH STATEMENT INSERT INTO trg_log VALUES (nextval('trg_seq'), 'before');
+CREATE TRIGGER trg_ai AFTER INSERT ON trg_target FOR EACH STATEMENT INSERT INTO trg_log VALUES (nextval('trg_seq'), 'after');
+INSERT INTO trg_target VALUES (1, 10);
+
+query TI
+SELECT label, seq FROM trg_log ORDER BY seq;
+----
+before	1
+after	2
+
+query TT
+SELECT trigger_name, table_name FROM duckdb_triggers WHERE table_name = 'trg_target' ORDER BY trigger_name;
+----
+trg_ai	trg_target
+trg_bi	trg_target
+
+statement ok
+CREATE TABLE trg_tt(id INTEGER, val INTEGER);
+INSERT INTO trg_tt VALUES (1, 10), (2, 20);
+CREATE TABLE trg_tt_log(id INTEGER, oldv INTEGER, newv INTEGER);
+CREATE TRIGGER trg_ttr AFTER UPDATE ON trg_tt REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trg_tt_log SELECT n.id, o.val, n.val FROM o JOIN n ON o.id = n.id;
+UPDATE trg_tt SET val = val + 1;
+
+query III
+SELECT id, oldv, newv FROM trg_tt_log ORDER BY id;
+----
+1	10	11
+2	20	21
+
+statement ok
+CREATE TABLE trg_row(id INTEGER, val INTEGER);
+CREATE TABLE trg_audit(row_id INTEGER, old_val INTEGER, new_val INTEGER);
+CREATE TRIGGER trg_ri AFTER INSERT ON trg_row FOR EACH ROW INSERT INTO trg_audit VALUES (NEW.id, NULL, NEW.val);
+CREATE TRIGGER trg_ru AFTER UPDATE ON trg_row FOR EACH ROW INSERT INTO trg_audit VALUES (NEW.id, OLD.val, NEW.val);
+CREATE TRIGGER trg_rd AFTER DELETE ON trg_row FOR EACH ROW INSERT INTO trg_audit VALUES (OLD.id, OLD.val, NULL);
+INSERT INTO trg_row VALUES (1, 10), (2, 20);
+UPDATE trg_row SET val = 11 WHERE id = 1;
+DELETE FROM trg_row WHERE id = 2;
+
+query III
+SELECT row_id, old_val, new_val FROM trg_audit ORDER BY row_id, old_val NULLS FIRST, new_val NULLS FIRST;
+----
+1	NULL	10
+1	10	11
+2	NULL	20
+2	20	NULL
+
+statement ok
+CREATE TABLE trg_snap(id INTEGER);
+CREATE TABLE trg_snap_log(id INTEGER, cnt INTEGER);
+CREATE TRIGGER trg_snap_tr AFTER INSERT ON trg_snap FOR EACH ROW INSERT INTO trg_snap_log SELECT NEW.id, COUNT(*) FROM trg_snap;
+INSERT INTO trg_snap VALUES (1), (2), (3);
+
+query I
+SELECT DISTINCT cnt FROM trg_snap_log;
+----
+3
+
+statement ok
+CREATE TABLE trg_uof(id INTEGER, a INTEGER, b INTEGER);
+CREATE TABLE trg_uof_log(tag VARCHAR);
+CREATE TRIGGER trg_uof_tr AFTER UPDATE OF a ON trg_uof FOR EACH STATEMENT INSERT INTO trg_uof_log VALUES ('a');
+INSERT INTO trg_uof VALUES (1, 1, 1);
+UPDATE trg_uof SET b = 2;
+UPDATE trg_uof SET a = 3;
+
+query I
+SELECT COUNT(*) FROM trg_uof_log;
+----
+1
+
+statement ok
+CREATE TABLE trg_fail(id INTEGER);
+CREATE TABLE trg_fail_log(msg VARCHAR);
+CREATE TABLE trg_fail_u(id INTEGER UNIQUE);
+INSERT INTO trg_fail_u VALUES (777);
+CREATE TRIGGER trg_fail_b BEFORE INSERT ON trg_fail FOR EACH STATEMENT INSERT INTO trg_fail_log VALUES ('before');
+CREATE TRIGGER trg_fail_a AFTER INSERT ON trg_fail FOR EACH STATEMENT INSERT INTO trg_fail_u VALUES (777);
+
+statement error
+INSERT INTO trg_fail VALUES (1);
+----
+UNIQUE violation
+
+query II
+SELECT (SELECT COUNT(*) FROM trg_fail), (SELECT COUNT(*) FROM trg_fail_log);
+----
+0	0
+
+query TTTT
+SELECT trigger_name, action_timing, event_manipulation, action_orientation FROM duckdb_triggers WHERE trigger_name IN ('trg_ru','trg_bi') ORDER BY trigger_name;
+----
+trg_bi	BEFORE	INSERT	STATEMENT
+trg_ru	AFTER	UPDATE	ROW
+
+statement ok
+CREATE TABLE trg_vt(id INTEGER);
+CREATE VIEW trg_vv AS SELECT * FROM trg_vt;
+
+statement error
+CREATE TRIGGER trg_bad AFTER INSERT ON trg_vv INSERT INTO trg_vt VALUES (1);
+----
+requires a base table
+
+statement ok
+DROP TRIGGER trg_bi ON trg_target;
+
+statement ok
+CREATE TABLE trg_cyc_a(id INTEGER);
+CREATE TABLE trg_cyc_b(id INTEGER);
+CREATE TRIGGER trg_cyc1 BEFORE INSERT ON trg_cyc_a FOR EACH STATEMENT INSERT INTO trg_cyc_b VALUES (1);
+
+statement error
+CREATE TRIGGER trg_cyc2 AFTER INSERT ON trg_cyc_b FOR EACH STATEMENT INSERT INTO trg_cyc_a VALUES (1);
+----
+recursive
+
+statement ok
+ATTACH '/sq_attach_ext.db' AS ea;
+CREATE SCHEMA ea.s;
+USE ea.s;
+CREATE TABLE t(a INTEGER, b VARCHAR);
+INSERT INTO t VALUES (1,'one');
+CREATE VIEW v AS SELECT a FROM t;
+CREATE MACRO m(x) AS x * 2;
+CREATE SEQUENCE seq START 5;
+USE memory;
+DETACH ea;
+
+statement ok
+ATTACH '/sq_attach_ext.db' AS eb;
+
+query TT
+SELECT a, b FROM eb.s.t;
+----
+1	one
+
+query I
+SELECT a FROM eb.s.v;
+----
+1
+
+query TT
+SELECT eb.s.m(4), nextval('eb.s.seq');
+----
+8	5
+
+statement ok
+INSERT INTO eb.s.t VALUES (2,'two');
+CREATE TABLE eb.s.extra(z INTEGER);
+INSERT INTO eb.s.extra VALUES (9);
+DETACH eb;
+
+statement ok
+ATTACH '/sq_attach_ext.db' AS ec;
+
+query II
+SELECT a, b FROM ec.s.t ORDER BY a;
+----
+1	one
+2	two
+
+query I
+SELECT z FROM ec.s.extra;
+----
+9
+
+query I
+SELECT nextval('ec.s.seq');
+----
+6
+
+statement ok
+DETACH ec;
+
+statement ok
+CREATE SCHEMA pg_s;
+CREATE TABLE pg_s.pg_t(i INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE, amount DECIMAL(10,2));
+INSERT INTO pg_s.pg_t VALUES (1, 'a', 1.25);
+CREATE VIEW pg_s.pg_v AS SELECT i FROM pg_s.pg_t;
+CREATE SEQUENCE pg_s.pg_seq START 4 INCREMENT BY 2;
+CREATE INDEX pg_s.pg_idx ON pg_s.pg_t(name);
+SET default_null_order = 'nulls_first';
+
+query I
+SELECT COUNT(*) FROM pg_namespace WHERE nspname = 'pg_s';
+----
+1
+
+query TT
+SELECT relname, relkind FROM pg_class WHERE relname IN ('pg_t','pg_v','pg_seq','pg_idx') ORDER BY relname;
+----
+pg_idx	i
+pg_seq	S
+pg_t	r
+pg_v	v
+
+query TTTTT
+SELECT a.attname, a.attnum, a.atttypid, t.typname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_type t ON t.oid = a.atttypid WHERE c.relname = 'pg_t' ORDER BY a.attnum;
+----
+i	1	23	int4	int4
+name	2	1043	varchar	varchar
+amount	3	1700	numeric	numeric
+
+query TT
+SELECT oid, typname FROM pg_type WHERE typname IN ('int4','varchar','numeric','date') ORDER BY oid;
+----
+23	int4
+1043	varchar
+1082	date
+1700	numeric
+
+query TT
+SELECT pg_catalog.format_pg_type('DECIMAL', 'test'), format_type(1700, 655366);
+----
+numeric	numeric(10,2)
+
+query TI
+SELECT contype, COUNT(*) FROM pg_constraint WHERE conrelid = (SELECT oid FROM pg_class WHERE relname = 'pg_t') GROUP BY contype ORDER BY contype;
+----
+n	2
+p	1
+u	1
+
+query TT
+SELECT viewname, viewowner FROM pg_views WHERE viewname = 'pg_v';
+----
+pg_v	duckdb
+
+query TT
+SELECT name, setting FROM pg_settings WHERE name = 'default_null_order';
+----
+default_null_order	NULLS_FIRST
+
+query TTTTT
+SELECT sequencename, data_type, start_value, increment_by, cycle FROM pg_sequences WHERE sequencename = 'pg_seq';
+----
+pg_seq	bigint	4	2	false
+
+query IIIII
+SELECT seqstart, seqincrement, seqmax, seqmin, seqcycle FROM pg_sequence WHERE seqrelid = (SELECT oid FROM pg_class WHERE relname = 'pg_seq');
+----
+4	2	9223372036854775807	1	false
+
+query TTT
+SELECT schemaname, tablename, indexname FROM pg_indexes WHERE indexname = 'pg_idx';
+----
+pg_s	pg_t	pg_idx
+
+query TT
+SELECT indnatts, indisunique FROM pg_index WHERE indexrelid = (SELECT oid FROM pg_class WHERE relname = 'pg_idx');
+----
+1	false
+
+query T
+SELECT datname FROM pg_database WHERE datname IN ('memory','temp') ORDER BY oid;
+----
+memory
+temp
+
+query III
+SELECT (SELECT COUNT(*) FROM pg_enum), (SELECT COUNT(*) FROM pg_tablespace), (SELECT COUNT(*) FROM pg_depend);
+----
+0	0	0
+
+statement error
+CREATE TABLE pg_catalog.bad(i INTEGER);
+----
+system catalog
+
+statement ok
+RESET default_null_order;
+
+statement ok
+CREATE TABLE mq_nums(a INTEGER);
+INSERT INTO mq_nums VALUES (1), (2);
+CREATE MACRO mq_sub(x) AS (SELECT x);
+CREATE MACRO mq_corr(x) AS (SELECT x + 1);
+CREATE MACRO mq_extract(x) AS (SELECT x.a.b);
+CREATE MACRO mq_has(x) AS x IN (SELECT a FROM mq_nums);
+CREATE MACRO mq_exists(x) AS EXISTS(SELECT 1 FROM mq_nums WHERE a = x);
+CREATE MACRO mq_twice(x) AS mq_sub(x) + mq_sub(x);
+
+query TTTT
+SELECT mq_sub(3), mq_sub(NULL), mq_extract({'a': {'b': 42}}), mq_twice(4);
+----
+3	NULL	42	8
+
+query I
+SELECT mq_sub(3) + a FROM mq_nums ORDER BY a;
+----
+4
+5
+
+query I
+SELECT mq_corr(a) FROM mq_nums ORDER BY a;
+----
+2
+3
+
+query TTTT
+SELECT mq_has(1), mq_has(9), mq_exists(2), mq_exists(7);
+----
+true	false	true	false
+
+query TT
+SELECT function_name, function_type FROM duckdb_functions WHERE function_name = 'mq_sub';
+----
+mq_sub	MACRO
+
+statement ok
+DROP MACRO mq_sub;
+DROP MACRO mq_corr;
+DROP MACRO mq_extract;
+DROP MACRO mq_has;
+DROP MACRO mq_exists;
+DROP MACRO mq_twice;
+
+statement ok
+CREATE TABLE ma_inputs(q VARCHAR);
+INSERT INTO ma_inputs VALUES ('a,a'), ('b');
+CREATE TABLE ma_nums(n INTEGER);
+INSERT INTO ma_nums VALUES (1), (2), (3);
+CREATE MACRO ma_gen(start, finish, stride INTEGER := 3) AS TABLE SELECT * FROM generate_series(start, finish, stride);
+CREATE MACRO ma_named(a, b) AS TABLE SELECT a AS x, b AS y;
+CREATE MACRO ma_defref(a, b := a + 1) AS TABLE SELECT a AS x, b AS y;
+CREATE MACRO ma_scalar_def(a, b := 10) AS a + b;
+CREATE MACRO ma_split(q) AS TABLE WITH sel AS (SELECT unnest(string_split(q, ',')) AS tag) SELECT tag FROM sel;
+CREATE MACRO ma_bigger(q) AS TABLE SELECT n FROM ma_nums WHERE n > q;
+
+query I
+SELECT * FROM ma_gen(0, 6) ORDER BY 1;
+----
+0
+3
+6
+
+query I
+SELECT * FROM ma_gen(0, 2, 1) ORDER BY 1;
+----
+0
+1
+2
+
+query TT
+SELECT x, y FROM ma_named(b := 20, a := 10);
+----
+10	20
+
+query TT
+SELECT x, y FROM ma_defref(5);
+----
+5	6
+
+query TT
+SELECT ma_scalar_def(3), ma_scalar_def(3, 4);
+----
+13	7
+
+query TT
+SELECT i.q, m.tag FROM ma_inputs i, ma_split(i.q) m ORDER BY i.q, m.tag;
+----
+a,a	a
+a,a	a
+b	b
+
+query II
+SELECT i.q, m.n FROM (VALUES (1)) i(q) JOIN ma_bigger(i.q) m ON true ORDER BY m.n;
+----
+1	2
+1	3
+
+statement error
+SELECT * FROM ma_named(a := 1, a := 2);
+----
+more than once
+
+statement error
+SELECT * FROM ma_named(z := 1);
+----
+no parameter named
+
+statement ok
+DROP MACRO TABLE ma_gen;
+DROP MACRO TABLE ma_named;
+DROP MACRO TABLE ma_defref;
+DROP MACRO ma_scalar_def;
+DROP MACRO TABLE ma_split;
+DROP MACRO TABLE ma_bigger;
+
+statement ok
+CREATE MACRO ms_sub(a, b) AS a - b;
+CREATE MACRO ms_add_def(a, b := 2) AS a + b;
+CREATE MACRO ms_mixed(a, b, c := 3) AS a + b + c;
+CREATE TABLE ms_ints(a INTEGER);
+INSERT INTO ms_ints VALUES (1);
+
+query TT
+SELECT ms_sub(b := 10, a := 3), ms_sub(10, 3);
+----
+-7	7
+
+query TTT
+SELECT ms_add_def(b := 5, a := 1), ms_add_def(4), ms_mixed(1, c := 10, b := 2);
+----
+6	6	13
+
+statement error
+SELECT ms_sub(a := 1, a := 2);
+----
+more than once
+
+statement error
+SELECT ms_sub(z := 1);
+----
+no parameter named
+
+statement error
+CREATE MACRO ms_bad1(a) AS (SELECT a + a FROM ms_ints);
+----
+conflicts with column
+
+statement error
+CREATE MACRO ms_bad2(a) AS (SELECT i.a + a FROM ms_ints i);
+----
+conflicts with column
+
+statement ok
+CREATE MACRO ms_ok1(b) AS (SELECT a + a FROM ms_ints);
+CREATE MACRO ms_ok2(b) AS (SELECT i.a + b FROM ms_ints i);
+
+query TT
+SELECT ms_ok1(5), ms_ok2(5);
+----
+2	6
+
+statement ok
+DROP MACRO ms_sub;
+DROP MACRO ms_add_def;
+DROP MACRO ms_mixed;
+DROP MACRO ms_ok1;
+DROP MACRO ms_ok2;
+
+statement ok
+CREATE TABLE twh(id INTEGER, val INTEGER);
+CREATE TABLE twh_log(tag VARCHAR, id INTEGER, a INTEGER, b INTEGER);
+CREATE TRIGGER twh_i AFTER INSERT ON twh FOR EACH ROW WHEN (NEW.val > 5 AND NEW IS NOT NULL) INSERT INTO twh_log VALUES ('ins', NEW.id, NEW.val, struct_extract(NEW, 'val'));
+CREATE TRIGGER twh_u AFTER UPDATE ON twh FOR EACH ROW WHEN (OLD.val < NEW.val) INSERT INTO twh_log VALUES ('upd', struct_extract(NEW, 'id'), struct_extract(OLD, 'val'), struct_extract(NEW, 'val'));
+CREATE TRIGGER twh_d AFTER DELETE ON twh FOR EACH ROW WHEN (OLD.id <> 2) INSERT INTO twh_log VALUES ('del', OLD.id, struct_extract(OLD, 'id'), OLD.val);
+INSERT INTO twh VALUES (1, 3), (2, 8), (3, 12);
+UPDATE twh SET val = val - 5 WHERE id = 1;
+UPDATE twh SET val = val + 5 WHERE id = 2;
+DELETE FROM twh WHERE id = 1;
+DELETE FROM twh WHERE id = 2;
+
+query TIII rowsort
+SELECT tag, id, a, b FROM twh_log;
+----
+del	1	1	-2
+ins	2	8	8
+ins	3	12	12
+upd	2	8	13
+
+statement ok
+CREATE TABLE nxh(id INTEGER, val INTEGER);
+CREATE TABLE nxh_log(id INTEGER, val INTEGER);
+CREATE TRIGGER nxh_tr AFTER INSERT ON nxh FOR EACH ROW INSERT INTO nxh_log SELECT NEW.*;
+INSERT INTO nxh VALUES (4, 5);
+
+query II
+SELECT id, val FROM nxh_log;
+----
+4	5
+
+statement ok
+CREATE TABLE swh(id INTEGER, val INTEGER);
+INSERT INTO swh VALUES (1, 10), (2, 20);
+CREATE TABLE swh_log(phase VARCHAR, cnt INTEGER);
+CREATE TRIGGER swh_tr AFTER UPDATE ON swh REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT WHEN ((SELECT COUNT(*) FROM o) > 1) INSERT INTO swh_log SELECT 'multi', COUNT(*) FROM n;
+UPDATE swh SET val = val + 1 WHERE id = 1;
+UPDATE swh SET val = val + 1;
+
+query TI
+SELECT phase, cnt FROM swh_log;
+----
+multi	2
+
+statement ok
+CREATE TABLE bwh(id INTEGER);
+CREATE TABLE bwh_log(cnt INTEGER);
+CREATE TRIGGER bwh_tr BEFORE INSERT ON bwh FOR EACH STATEMENT WHEN ((SELECT COUNT(*) FROM bwh) = 0) INSERT INTO bwh_log SELECT COUNT(*) FROM bwh;
+INSERT INTO bwh VALUES (1);
+INSERT INTO bwh VALUES (2);
+
+query I
+SELECT cnt FROM bwh_log;
+----
+0
+
+query I
+SELECT COUNT(*) FROM duckdb_triggers WHERE trigger_name = 'twh_i' AND sql LIKE '%WHEN (%';
+----
+1
+
+statement ok
+CREATE TABLE gc(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2));
+INSERT INTO gc (id, a) VALUES (1, 5), (2, 6);
+INSERT INTO gc VALUES (3, 7);
+INSERT INTO gc SELECT id + 10, a + 1 FROM gc WHERE id = 1;
+
+query III rowsort
+SELECT id, a, total FROM gc;
+----
+1	5	10
+2	6	12
+3	7	14
+11	6	12
+
+statement ok
+CREATE TABLE gc_infer(a INTEGER, b AS (a + 1));
+INSERT INTO gc_infer VALUES (41);
+
+query II
+SELECT a, b FROM gc_infer;
+----
+41	42
+
+statement ok
+CREATE TABLE gc_order(x INTEGER, g2 INTEGER GENERATED ALWAYS AS (g1 + 1), g1 INTEGER GENERATED ALWAYS AS (x + 1));
+CREATE TABLE gc_log(old_x INTEGER, old_g2 INTEGER, old_g1 INTEGER, new_x INTEGER, new_g2 INTEGER, new_g1 INTEGER);
+INSERT INTO gc_order (x) VALUES (1);
+CREATE TRIGGER gc_order_tr AFTER UPDATE ON gc_order REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO gc_log SELECT o.x, o.g2, o.g1, n.x, n.g2, n.g1 FROM o JOIN n ON true;
+UPDATE gc_order SET x = 10;
+
+query III
+SELECT x, g2, g1 FROM gc_order;
+----
+10	12	11
+
+query IIIIII
+SELECT old_x, old_g2, old_g1, new_x, new_g2, new_g1 FROM gc_log;
+----
+1	3	2	10	12	11
+
+query TTB
+SELECT column_name, is_generated, is_generated FROM duckdb_columns WHERE table_name = 'gc' ORDER BY column_index;
+----
+id	false	false
+a	false	false
+total	true	true
+
+statement error
+INSERT INTO gc (id, total) VALUES (4, 8);
+----
+generated column
+
+statement error
+UPDATE gc SET total = 99;
+----
+generated column
+
+statement error
+CREATE TABLE gc_only(g AS (1));
+----
+only generated columns
+
+statement error
+CREATE TABLE gc_sub(x INTEGER, g INTEGER GENERATED ALWAYS AS (SELECT 1));
+----
+subquery
+
+statement error
+CREATE TABLE gc_ref(x INTEGER, g INTEGER GENERATED ALWAYS AS (missing + 1));
+----
+missing
+
+statement ok
+CREATE TABLE ufc_target(id INTEGER, a INTEGER, b VARCHAR);
+INSERT INTO ufc_target VALUES (1, 10, 'x'), (2, 20, 'y');
+CREATE TABLE ufc_src(id INTEGER, a INTEGER);
+INSERT INTO ufc_src VALUES (1, 100), (2, 200);
+CREATE VIEW ufc_view AS SELECT id, a + 5 AS a FROM ufc_src;
+UPDATE ufc_target SET a = ufc_src.a FROM ufc_src WHERE ufc_target.id = ufc_src.id;
+
+query II rowsort
+SELECT id, a FROM ufc_target;
+----
+1	100
+2	200
+
+statement ok
+CREATE TABLE ufc_flags(id INTEGER, label VARCHAR);
+INSERT INTO ufc_flags VALUES (1, 'one'), (2, 'two');
+UPDATE ufc_target SET b = f.label FROM ufc_src s JOIN ufc_flags f ON s.id = f.id WHERE ufc_target.id = s.id;
+
+query TT rowsort
+SELECT id, b FROM ufc_target;
+----
+1	one
+2	two
+
+statement ok
+UPDATE ufc_target SET a = ufc_view.a FROM ufc_view WHERE ufc_target.id = ufc_view.id;
+
+query II rowsort
+SELECT id, a FROM ufc_target;
+----
+1	105
+2	205
+
+statement ok
+CREATE TABLE ufc_docs(id INTEGER, len INTEGER);
+INSERT INTO ufc_docs VALUES (1, 0), (2, 0);
+CREATE TABLE ufc_terms(docid INTEGER, term INTEGER);
+INSERT INTO ufc_terms VALUES (1, 1), (2, 1), (2, 2), (2, 3);
+UPDATE ufc_docs SET len = sq.len FROM (SELECT docid AS id, count(term) AS len FROM ufc_terms GROUP BY docid) AS sq WHERE ufc_docs.id = sq.id;
+
+query II rowsort
+SELECT id, len FROM ufc_docs;
+----
+1	1
+2	3
+
+statement ok
+CREATE TABLE ufc_self(a INTEGER);
+INSERT INTO ufc_self VALUES (3);
+CREATE TABLE ufc_small(a INTEGER);
+INSERT INTO ufc_small VALUES (2);
+UPDATE ufc_self SET a = ufc_self.a + t.a + ufc_small.a FROM ufc_self t, ufc_small;
+
+query I
+SELECT a FROM ufc_self;
+----
+8
+
+statement ok
+CREATE TABLE ufc_gen(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2));
+INSERT INTO ufc_gen (id, a) VALUES (1, 3), (2, 4);
+UPDATE ufc_gen SET a = ufc_src.a FROM ufc_src WHERE ufc_gen.id = ufc_src.id;
+
+query III rowsort
+SELECT id, a, total FROM ufc_gen;
+----
+1	100	200
+2	200	400
+
+query III
+UPDATE ufc_gen SET a = ufc_gen.a + 1 FROM ufc_src WHERE ufc_gen.id = ufc_src.id AND ufc_src.id = 1 RETURNING id, a, total;
+----
+1	101	202
+
+statement ok
+CREATE TABLE ufc_t(id INTEGER, v INTEGER);
+INSERT INTO ufc_t VALUES (1, 10), (2, 20);
+CREATE TABLE ufc_s(id INTEGER, v INTEGER);
+INSERT INTO ufc_s VALUES (1, 100), (2, 200), (3, 300);
+CREATE TABLE ufc_log(tag VARCHAR, id INTEGER, ov INTEGER, nv INTEGER);
+CREATE TRIGGER ufc_stmt AFTER UPDATE ON ufc_t REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO ufc_log SELECT 'stmt', n.id, o.v, n.v FROM o JOIN n ON o.id = n.id;
+CREATE TRIGGER ufc_row AFTER UPDATE ON ufc_t FOR EACH ROW INSERT INTO ufc_log VALUES ('row', NEW.id, OLD.v, NEW.v);
+UPDATE ufc_t SET v = ufc_s.v FROM ufc_s WHERE ufc_t.id = ufc_s.id;
+
+query TIII rowsort
+SELECT tag, id, ov, nv FROM ufc_log;
+----
+row	1	10	100
+row	2	20	200
+stmt	1	10	100
+stmt	2	20	200
+
+query II rowsort
+SELECT id, v FROM ufc_s;
+----
+1	100
+2	200
+3	300
+
+query I
+SELECT COUNT(*) FROM duckdb_tables WHERE table_name = '__duckblood_update_target';
+----
+0
+
+statement ok
+CREATE TABLE ck_t(id INTEGER, a INTEGER CHECK(a > 0), b INTEGER, CHECK(a <= b));
+INSERT INTO ck_t VALUES (1, 1, 3), (2, NULL, 5);
+
+query II rowsort
+SELECT id, a FROM ck_t;
+----
+1	1
+2	NULL
+
+statement error
+INSERT INTO ck_t VALUES (3, 0, 4);
+
+query I
+SELECT COUNT(*) FROM ck_t;
+----
+2
+
+statement error
+UPDATE ck_t SET a = 5, b = 4 WHERE id = 1;
+
+statement ok
+UPDATE ck_t SET a = 2, b = 4 WHERE id = 1;
+
+query II
+SELECT a, b FROM ck_t WHERE id = 1;
+----
+2	4
+
+statement error
+UPDATE ck_t SET b = 1 WHERE id = 1;
+
+query II
+SELECT a, b FROM ck_t WHERE id = 1;
+----
+2	4
+
+statement ok
+CREATE TABLE ck_bool_d(x DOUBLE, CHECK(x));
+INSERT INTO ck_bool_d VALUES (0.4), (0.6), (-0.1), (NULL);
+CREATE TABLE ck_bool_s(s VARCHAR, CHECK(s));
+INSERT INTO ck_bool_s VALUES ('true'), ('t'), ('1'), (NULL);
+CREATE TABLE ck_date(d DATE, CHECK(d));
+INSERT INTO ck_date VALUES (NULL);
+CREATE TABLE ck_const(i INTEGER, CHECK(1), CHECK(NULL));
+INSERT INTO ck_const VALUES (1);
+
+statement error
+INSERT INTO ck_bool_d VALUES (0.0);
+
+statement error
+INSERT INTO ck_bool_s VALUES ('false');
+
+statement error
+INSERT INTO ck_bool_s VALUES ('hello');
+
+statement error
+INSERT INTO ck_date VALUES (DATE '2020-01-01');
+
+query III
+SELECT (SELECT COUNT(*) FROM ck_bool_d), (SELECT COUNT(*) FROM ck_bool_s), (SELECT COUNT(*) FROM ck_date);
+----
+4	4	1
+
+statement ok
+CREATE TABLE ck_meta(a INTEGER CHECK(a > 0), b INTEGER, sv STRUCT(x INTEGER), CHECK(b < 10), CHECK(sv.x > 0));
+INSERT INTO ck_meta (a, b, sv) VALUES (1, 2, {'x': 3});
+
+query TTIT
+SELECT constraint_type, constraint_name, constraint_column_names, constraint_text FROM duckdb_constraints() WHERE table_name = 'ck_meta' AND constraint_type = 'CHECK' ORDER BY constraint_name;
+----
+CHECK	ck_meta_a_check	[a]	CHECK((a > 0))
+CHECK	ck_meta_b_check	[b]	CHECK((b < 10))
+CHECK	ck_meta_sv_check	[sv]	CHECK((sv.x > 0))
+
+query TT
+SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_name = 'ck_meta_sv_check';
+----
+ck_meta_sv_check	CHECK((sv.x > 0))
+
+query II
+SELECT check_constraint_count, (SELECT relchecks FROM pg_class WHERE relname = 'ck_meta') FROM duckdb_tables WHERE table_name = 'ck_meta';
+----
+3	3
+
+statement error
+CREATE TABLE ck_sub(i INTEGER, CHECK(i > (SELECT 1)));
+
+statement error
+CREATE TABLE ck_agg(i INTEGER, CHECK(SUM(i) > 0));
+
+statement error
+CREATE TABLE ck_bad(i INTEGER, CHECK(missing > 0));
+
+statement error
+INSERT INTO ck_meta (a, b, sv) VALUES (0, 2, {'x': 3});
+
+statement ok
+CREATE TABLE ck_tq(x INTEGER, CHECK(ck_tq.x > 0));
+CREATE TABLE ck_uf(id INTEGER, v INTEGER CHECK(v > 0));
+INSERT INTO ck_uf VALUES (1, 1);
+CREATE TABLE ck_src(id INTEGER, v INTEGER);
+INSERT INTO ck_src VALUES (1, -1), (1, 5);
+
+statement error
+UPDATE ck_uf SET v = ck_src.v FROM ck_src WHERE ck_uf.id = ck_src.id;
+
+query I
+SELECT v FROM ck_uf;
+----
+1
+
+statement ok
+CREATE TABLE wu_t(a INTEGER, b VARCHAR);
+INSERT INTO wu_t VALUES (1, 'one'), (2, 'two'), (3, 'three');
+CREATE TABLE wu_src(id INTEGER, nv INTEGER);
+INSERT INTO wu_src VALUES (2, 50), (3, 70);
+CREATE TABLE wu_g(id INTEGER, a INTEGER, total INTEGER GENERATED ALWAYS AS (a * 2));
+INSERT INTO wu_g (id, a) VALUES (1, 5), (2, 6);
+WITH inc(x) AS (SELECT 2) UPDATE wu_t SET a = wu_t.a + (SELECT x FROM inc) WHERE wu_t.a >= 2;
+
+query IT rowsort
+SELECT a, b FROM wu_t;
+----
+1	one
+4	two
+5	three
+
+query TI
+WITH vals(new_a, old_a) AS (SELECT 100, 4) UPDATE wu_t SET a = vals.new_a FROM vals WHERE wu_t.a = vals.old_a RETURNING a, b;
+----
+100	two
+
+query I
+WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 2) UPDATE wu_t SET a = a * 10 WHERE a IN (SELECT n FROM nums) RETURNING a;
+----
+10
+
+statement ok
+WITH src AS (SELECT id, nv * 2 AS a FROM wu_src) UPDATE wu_g SET a = src.a FROM src WHERE wu_g.id = src.id;
+
+query III rowsort
+SELECT id, a, total FROM wu_g;
+----
+1	5	10
+2	100	200
+
+statement ok
+CREATE TABLE wt(id INTEGER, v INTEGER);
+INSERT INTO wt VALUES (1, 10), (2, 20), (3, 30);
+CREATE TABLE wts(id INTEGER, nv INTEGER);
+INSERT INTO wts VALUES (2, 200), (3, 300);
+CREATE TABLE wt_log(tag VARCHAR, id INTEGER, ov INTEGER, nv INTEGER);
+CREATE TRIGGER wt_stmt AFTER UPDATE ON wt REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO wt_log SELECT 'stmt', n.id, o.v, n.v FROM o JOIN n ON o.id = n.id;
+CREATE TRIGGER wt_row AFTER UPDATE ON wt FOR EACH ROW INSERT INTO wt_log VALUES ('row', NEW.id, OLD.v, NEW.v);
+
+statement ok
+WITH src AS (SELECT id, nv FROM wts WHERE nv > 100) UPDATE wt SET v = src.nv FROM src WHERE wt.id = src.id;
+
+query TIII rowsort
+SELECT tag, id, ov, nv FROM wt_log;
+----
+row	2	20	200
+row	3	30	300
+stmt	2	20	200
+stmt	3	30	300
+
+statement ok
+WITH empty AS (SELECT 999 AS id) UPDATE wt SET v = v + 1 WHERE id = (SELECT id FROM empty);
+
+statement ok
+CREATE TABLE wf(id INTEGER, v INTEGER CHECK(v > 0));
+INSERT INTO wf VALUES (1, 10);
+
+statement error
+WITH bad AS (SELECT 1 AS id, -1 AS v) UPDATE wf SET v = bad.v FROM bad WHERE wf.id = bad.id;
+
+query I
+SELECT v FROM wf;
+----
+10
+
+statement ok
+CREATE TABLE wr(id INTEGER, v INTEGER);
+INSERT INTO wr VALUES (1, 1);
+CREATE TABLE wr_uniq(v INTEGER UNIQUE);
+INSERT INTO wr_uniq VALUES (777);
+CREATE TRIGGER wr_fail AFTER UPDATE ON wr REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO wr_uniq SELECT 777 FROM n;
+
+statement error
+WITH c AS (SELECT 1 AS id) UPDATE wr SET v = 99 WHERE id = (SELECT id FROM c);
+
+query I
+SELECT v FROM wr;
+----
+1
+
+query I
+SELECT COUNT(*) FROM duckdb_tables WHERE table_name = '__duckblood_update_target';
+----
+0
+
+statement ok
+CREATE TABLE dc_t(i INTEGER, j INTEGER);
+CREATE TABLE dc_aux(i INTEGER, j INTEGER);
+INSERT INTO dc_aux VALUES (1, 10), (2, 20), (3, 30);
+
+query I rowsort
+WITH ins AS (INSERT INTO dc_t VALUES (1, 100), (2, 200) RETURNING i) SELECT * FROM ins;
+----
+1
+2
+
+query II rowsort
+SELECT i, j FROM dc_t;
+----
+1	100
+2	200
+
+query II rowsort
+WITH upd AS (UPDATE dc_t SET j = j + 1 RETURNING i, j) SELECT * FROM upd;
+----
+1	101
+2	201
+
+query I
+WITH del AS (DELETE FROM dc_t WHERE i = 1 RETURNING i) SELECT * FROM del;
+----
+1
+
+query II
+SELECT i, j FROM dc_t;
+----
+2	201
+
+query I
+WITH ins AS (INSERT INTO dc_t VALUES (3, 300) RETURNING i, j) SELECT COUNT(*) FROM dc_t;
+----
+2
+
+query II rowsort
+SELECT i, j FROM dc_t;
+----
+2	201
+3	300
+
+query I
+WITH ins AS (INSERT INTO dc_t VALUES (4, 400)) SELECT 1 AS x FROM ins;
+----
+1
+
+statement ok
+CREATE TABLE dc_x(i INTEGER, j INTEGER);
+CREATE TABLE dc_y(i INTEGER, j INTEGER);
+INSERT INTO dc_y VALUES (1, 10), (2, 20), (3, 30);
+
+query I rowsort
+WITH ins AS (INSERT INTO dc_x VALUES (1, 100), (2, 200) RETURNING i), del AS (DELETE FROM dc_y WHERE i IN (SELECT i FROM ins) RETURNING i) SELECT * FROM del;
+----
+1
+2
+
+query I rowsort
+SELECT i FROM dc_y;
+----
+3
+
+query I rowsort
+WITH ins AS (INSERT INTO dc_t VALUES (6, 600) RETURNING i), sel AS (SELECT * FROM dc_t) SELECT i FROM sel;
+----
+2
+3
+4
+6
+
+query II rowsort
+SELECT i, j FROM dc_t;
+----
+2	201
+3	300
+4	400
+6	600
+
+statement ok
+CREATE TABLE dc_t3(i INTEGER, j INTEGER);
+INSERT INTO dc_t3 VALUES (1, 1), (2, 2);
+CREATE TABLE dc_m(k INTEGER);
+INSERT INTO dc_m VALUES (10);
+
+query II rowsort
+WITH m2 AS (INSERT INTO dc_m VALUES (20) RETURNING k) UPDATE dc_t3 SET j = dc_t3.i * m2.k FROM m2 WHERE dc_t3.i <= 2 RETURNING i, j;
+----
+1	20
+2	40
+
+query I rowsort
+SELECT k FROM dc_m;
+----
+10
+20
+
+statement ok
+CREATE TABLE dc_t4(i INTEGER, j INTEGER);
+INSERT INTO dc_t4 VALUES (1, 10), (2, 20), (3, 30);
+CREATE TABLE dc_td(k INTEGER);
+INSERT INTO dc_td VALUES (2);
+
+query I
+WITH extra AS (INSERT INTO dc_td VALUES (3) RETURNING k) DELETE FROM dc_t4 WHERE i IN (SELECT k FROM extra) RETURNING i;
+----
+3
+
+query II rowsort
+SELECT i, j FROM dc_t4;
+----
+1	10
+2	20
+
+statement ok
+CREATE TABLE dc_tt(i INTEGER);
+CREATE TABLE dc_log(i INTEGER, tag INTEGER);
+CREATE TRIGGER dc_tr AFTER INSERT ON dc_tt REFERENCING NEW TABLE AS nr FOR EACH STATEMENT INSERT INTO dc_log SELECT i, 5 FROM nr;
+
+query I
+WITH ins AS (INSERT INTO dc_tt VALUES (7) RETURNING i) SELECT * FROM ins;
+----
+7
+
+query II
+SELECT i, tag FROM dc_log;
+----
+7	5
+
+statement ok
+CREATE TABLE dc_rx(i INTEGER);
+INSERT INTO dc_rx VALUES (1);
+BEGIN;
+WITH ins AS (INSERT INTO dc_rx VALUES (2) RETURNING i) SELECT * FROM ins;
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM dc_rx;
+----
+1
+
+statement error
+WITH RECURSIVE ins AS (INSERT INTO dc_rx VALUES (3) RETURNING i) SELECT * FROM ins;
+
+statement error
+SELECT * FROM (WITH ins AS (INSERT INTO dc_rx VALUES (3) RETURNING i) SELECT * FROM ins) sub;
+
+statement error
+CREATE VIEW dc_bad AS WITH ins AS (INSERT INTO dc_rx VALUES (3) RETURNING i) SELECT * FROM ins;
+
+query I
+SELECT COUNT(*) FROM duckdb_tables WHERE table_name LIKE '__dml_cte_tmp_%';
+----
+0
+
+statement ok
+ATTACH ':memory:' AS at_a (TYPE DUCKDB);
+CREATE TABLE at_a.t(a INTEGER);
+INSERT INTO at_a.t VALUES (1);
+ATTACH ':memory:' AS at_b (TYPE SQLITE);
+CREATE TABLE at_b.s(x INTEGER);
+INSERT INTO at_b.s VALUES (5);
+ATTACH ':memory:' AS at_c (TYPE duckdb, IO_MODE 'DIRECT_IO', READONLY 0);
+
+query TTB rowsort
+SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name IN ('at_a', 'at_b', 'at_c');
+----
+at_a	duckdb	false
+at_b	sqlite	false
+at_c	duckdb	false
+
+query I
+SELECT a FROM at_a.t;
+----
+1
+
+query I
+SELECT x FROM at_b.s;
+----
+5
+
+statement error
+ATTACH ':memory:' AS at_bad1 (TYPE NULL);
+
+statement error
+ATTACH ':memory:' AS at_bad2 (HELLO, OPTION 2);
+
+statement error
+ATTACH ':memory:' AS at_bad3 (TYPE duckdb, TYPE sqlite);
+
+statement error
+ATTACH ':memory:' AS at_bad4 (READONLY maybe);
+
+statement error
+ATTACH ':memory:' AS at_ro (READONLY 1);
+
+statement error
+ATTACH OR REPLACE IF NOT EXISTS ':memory:' AS at_both;
+
+statement error
+ATTACH ':memory:' at_missing_as;
+
+statement error
+ATTACH '/unsupported.extdb' AS at_ext (TYPE sqlite);
+
+statement ok
+ATTACH IF NOT EXISTS ':memory:' AS at_a (TYPE SQLITE);
+
+query T
+SELECT type FROM duckdb_databases WHERE database_name = 'at_a';
+----
+duckdb
+
+query I
+SELECT a FROM at_a.t;
+----
+1
+
+statement ok
+ATTACH OR REPLACE ':memory:' AS at_a (TYPE sqlite);
+CREATE TABLE at_a.t2(a INTEGER);
+INSERT INTO at_a.t2 VALUES (9);
+
+query TI
+SELECT type, (SELECT a FROM at_a.t2) FROM duckdb_databases WHERE database_name = 'at_a';
+----
+sqlite	9
+
+statement ok
+ATTACH '/curated_ro.db' AS at_rw;
+CREATE TABLE at_rw.rt(a INTEGER, b VARCHAR);
+INSERT INTO at_rw.rt VALUES (1, 'one');
+DETACH at_rw;
+ATTACH '/curated_ro.db' AS at_ro2 (TYPE DUCKDB, READONLY 1);
+
+query TTB
+SELECT database_name, type, readonly FROM duckdb_databases WHERE database_name = 'at_ro2';
+----
+at_ro2	duckdb	true
+
+query II
+SELECT a, b FROM at_ro2.rt;
+----
+1	one
+
+statement error
+CREATE TABLE at_ro2.new_t(a INTEGER);
+
+statement error
+INSERT INTO at_ro2.rt VALUES (2, 'two');
+
+statement error
+UPDATE at_ro2.rt SET a = 9;
+
+statement error
+DELETE FROM at_ro2.rt;
+
+query I
+SELECT COUNT(*) FROM at_ro2.rt;
+----
+1
+
+statement ok
+DETACH at_ro2;
+
+statement ok
+CREATE TABLE io_base(id INTEGER, v INTEGER);
+INSERT INTO io_base VALUES (1, 10), (2, 20);
+CREATE TABLE io_log(tag VARCHAR, id INTEGER, ov INTEGER, nv INTEGER);
+CREATE VIEW io_v AS SELECT id, v FROM io_base;
+CREATE TRIGGER io_ins INSTEAD OF INSERT ON io_v FOR EACH ROW WHEN (NEW.v > 5) INSERT INTO io_log VALUES ('ins', NEW.id, NULL, NEW.v);
+CREATE TRIGGER io_upd INSTEAD OF UPDATE ON io_v FOR EACH ROW INSERT INTO io_log VALUES ('upd', struct_extract(NEW, 'id'), OLD.v, NEW.v);
+CREATE TRIGGER io_del INSTEAD OF DELETE ON io_v FOR EACH ROW INSERT INTO io_log VALUES ('del', OLD.id, OLD.v, NULL);
+
+query II rowsort
+INSERT INTO io_v (id, v) VALUES (3, 7), (4, 2) RETURNING id, v;
+----
+3	7
+4	2
+
+query II rowsort
+UPDATE io_v SET v = v + 5 WHERE id = 1 RETURNING id, v;
+----
+1	15
+
+query I
+DELETE FROM io_v WHERE id = 2 RETURNING id;
+----
+2
+
+query TIII rowsort
+SELECT tag, id, ov, nv FROM io_log;
+----
+del	2	20	NULL
+ins	3	NULL	7
+upd	1	10	15
+
+query II rowsort
+SELECT id, v FROM io_base;
+----
+1	10
+2	20
+
+query TT
+SELECT action_timing, event_manipulation FROM duckdb_triggers WHERE trigger_name = 'io_ins';
+----
+INSTEAD OF	INSERT
+
+statement ok
+CREATE TABLE io_s(id INTEGER);
+CREATE TABLE io_slog(tag VARCHAR, id INTEGER);
+CREATE VIEW io_sv AS SELECT id FROM io_s;
+CREATE TRIGGER io_stmt INSTEAD OF INSERT ON io_sv REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO io_slog SELECT 'stmt', id FROM n;
+INSERT INTO io_sv VALUES (8), (9);
+
+query TI rowsort
+SELECT tag, id FROM io_slog;
+----
+stmt	8
+stmt	9
+
+query I
+SELECT COUNT(*) FROM io_s;
+----
+0
+
+statement ok
+CREATE OR REPLACE TRIGGER io_ins INSTEAD OF INSERT ON io_v FOR EACH ROW INSERT INTO io_log VALUES ('rep', NEW.id, NULL, NEW.v);
+INSERT INTO io_v VALUES (7, 70);
+
+query TII
+SELECT tag, id, nv FROM io_log WHERE id = 7;
+----
+rep	7	70
+
+statement error
+CREATE TRIGGER io_bad INSTEAD OF INSERT ON io_base FOR EACH ROW INSERT INTO io_log VALUES ('bad', 0, 0, 0);
+
+statement error
+CREATE TRIGGER io_missing INSTEAD OF INSERT ON io_no_view FOR EACH ROW INSERT INTO io_log VALUES ('bad', 0, 0, 0);
+
+statement ok
+DROP TRIGGER io_upd ON io_v;
+DROP TRIGGER io_del ON io_v;
+DROP TRIGGER io_ins ON io_v;
+DROP VIEW io_v;
+
+query I
+SELECT COUNT(*) FROM duckdb_triggers WHERE table_name = 'io_v';
+----
+0
+
+statement ok
+CREATE TABLE io_t(id INTEGER);
+CREATE VIEW io_v2 AS SELECT id FROM io_t;
+CREATE TRIGGER io_tr2 INSTEAD OF INSERT ON io_v2 FOR EACH ROW INSERT INTO io_t VALUES (NEW.id);
+DROP VIEW io_v2;
+
+query I
+SELECT COUNT(*) FROM duckdb_triggers WHERE table_name = 'io_v2';
+----
+0
+
+statement ok
+CREATE TABLE trc_a(i INTEGER, v VARCHAR);
+CREATE INDEX trc_idx ON trc_a(i);
+INSERT INTO trc_a VALUES (1, 'a'), (2, 'b');
+
+query I
+TRUNCATE TABLE trc_a;
+----
+2
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+0
+
+statement ok
+INSERT INTO trc_a VALUES (10, 'x');
+TRUNCATE trc_a AS ignored_alias;
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+0
+
+statement ok
+INSERT INTO trc_a VALUES (20, 'y');
+TRUNCATE TABLE trc_a RESTRICT;
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+0
+
+statement ok
+INSERT INTO trc_a VALUES (30, 'z');
+TRUNCATE trc_a AS ignored_alias RESTRICT;
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+0
+
+statement ok
+INSERT INTO trc_a VALUES (40, 'w');
+
+statement error
+TRUNCATE trc_a CASCADE;
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+1
+
+statement ok
+TRUNCATE trc_a "cascade";
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+0
+
+statement ok
+INSERT INTO trc_a VALUES (5, 'q');
+BEGIN;
+TRUNCATE trc_a;
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM trc_a;
+----
+1
+
+query IV
+SELECT i, v FROM trc_a;
+----
+5	q
+
+statement ok
+CREATE TABLE trc_parent(id INTEGER PRIMARY KEY);
+CREATE TABLE trc_child(id INTEGER, pid INTEGER REFERENCES trc_parent(id));
+INSERT INTO trc_parent VALUES (1), (2);
+INSERT INTO trc_child VALUES (10, 1);
+
+statement error
+TRUNCATE trc_parent;
+
+query I
+SELECT COUNT(*) FROM trc_parent;
+----
+2
+
+statement ok
+UPDATE trc_child SET pid = NULL;
+TRUNCATE trc_parent;
+
+query I
+SELECT COUNT(*) FROM trc_parent;
+----
+0
+
+statement ok
+CREATE TABLE trc_self(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES trc_self(id));
+INSERT INTO trc_self VALUES (1, NULL), (2, 1);
+
+statement error
+TRUNCATE trc_self;
+
+query I
+SELECT COUNT(*) FROM trc_self;
+----
+2
+
+statement error
+TRUNCATE missing_truncate_table;
+
+statement ok
+CREATE TABLE trc_log(i INTEGER);
+CREATE TRIGGER trc_ins AFTER INSERT ON trc_a FOR EACH ROW INSERT INTO trc_log VALUES (NEW.i);
+INSERT INTO trc_a VALUES (99, 'n');
+TRUNCATE trc_a;
+INSERT INTO trc_a VALUES (100, 'm');
+
+query I rowsort
+SELECT i FROM trc_log;
+----
+100
+99
+
+statement ok
+CREATE TABLE prp(i INTEGER, s VARCHAR);
+INSERT INTO prp VALUES (1, 'one'), (2, 'two'), (3, 'three');
+PREPARE prp_sel AS SELECT i, s FROM prp WHERE i = $1;
+
+query IT
+EXECUTE prp_sel(2);
+----
+2	two
+
+statement ok
+PREPARE prp_q AS SELECT CAST(?1 AS INTEGER), CAST(?2 AS VARCHAR);
+PREPARE prp_anon AS SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER);
+
+query IT
+EXECUTE prp_q(42, 'x');
+----
+42	x
+
+query I
+EXECUTE prp_anon(3, 4);
+----
+7
+
+statement error
+EXECUTE prp_anon(1);
+
+statement error
+EXECUTE prp_sel(1, 2);
+
+statement error
+EXECUTE prp_missing(1);
+
+statement error
+SELECT * FROM prp WHERE i = $1;
+
+statement ok
+PREPARE prp_ins AS INSERT INTO prp VALUES ($1, $2);
+PREPARE prp_upd AS UPDATE prp SET s = $1 WHERE i = $2;
+PREPARE prp_del AS DELETE FROM prp WHERE i = $1;
+EXECUTE prp_ins(4, 'four');
+EXECUTE prp_upd('updated', 2);
+EXECUTE prp_del(1);
+
+query IT rowsort
+SELECT i, s FROM prp;
+----
+2	updated
+3	three
+4	four
+
+statement ok
+PREPARE prp_null_ins AS INSERT INTO prp VALUES (?1, ?2);
+EXECUTE prp_null_ins(NULL, NULL);
+PREPARE prp_null_upd AS UPDATE prp SET s = ?1 WHERE i IS NULL;
+EXECUTE prp_null_upd('n');
+PREPARE prp_null_del AS DELETE FROM prp WHERE i IS NULL;
+EXECUTE prp_null_del;
+
+query I
+SELECT COUNT(*) FROM prp;
+----
+3
+
+statement ok
+PREPARE prp_str AS SELECT 'it''s', CAST($1 AS VARCHAR);
+
+query TT
+EXECUTE prp_str('a''b');
+----
+it's	a'b
+
+statement ok
+PREPARE prp_cte AS WITH ins AS (INSERT INTO prp VALUES ($1, $2) RETURNING i) SELECT * FROM ins;
+
+query I
+EXECUTE prp_cte(7, 77);
+----
+7
+
+query IT
+SELECT i, s FROM prp WHERE i = 7;
+----
+7	77
+
+statement ok
+BEGIN;
+EXECUTE prp_cte(8, 88);
+ROLLBACK;
+
+query I
+SELECT COUNT(*) FROM prp;
+----
+4
+
+statement ok
+DEALLOCATE prp_sel;
+
+statement error
+EXECUTE prp_sel(2);
+
+statement ok
+DEALLOCATE prp_never_existed;
+
+statement ok
+CREATE TABLE prp_drop_tmp(x INTEGER);
+PREPARE prp_drop AS SELECT * FROM prp_drop_tmp;
+EXECUTE prp_drop;
+DROP TABLE prp_drop_tmp CASCADE;
+
+statement error
+EXECUTE prp_drop;
+
+statement ok
+CREATE TABLE mrg_stock(item_id INTEGER, balance INTEGER);
+CREATE TABLE mrg_buy(item_id INTEGER, volume INTEGER);
+INSERT INTO mrg_buy VALUES (10, 1000), (30, 300);
+
+query I
+WITH initial(item_id, balance) AS (VALUES (10, 2200), (20, 1900)) MERGE INTO mrg_stock USING initial ON FALSE WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (initial.item_id, initial.balance);
+----
+2
+
+query II rowsort
+SELECT item_id, balance FROM mrg_stock;
+----
+10	2200
+20	1900
+
+query I
+WITH initial(item_id, balance) AS (VALUES (10, 2200), (20, 1900)) MERGE INTO mrg_stock USING initial USING (item_id) WHEN NOT MATCHED THEN INSERT VALUES (item_id, initial.balance);
+----
+0
+
+query III rowsort
+MERGE INTO mrg_stock AS s USING mrg_buy AS b ON s.item_id = b.item_id WHEN MATCHED THEN UPDATE SET balance = balance + b.volume WHEN NOT MATCHED THEN INSERT VALUES (b.item_id, b.volume) RETURNING merge_action, *;
+----
+INSERT	30	300
+UPDATE	10	3200
+
+query II rowsort
+SELECT item_id, balance FROM mrg_stock;
+----
+10	3200
+20	1900
+30	300
+
+statement ok
+CREATE TABLE mrg_sale(id INTEGER, v INTEGER);
+INSERT INTO mrg_sale VALUES (1, 10), (2, 20);
+
+query III rowsort
+MERGE INTO mrg_sale USING (VALUES (1, 10), (2, 5)) src(id, amt) USING (id) WHEN MATCHED AND src.amt = mrg_sale.v THEN DELETE WHEN MATCHED THEN UPDATE SET v = v - src.amt RETURNING id, merge_action, v;
+----
+1	DELETE	10
+2	UPDATE	15
+
+statement ok
+CREATE TABLE mrg_by(id INTEGER, v INTEGER);
+INSERT INTO mrg_by VALUES (5, 10), (10, 20), (20, 30);
+
+query I
+MERGE INTO mrg_by USING (VALUES (5, 20), (10, 30)) src(id, v) USING (id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE;
+----
+3
+
+query II rowsort
+SELECT id, v FROM mrg_by;
+----
+10	30
+5	20
+
+statement ok
+CREATE TABLE mrg_ins(id INTEGER, v INTEGER);
+
+query I
+MERGE INTO mrg_ins USING (VALUES (7, 1)) kv(v, id) USING (id) WHEN NOT MATCHED THEN INSERT BY NAME;
+----
+1
+
+query II
+SELECT id, v FROM mrg_ins;
+----
+1	7
+
+statement error
+MERGE INTO mrg_by USING (VALUES (999)) src(id) ON mrg_by.id = src.id WHEN NOT MATCHED THEN ERROR 'missing id';
+
+statement ok
+CREATE TABLE mrg_chk(id INTEGER NOT NULL, v INTEGER, CHECK (v > 0));
+INSERT INTO mrg_chk VALUES (1, 10);
+
+statement error
+MERGE INTO mrg_chk USING (VALUES (NULL, NULL)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v);
+
+statement error
+MERGE INTO mrg_chk USING (VALUES (1, 15)) src(id, amt) USING (id) WHEN MATCHED THEN UPDATE SET v = v - src.amt;
+
+query II
+SELECT id, v FROM mrg_chk;
+----
+1	10
+
+statement ok
+MERGE INTO mrg_chk USING (VALUES (2, 20)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v);
+
+statement error
+MERGE INTO mrg_chk USING (VALUES (1, 5), (1, 6)) src(id, v) USING (id) WHEN MATCHED THEN UPDATE SET v = src.v;
+
+query I
+SELECT COUNT(*) FROM mrg_chk;
+----
+2
+
+statement ok
+CREATE VIEW mrg_v AS SELECT id, v FROM mrg_chk;
+
+statement error
+MERGE INTO mrg_v USING (VALUES (9, 9)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v);
+
+statement ok
+CREATE TABLE mrg_tr(id INTEGER, v INTEGER);
+CREATE TABLE mrg_trlog(x INTEGER);
+CREATE TRIGGER mrg_tr_i AFTER INSERT ON mrg_tr FOR EACH STATEMENT INSERT INTO mrg_trlog VALUES (1);
+
+statement error
+MERGE INTO mrg_tr USING (VALUES (1, 2)) src(id, v) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v);
+
+statement ok
+CREATE TABLE mrg_prep(id INTEGER);
+PREPARE mrg_p AS MERGE INTO mrg_prep USING (VALUES ($1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id);
+EXECUTE mrg_p(9);
+
+query I
+SELECT COUNT(*) FROM mrg_prep WHERE id = 9;
+----
+1
+
+statement ok
+CREATE TABLE dfv(id INTEGER DEFAULT 7, a INTEGER DEFAULT 1+1, b VARCHAR DEFAULT 'x');
+INSERT INTO dfv (id) VALUES (10);
+INSERT INTO dfv DEFAULT VALUES;
+INSERT INTO dfv VALUES (DEFAULT, DEFAULT, 'y'), (11, 5, DEFAULT);
+INSERT INTO dfv (a, b) VALUES (9, 'z');
+INSERT INTO dfv (b) SELECT 'q';
+UPDATE dfv SET a = DEFAULT WHERE id = 10;
+
+query III rowsort
+SELECT id, a, b FROM dfv;
+----
+7	2	q
+7	2	x
+7	2	y
+7	9	z
+10	2	x
+11	5	x
+
+statement ok
+MERGE INTO dfv USING (VALUES (10)) src(id) USING (id) WHEN MATCHED THEN UPDATE SET b = DEFAULT;
+MERGE INTO dfv USING (VALUES (12)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT VALUES (src.id, DEFAULT, DEFAULT);
+
+query III rowsort
+SELECT id, a, b FROM dfv WHERE id IN (10, 12);
+----
+10	2	x
+12	2	x
+
+statement ok
+CREATE TABLE dfm1(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4);
+MERGE INTO dfm1 USING (VALUES (1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT DEFAULT VALUES;
+CREATE TABLE dfm2(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4);
+MERGE INTO dfm2 USING (VALUES (1)) src(id) ON dfm2.id = src.id WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id);
+CREATE TABLE dfm3(id INTEGER, a INTEGER DEFAULT 3, b INTEGER DEFAULT 4);
+MERGE INTO dfm3 USING (VALUES (1)) src(id) USING (id) WHEN NOT MATCHED THEN INSERT BY NAME;
+
+query III
+SELECT id, a, b FROM dfm1;
+----
+NULL	3	4
+
+query III
+SELECT id, a, b FROM dfm2;
+----
+1	3	4
+
+query III
+SELECT id, a, b FROM dfm3;
+----
+1	3	4
+
+statement ok
+CREATE SEQUENCE dfseq;
+CREATE TABLE dfds(a INTEGER DEFAULT nextval('dfseq'), b INTEGER);
+INSERT INTO dfds (b) VALUES (2), (4), (6);
+UPDATE dfds SET a = DEFAULT WHERE b = 2;
+
+query II rowsort
+SELECT a, b FROM dfds;
+----
+2	4
+3	6
+4	2
+
+query TT
+SELECT column_name, column_default FROM duckdb_columns WHERE table_name = 'dfv' ORDER BY column_index LIMIT 2;
+----
+id	7
+a	1+1
+
+statement ok
+ALTER TABLE dfv ADD COLUMN c INTEGER DEFAULT 42;
+INSERT INTO dfv (id) VALUES (20);
+
+query II
+SELECT id, c FROM dfv WHERE id IN (10, 20) ORDER BY id;
+----
+10	42
+20	42
+
+statement error
+CREATE TABLE df_bad1(a INTEGER DEFAULT (SELECT 42), b INTEGER);
+
+statement error
+CREATE TABLE df_bad2(a INTEGER DEFAULT SUM(42), b INTEGER);
+
+statement error
+CREATE TABLE df_bad3(a INTEGER DEFAULT row_number() OVER (), b INTEGER);
+
+statement error
+CREATE TABLE df_bad4(a INTEGER DEFAULT b + 1, b INTEGER);
+
+statement ok
+CREATE TABLE dfn(a INTEGER DEFAULT 5, b INTEGER NOT NULL DEFAULT 8);
+INSERT INTO dfn (b) VALUES (1);
+INSERT INTO dfn (a, b) VALUES (NULL, 2);
+
+query II rowsort
+SELECT a, b FROM dfn;
+----
+5	1
+NULL	2
+
+statement error
+CREATE TABLE dfnn(a INTEGER NOT NULL DEFAULT 1);
+INSERT INTO dfnn (a) VALUES (NULL);
+
+statement error
+CREATE TABLE dfx(a INTEGER DEFAULT 1);
+INSERT INTO dfx (a) DEFAULT VALUES;
+
+statement ok
+PREPARE dfprep AS INSERT INTO dfn (b) VALUES ($1);
+EXECUTE dfprep(9);
+
+query I
+SELECT a FROM dfn WHERE b = 9;
+----
+5
+
+query B
+SELECT NULL IS DISTINCT FROM NULL;
+----
+false
+
+query B
+SELECT NULL IS NOT DISTINCT FROM NULL;
+----
+true
+
+query B
+SELECT 1 IS DISTINCT FROM 2;
+----
+true
+
+statement ok
+CREATE TABLE rd_t(id INTEGER, v VARCHAR, n INTEGER);
+CREATE TABLE rd_s(id INTEGER, v VARCHAR, n INTEGER);
+INSERT INTO rd_t VALUES (1, 'a', 10), (2, NULL, 20), (3, 'c', NULL);
+INSERT INTO rd_s VALUES (1, 'a', 10), (2, NULL, 99), (3, 'c', NULL), (4, 'd', 40);
+
+query IBB
+SELECT t.id, t IS DISTINCT FROM s, t IS NOT DISTINCT FROM s FROM rd_t AS t JOIN rd_s AS s ON t.id = s.id ORDER BY t.id;
+----
+1	false	true
+2	true	false
+3	false	true
+
+query I
+MERGE INTO rd_t AS t USING rd_s AS s ON t.id = s.id WHEN MATCHED AND t IS DISTINCT FROM s THEN UPDATE SET v = s.v, n = s.n WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v, s.n);
+----
+2
+
+query ITI
+SELECT id, v, n FROM rd_t ORDER BY id;
+----
+1	a	10
+2	NULL	99
+3	c	NULL
+4	d	40
+
+query BB
+SELECT SUM(n) IS DISTINCT FROM SUM(id), MAX(id) IS NOT DISTINCT FROM MIN(v) FROM rd_t;
+----
+true	false
+
+statement error
+CREATE TABLE rd_one(a INTEGER);
+SELECT rd_t IS DISTINCT FROM rd_one FROM rd_t, rd_one;
+
+statement ok
+PREPARE pn_sel AS SELECT $param, $other_name, $param;
+CREATE TABLE pn_t(id INTEGER, v VARCHAR);
+
+query III
+EXECUTE pn_sel(other_name := 3, param := 5);
+----
+5	3	5
+
+statement error
+EXECUTE pn_sel(param := 5, 3);
+
+statement error
+EXECUTE pn_sel(5, other_name := 3);
+
+statement error
+PREPARE pn_mix AS SELECT $1, $param, $2;
+
+statement ok
+PREPARE pn_ins AS INSERT INTO pn_t VALUES ($id, $v);
+EXECUTE pn_ins(v := 'a''b', id := 1);
+EXECUTE pn_ins(id := 2, v := NULL);
+PREPARE pn_lit AS SELECT '$param', $param;
+
+query IT
+SELECT id, v FROM pn_t ORDER BY id;
+----
+1	a'b
+2	NULL
+
+query TT
+EXECUTE pn_lit(param := 'ok');
+----
+$param	ok
+
+statement ok
+PREPARE pn_pos AS SELECT $1, ?, $2;
+
+statement error
+EXECUTE pn_pos(a, 2, 0);
+
+statement ok
+PREPARE pn_missing AS SELECT $aa, $bb, $cc, $dd, $ee;
+
+statement error
+EXECUTE pn_missing(aa := 1, bb := 2);
+
+query RII
+SELECT 92_000.0, 1_000 + 2, 0.0_5;
+----
+92000.0	1002	0.05
+
+statement ok
+CREATE TABLE mtr_people(id INTEGER, name VARCHAR, salary FLOAT);
+CREATE TRIGGER mtr_people_ins AFTER INSERT ON mtr_people FOR EACH STATEMENT
+MERGE INTO mtr_people
+    USING (VALUES (3, 'Sarah', 95_000.0), (1, 'John', 105_000.0)) AS upserts(id, name, salary)
+    ON (upserts.id = mtr_people.id)
+    WHEN MATCHED THEN UPDATE
+    WHEN NOT MATCHED THEN INSERT;
+INSERT INTO mtr_people VALUES (1, 'John', 92_000.0), (2, 'Anna', 100_000.0);
+INSERT INTO mtr_people VALUES (4, 'Mike', 80_000.0);
+
+query ITR
+SELECT id, name, salary FROM mtr_people ORDER BY id;
+----
+1	John	105000.0
+2	Anna	100000.0
+3	Sarah	95000.0
+4	Mike	80000.0
+
+statement ok
+CREATE TABLE mtr_accounts(id INTEGER, balance INTEGER);
+CREATE TABLE mtr_summary(id INTEGER, balance INTEGER, last_change INTEGER);
+CREATE TRIGGER mtr_sync AFTER INSERT ON mtr_accounts
+REFERENCING NEW TABLE AS new_rows
+FOR EACH STATEMENT
+MERGE INTO mtr_summary
+    USING new_rows ON (mtr_summary.id = new_rows.id)
+    WHEN MATCHED THEN UPDATE SET balance = new_rows.balance, last_change = new_rows.balance
+    WHEN NOT MATCHED THEN INSERT (id, balance, last_change) VALUES (new_rows.id, new_rows.balance, new_rows.balance);
+INSERT INTO mtr_accounts VALUES (1, 100), (2, 200);
+INSERT INTO mtr_accounts VALUES (1, 150), (3, 300);
+
+query III
+SELECT id, balance, last_change FROM mtr_summary ORDER BY id;
+----
+1	150	150
+2	200	200
+3	300	300
+
+statement ok
+CREATE TABLE mtr_live(id INTEGER, amount INTEGER);
+INSERT INTO mtr_live VALUES (1, 10), (2, 20);
+CREATE TABLE mtr_arch(id INTEGER, amount INTEGER);
+CREATE TRIGGER mtr_archive AFTER DELETE ON mtr_live
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT
+MERGE INTO mtr_arch
+    USING old_rows ON (mtr_arch.id = old_rows.id)
+    WHEN NOT MATCHED THEN INSERT (id, amount) VALUES (old_rows.id, old_rows.amount);
+DELETE FROM mtr_live WHERE id = 2;
+
+query II
+SELECT id, amount FROM mtr_arch;
+----
+2	20
+
+statement ok
+CREATE TABLE mtr_err_src(id INTEGER);
+CREATE TABLE mtr_err_dst(id INTEGER);
+INSERT INTO mtr_err_dst VALUES (1);
+CREATE TRIGGER mtr_err AFTER INSERT ON mtr_err_src
+REFERENCING NEW TABLE AS new_rows
+FOR EACH STATEMENT
+MERGE INTO mtr_err_dst
+    USING new_rows ON (mtr_err_dst.id = new_rows.id)
+    WHEN MATCHED THEN ERROR 'duplicate detected';
+
+statement error
+INSERT INTO mtr_err_src VALUES (1);
+
+query I
+SELECT COUNT(*) FROM mtr_err_src;
+----
+0
+
+statement ok
+CREATE TABLE mtr_own(id INTEGER);
+CREATE TABLE mtr_own_log(msg VARCHAR);
+CREATE TRIGGER mtr_own_tr AFTER INSERT ON mtr_own FOR EACH STATEMENT INSERT INTO mtr_own_log VALUES ('fired');
+CREATE TABLE mtr_src(id INTEGER);
+
+statement error
+CREATE TRIGGER mtr_other AFTER INSERT ON mtr_src REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT MERGE INTO mtr_own USING new_rows ON (mtr_own.id = new_rows.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (new_rows.id);
+
+statement ok
+CREATE TABLE mtr_rt(id INTEGER);
+CREATE TABLE mtr_rt2(id INTEGER);
+
+statement error
+CREATE TRIGGER mtr_row_merge AFTER INSERT ON mtr_rt FOR EACH ROW MERGE INTO mtr_rt2 USING (SELECT 1 AS id) AS src ON (mtr_rt2.id = src.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id);
+
+statement error
+CREATE TRIGGER mtr_before_row BEFORE INSERT ON mtr_rt FOR EACH ROW INSERT INTO mtr_rt2 VALUES (NEW.id);
+
+statement error
+CREATE TRIGGER mtr_ref_row AFTER INSERT ON mtr_rt REFERENCING NEW TABLE AS nr FOR EACH ROW INSERT INTO mtr_rt2 VALUES (NEW.id);
+
+statement error
+CREATE TRIGGER mtr_noref AFTER INSERT ON mtr_rt FOR EACH ROW INSERT INTO mtr_rt2 VALUES (1);
+
+query BB
+SELECT NOT(0), NOT(1);
+----
+true	false
+
+statement ok
+CREATE TABLE pv_t(i INTEGER, s VARCHAR);
+CREATE TABLE pv_u(id INTEGER);
+
+statement error
+PREPARE pv_missing AS SELECT * FROM no_such_table;
+
+statement error
+PREPARE pv_col AS SELECT nope FROM (VALUES (1)) s(a);
+
+statement error
+PREPARE pv_explain AS EXPLAIN SELECT 1;
+
+statement error
+PREPARE pv_create AS CREATE TABLE x(i INTEGER);
+
+statement ok
+PREPARE pv_ins AS INSERT INTO pv_t VALUES (?, ?);
+PREPARE pv_upd AS UPDATE pv_t SET i = $1 WHERE s = $2;
+PREPARE pv_del AS DELETE FROM pv_t WHERE i = ?;
+PREPARE pv_sel AS SELECT i, s FROM pv_t WHERE i = $1;
+
+statement error
+PREPARE pv_badins AS INSERT INTO pv_t VALUES (?, ?, ?);
+
+statement error
+PREPARE pv_badupd AS UPDATE pv_t SET nope = ?;
+
+statement error
+PREPARE pv_baddel AS DELETE FROM pv_t WHERE nope = ?;
+
+statement error
+PREPARE pv_badmerge AS MERGE INTO pv_t USING no_such_source AS src ON pv_t.i = src.id WHEN NOT MATCHED THEN INSERT VALUES (src.id, 'x');
+
+statement ok
+EXECUTE pv_ins(1, 'a');
+EXECUTE pv_ins(3, 'c');
+EXECUTE pv_upd(2, 'a');
+EXECUTE pv_del(3);
+
+query IT
+EXECUTE pv_sel(2);
+----
+2	a
+
+statement ok
+PREPARE pv_bool AS SELECT NOT($1), 10 + $2, 4 IN (2, 3, $3);
+
+query BIB
+EXECUTE pv_bool(1, 2, 4);
+----
+false	12	true
+
+statement ok
+CREATE TABLE tt_persist(i INTEGER);
+CREATE TABLE tt_audit(msg VARCHAR);
+CREATE TEMPORARY TABLE tt_tmp(i INTEGER);
+CREATE TEMPORARY TABLE tt_tmp_audit(msg VARCHAR);
+
+statement error
+CREATE TEMPORARY TRIGGER tt_bad AFTER INSERT ON tt_persist FOR EACH STATEMENT INSERT INTO tt_audit VALUES ('x');
+
+statement error
+CREATE TEMP TRIGGER tt_bad AFTER INSERT ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('x');
+
+query I
+SELECT COUNT(*) FROM duckdb_triggers WHERE trigger_name = 'tt_bad';
+----
+0
+
+statement ok
+CREATE TRIGGER tt_trg AFTER INSERT ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('fired');
+CREATE TRIGGER tt_upd AFTER UPDATE OF i ON tt_tmp FOR EACH STATEMENT INSERT INTO tt_tmp_audit VALUES ('updated');
+CREATE TRIGGER tt_p AFTER INSERT ON tt_persist FOR EACH STATEMENT INSERT INTO tt_audit VALUES ('persistent');
+
+query TTB
+SELECT database_name, trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_trg';
+----
+temp	tt_trg	true
+
+query TB
+SELECT trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_p';
+----
+tt_p	false
+
+statement ok
+ALTER TABLE tt_tmp RENAME COLUMN i TO j;
+INSERT INTO tt_tmp VALUES (1);
+UPDATE tt_tmp SET j = 2;
+INSERT INTO tt_persist VALUES (1);
+
+query T rowsort
+SELECT msg FROM tt_tmp_audit;
+----
+fired
+updated
+
+query T
+SELECT msg FROM tt_audit;
+----
+persistent
+
+query TTB
+SELECT database_name, trigger_name, temporary FROM duckdb_triggers WHERE trigger_name = 'tt_upd';
+----
+temp	tt_upd	true
+
+restart
+
+query TB
+SELECT trigger_name, temporary FROM duckdb_triggers WHERE trigger_name LIKE 'tt_%';
+----
+tt_p	false
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+PRAGMA verify_parallelism;
+PRAGMA threads = 2;
+
+statement ok
+CREATE TABLE prg_t(i INTEGER, j INTEGER);
+CREATE TABLE prg_log(id INTEGER, note VARCHAR);
+CREATE TRIGGER prg_tr AFTER UPDATE OF j ON prg_t FOR EACH STATEMENT INSERT INTO prg_log VALUES (1, 'stmt');
+CREATE TRIGGER prg_row AFTER INSERT ON prg_t FOR EACH ROW WHEN (NEW.i > 0) INSERT INTO prg_log VALUES (NEW.i, 'row');
+
+query TTTT
+SELECT trigger_name, for_each, columns, temporary FROM duckdb_triggers WHERE trigger_name LIKE 'prg_%' ORDER BY trigger_name;
+----
+prg_row	ROW	[]	false
+prg_tr	STATEMENT	[j]	false
+
+statement ok
+INSERT INTO prg_t VALUES (5, 1);
+UPDATE prg_t SET j = 2;
+INSERT INTO prg_t VALUES (6, 1);
+UPDATE prg_t SET i = 9;
+
+query IT
+SELECT id, note FROM prg_log ORDER BY id;
+----
+1	stmt
+5	row
+6	row
+
+statement ok
+CREATE TABLE trv_t(id INTEGER, j INTEGER);
+CREATE TABLE trv_log(id INTEGER, name VARCHAR);
+CREATE SEQUENCE trv_seq START 1;
+CREATE TRIGGER trv_b AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log VALUES (nextval('trv_seq'), 'b');
+CREATE TRIGGER trv_a AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log VALUES (nextval('trv_seq'), 'a');
+
+statement ok
+INSERT INTO trv_t VALUES (1, 1);
+
+query IT
+SELECT id, name FROM trv_log ORDER BY id;
+----
+1	a
+2	b
+
+statement error
+CREATE TRIGGER trv_bad AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_missing VALUES (1);
+
+statement error
+CREATE TRIGGER trv_alias AFTER INSERT ON trv_t FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM nope;
+
+statement error
+CREATE TRIGGER trv_old_ins AFTER INSERT ON trv_t REFERENCING OLD TABLE AS o FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM o;
+
+statement error
+CREATE TRIGGER trv_new_del AFTER DELETE ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n;
+
+statement error
+CREATE TRIGGER trv_before BEFORE INSERT ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n;
+
+statement error
+CREATE TRIGGER trv_upof AFTER UPDATE OF j ON trv_t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO trv_log SELECT id, 'x' FROM n;
+
+statement error
+CREATE TRIGGER trv_dup AFTER UPDATE ON trv_t REFERENCING OLD TABLE AS x OLD TABLE AS y FOR EACH STATEMENT INSERT INTO trv_log VALUES (1, 'x');
+
+statement error
+CREATE TRIGGER trv_same AFTER UPDATE ON trv_t REFERENCING OLD TABLE AS x NEW TABLE AS x FOR EACH STATEMENT INSERT INTO trv_log VALUES (1, 'x');
+
+statement ok
+CREATE TABLE trv_rlog(id INTEGER);
+CREATE TRIGGER trv_res AFTER INSERT ON trv_t REFERENCING NEW TABLE AS __duckdb_trigger_base FOR EACH STATEMENT INSERT INTO trv_rlog SELECT id FROM __duckdb_trigger_base;
+INSERT INTO trv_t VALUES (77, 5);
+
+query I
+SELECT id FROM trv_rlog;
+----
+77
+
+statement ok
+CREATE TABLE onc_tbl(i INT PRIMARY KEY, j INT UNIQUE, k INT);
+INSERT INTO onc_tbl VALUES (1, 10, 1), (2, 20, 1), (3, 30, 2);
+
+query III
+SELECT i, j, k FROM onc_tbl ORDER BY i;
+----
+1	10	1
+2	20	1
+3	30	2
+
+statement ok
+INSERT INTO onc_tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET i = i + 1;
+
+query III
+SELECT i, j, k FROM onc_tbl ORDER BY i;
+----
+1	10	1
+2	20	1
+4	30	2
+
+statement ok
+INSERT INTO onc_tbl VALUES (4, 30, 2) ON CONFLICT (i) DO UPDATE SET i = i - 1;
+INSERT INTO onc_tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = k + excluded.k;
+
+query III
+SELECT i, j, k FROM onc_tbl ORDER BY i;
+----
+1	10	1
+2	20	1
+3	30	3
+
+statement error
+INSERT INTO onc_tbl VALUES (3, 5, 1) ON CONFLICT (k) DO UPDATE SET k = excluded.k;
+
+query I
+INSERT INTO onc_tbl VALUES (4, 2, 3), (3, 5, 10) ON CONFLICT (i) DO NOTHING;
+----
+1
+
+statement ok
+INSERT INTO onc_tbl VALUES (3, 3, 10), (3, 3, 10) ON CONFLICT (i) DO UPDATE SET k = excluded.k;
+
+query I
+INSERT INTO onc_tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = 1 WHERE k < 5;
+----
+0
+
+query I
+INSERT INTO onc_tbl VALUES (3, 5, 1) ON CONFLICT (i) DO UPDATE SET k = 1 WHERE k >= 5;
+----
+1
+
+query III
+SELECT i, j, k FROM onc_tbl ORDER BY i;
+----
+1	10	1
+2	20	1
+3	30	1
+4	2	3
+
+statement error
+INSERT INTO onc_tbl VALUES (5, 1, 0), (3, 5, 20) ON CONFLICT DO UPDATE SET k = excluded.k;
+
+query I
+INSERT INTO onc_tbl VALUES (5, 1, 0), (3, 5, 20) ON CONFLICT DO NOTHING;
+----
+1
+
+query III
+SELECT i, j, k FROM onc_tbl ORDER BY i;
+----
+1	10	1
+2	20	1
+3	30	1
+4	2	3
+5	1	0
+
+statement ok
+CREATE TABLE onc_single(i INTEGER PRIMARY KEY, j INTEGER, k VARCHAR);
+INSERT INTO onc_single VALUES (5, 1, 'hello'), (1, 10, 'test');
+INSERT INTO onc_single VALUES (1, 5, 'bye'), (3, 10, 'quack') ON CONFLICT DO UPDATE SET j = excluded.j, k = concat(k, excluded.k);
+
+query III
+SELECT i, j, k FROM onc_single ORDER BY i;
+----
+1	5	testbye
+3	10	quack
+5	1	hello
+
+query I
+INSERT INTO onc_single VALUES (3, 99, 'z') ON CONFLICT DO UPDATE SET j = 42 WHERE excluded.j = 99;
+----
+1
+
+query II
+SELECT j, k FROM onc_single WHERE i = 3;
+----
+42	quack
+
+statement ok
+CREATE TABLE onc_comp(a INT, b INT, c INT, PRIMARY KEY (a, b));
+INSERT INTO onc_comp VALUES (1, 2, 3), (1, 4, 5);
+
+statement error
+INSERT INTO onc_comp VALUES (1, 4, 7), (1, 8, 4) ON CONFLICT (a) DO UPDATE SET c = 5;
+
+statement ok
+INSERT INTO onc_comp VALUES (1, 4, 7), (1, 8, 4) ON CONFLICT (a, b) DO UPDATE SET c = excluded.c;
+
+query III
+SELECT a, b, c FROM onc_comp ORDER BY a, b;
+----
+1	2	3
+1	4	7
+1	8	4
+
+statement ok
+CREATE TABLE onc_users(id BIGINT PRIMARY KEY, username TEXT UNIQUE, email TEXT);
+
+query ITT
+INSERT INTO onc_users (id, username, email) VALUES (1, 'john_doe', 'john@example.com') ON CONFLICT (username) DO NOTHING RETURNING *;
+----
+1	john_doe	john@example.com
+
+query ITT
+INSERT INTO onc_users (id, username, email) VALUES (1, 'john_doe', 'john_new@example.com') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'john_new@example.com' RETURNING *;
+----
+
+query ITT
+INSERT INTO onc_users (id, username, email) VALUES (1, 'john_doe', 'john_new@example.com'), (2, 'other', 'other@example.com') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'john_new@example.com' RETURNING *;
+----
+2	other	other@example.com
+
+query ITT
+INSERT INTO onc_users VALUES (3, 'inner', 'test'), (3, 'inner', 'test') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'test' RETURNING *;
+----
+3	inner	test
+
+query ITT
+INSERT INTO onc_users VALUES (3, 'unused', 'updated'), (3, 'unused', 'updated') ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email WHERE EXCLUDED.email != 'test' RETURNING *;
+----
+3	inner	updated
+
+statement ok
+CREATE TABLE onc_dflt(a INT PRIMARY KEY DEFAULT 7, b INT DEFAULT 9);
+INSERT INTO onc_dflt VALUES (1, 1);
+INSERT INTO onc_dflt(b) VALUES (2) ON CONFLICT (a) DO UPDATE SET b = DEFAULT;
+
+query II
+SELECT a, b FROM onc_dflt ORDER BY a;
+----
+1	1
+7	2
+
+statement ok
+CREATE TABLE onc_tr(id INTEGER PRIMARY KEY, val INTEGER);
+CREATE TABLE onc_tr_log(msg VARCHAR);
+CREATE TRIGGER onc_tr_ins AFTER INSERT ON onc_tr FOR EACH STATEMENT INSERT INTO onc_tr_log VALUES ('fired');
+INSERT INTO onc_tr VALUES (1, 10);
+INSERT INTO onc_tr VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET val = excluded.val;
+INSERT INTO onc_tr VALUES (1, 30) ON CONFLICT (id) DO NOTHING;
+
+query II
+SELECT id, val FROM onc_tr;
+----
+1	20
+
+query I
+SELECT COUNT(*) FROM onc_tr_log;
+----
+3
+
+statement ok
+CREATE TABLE onc_row(id INTEGER PRIMARY KEY);
+CREATE TABLE onc_row_log(x INTEGER);
+CREATE TRIGGER onc_row_trg AFTER INSERT ON onc_row FOR EACH ROW INSERT INTO onc_row_log VALUES (NEW.id);
+
+statement error
+INSERT INTO onc_row VALUES (1) ON CONFLICT DO NOTHING;
+
+statement ok
+CREATE TABLE onc_ref(id INTEGER PRIMARY KEY, v INTEGER);
+CREATE TABLE onc_ref_log(id INTEGER);
+CREATE TRIGGER onc_ref_trg AFTER INSERT ON onc_ref REFERENCING NEW TABLE AS ins FOR EACH STATEMENT INSERT INTO onc_ref_log SELECT id FROM ins;
+INSERT INTO onc_ref VALUES (1, 10);
+
+statement error
+INSERT INTO onc_ref VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+
+query I
+INSERT INTO onc_ref VALUES (1, 30), (2, 40) ON CONFLICT DO NOTHING;
+----
+1
+
+query I
+SELECT id FROM onc_ref_log ORDER BY id;
+----
+1
+2
+
+statement ok
+CREATE TABLE onc_sel(i INT PRIMARY KEY, v INT);
+INSERT INTO onc_sel SELECT 1, 10 UNION ALL SELECT 2, 20;
+INSERT INTO onc_sel SELECT 2, 25 UNION ALL SELECT 3, 30 ON CONFLICT (i) DO UPDATE SET v = excluded.v;
+
+query II
+SELECT i, v FROM onc_sel ORDER BY i;
+----
+1	10
+2	25
+3	30
+
+statement ok
+PREPARE onc_prep AS INSERT INTO onc_sel SELECT $1, $2 ON CONFLICT (i) DO UPDATE SET v = excluded.v RETURNING i, v;
+EXECUTE onc_prep(2, 99);
+
+query II
+SELECT i, v FROM onc_sel WHERE i = 2;
+----
+2	99
+
+statement ok
+CREATE TABLE onc_alias(i INTEGER, j INTEGER UNIQUE);
+INSERT INTO onc_alias VALUES (5, 3), (6, 7);
+INSERT INTO onc_alias AS test VALUES (3, 5), (8, 3), (2, 6) ON CONFLICT (j) DO UPDATE SET i = excluded.i * 2 WHERE i <= excluded.i;
+
+query II
+SELECT i, j FROM onc_alias ORDER BY i, j;
+----
+2	6
+3	5
+6	7
+16	3
+
+statement ok
+INSERT INTO onc_alias AS test VALUES (2, 3) ON CONFLICT DO UPDATE SET i = test.i;
+INSERT INTO onc_alias AS test VALUES (2, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.j WHERE test.i < 5;
+INSERT INTO onc_alias AS test VALUES (2, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.j WHERE test.i >= 5;
+
+query II
+SELECT i, j FROM onc_alias WHERE j = 3;
+----
+3	3
+
+statement error
+INSERT INTO onc_alias AS excluded VALUES (8, 3) ON CONFLICT (j) DO UPDATE SET i = excluded.i;
+
+statement ok
+CREATE TABLE onc_sh(a INTEGER, b INTEGER UNIQUE);
+INSERT INTO onc_sh VALUES (1, 2), (2, 1);
+INSERT INTO onc_sh VALUES (1, 2) ON CONFLICT DO UPDATE SET a = excluded.a;
+INSERT OR IGNORE INTO onc_sh VALUES (1, 2), (2, 1);
+INSERT OR REPLACE INTO onc_sh VALUES (5, 2), (10, 1);
+
+query II
+SELECT a, b FROM onc_sh ORDER BY a;
+----
+5	2
+10	1
+
+statement error
+INSERT OR REPLACE INTO onc_sh VALUES (4, 3) ON CONFLICT DO NOTHING;
+
+statement ok
+CREATE TABLE onc_mc(id INTEGER PRIMARY KEY, uniq INTEGER UNIQUE);
+
+query I
+INSERT OR IGNORE INTO onc_mc VALUES (1, 1), (2, 1);
+----
+1
+
+query I
+SELECT uniq FROM onc_mc;
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE onc_mc2(a INTEGER UNIQUE, b INTEGER UNIQUE);
+
+statement error
+INSERT OR REPLACE INTO onc_mc2 VALUES (1, 2);
+
+statement ok
+PREPARE pm1 AS SELECT $1::INT, $1::BIGINT;
+PREPARE pm2 AS SELECT $1::VARCHAR, $1::DATE;
+PREPARE pm3 AS SELECT CONCAT($1::TINYINT, $1);
+
+query II
+EXECUTE pm1(42);
+----
+42	42
+
+query II
+EXECUTE pm2('1992-01-01');
+----
+1992-01-01	1992-01-01
+
+query I
+EXECUTE pm3(42);
+----
+4242
+
+statement ok
+PREPARE pm4 AS SELECT * FROM (VALUES ('body')) t(field) WHERE CASE WHEN $1 IS NULL THEN 1 ELSE field IN (SELECT * FROM (SELECT UNNEST(string_split($1, ','))) AS fsq) END;
+
+query T
+EXECUTE pm4('body');
+----
+body
+
+query BB
+SELECT CASE WHEN TRUE THEN 1 ELSE FALSE END, CASE WHEN FALSE THEN 1 ELSE FALSE END;
+----
+true	false
+
+statement ok
+PREPARE pi1 AS SELECT ? = 2.0;
+PREPARE pi2 AS SELECT 2.0 IN (1.0, 1.5, ?);
+PREPARE pi3 AS SELECT ? IN (1.0, 1.5, 2.0);
+
+query B
+EXECUTE pi1(2.0);
+----
+true
+
+query B
+EXECUTE pi2(2.0);
+----
+true
+
+query B
+EXECUTE pi2(2.5);
+----
+false
+
+query B
+EXECUTE pi3(2.0);
+----
+true
+
+query B
+EXECUTE pi3(2.5);
+----
+false
+
+statement ok
+PREPARE pu1 AS SELECT COALESCE(COALESCE(NULL, $1) / 42::BIGINT, 0.5);
+PREPARE pu2 AS SELECT COALESCE(CASE WHEN FALSE THEN $1 ELSE NULL END / 42::BIGINT, 0.5);
+PREPARE pu3 AS SELECT SUM($1) OVER ();
+PREPARE pu4 AS SELECT UNNEST($1) UNION ALL SELECT * FROM range(1) WHERE $1::INT[] = [1];
+PREPARE pu5 AS SELECT - ?;
+
+query R
+EXECUTE pu1(42);
+----
+1.0
+
+query R
+EXECUTE pu2(42);
+----
+0.5
+
+query I
+EXECUTE pu3(2);
+----
+2
+
+query R
+EXECUTE pu3(0.5);
+----
+0.5
+
+query I
+EXECUTE pu4([1]);
+----
+1
+0
+
+query I
+EXECUTE pu5(5);
+----
+-5
+
+statement error
+PREPARE pu6 AS SELECT * FROM missing_table;
+
+statement ok
+CREATE TABLE onc_gm(number INTEGER PRIMARY KEY, str VARCHAR);
+INSERT INTO onc_gm VALUES (1, 'd'), (3, 'nope'), (2, 'n');
+INSERT INTO onc_gm VALUES (1, 'c'), (6, 'yep'), (3, 'abc'), (4, 'abc'), (7, 'tes'), (2, 'b'), (1, 'c'), (5, 'abc'), (7, 'tes'), (2, 'b') ON CONFLICT (number) DO UPDATE SET str = excluded.str || 'e';
+
+query IT
+SELECT number, str FROM onc_gm ORDER BY number;
+----
+1	ce
+2	be
+3	abce
+4	abc
+5	abc
+6	yep
+7	tes
+
+statement ok
+CREATE TABLE onc_short(a SHORT PRIMARY KEY, b SHORT);
+BEGIN TRANSACTION;
+INSERT INTO onc_short (SELECT 5::SHORT, 4::SHORT);
+COMMIT;
+
+query II
+SELECT a, b FROM onc_short;
+----
+5	4
+
+statement ok
+CREATE TABLE onc_pq(a INTEGER PRIMARY KEY, b INTEGER);
+INSERT INTO onc_pq (SELECT 1, 10);
+INSERT INTO onc_pq (SELECT 1, 20) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+
+query II
+SELECT a, b FROM onc_pq;
+----
+1	20
+
+statement ok
+CREATE TABLE ibn_i(i INTEGER, j INTEGER);
+INSERT INTO ibn_i BY NAME SELECT 42 AS j;
+INSERT INTO ibn_i BY NAME SELECT 84 AS i;
+INSERT INTO ibn_i BY NAME SELECT 99 AS j, 9 AS i;
+INSERT INTO ibn_i BY POSITION SELECT 1 AS j, 10 AS i;
+
+query II
+SELECT i, j FROM ibn_i ORDER BY i NULLS LAST, j;
+----
+1	10
+9	99
+84	NULL
+NULL	42
+
+statement error
+INSERT INTO ibn_i BY NAME SELECT 1 AS xxx;
+
+statement error
+INSERT INTO ibn_i BY NAME SELECT 1 AS i, 2 AS i;
+
+statement error
+INSERT INTO ibn_i BY NAME VALUES (42, 84);
+
+statement error
+INSERT INTO ibn_i BY NAME (i) SELECT 1 AS j;
+
+statement ok
+CREATE TABLE "ibn Quoted"("First Col" INT, "Second Col" INT);
+INSERT INTO "ibn Quoted" BY NAME SELECT 1 AS "Second Col";
+
+query II
+SELECT "First Col", "Second Col" FROM "ibn Quoted";
+----
+NULL	1
+
+statement ok
+CREATE TABLE ibn_gen(price INTEGER, total_price AS (price * 2));
+
+statement error
+INSERT INTO ibn_gen BY NAME SELECT 1 AS total_price;
+
+statement ok
+CREATE TABLE ibn_t2(a INTEGER, b INTEGER PRIMARY KEY);
+INSERT INTO ibn_t2 BY NAME (SELECT 22 AS b);
+INSERT OR REPLACE INTO ibn_t2 BY NAME (SELECT 22 AS b);
+INSERT OR REPLACE INTO ibn_t2 BY NAME (SELECT 22 AS b, 1 AS a);
+
+query II
+SELECT a, b FROM ibn_t2;
+----
+1	22
+
+statement ok
+CREATE TABLE ibn_dm(a INTEGER DEFAULT 5, b INTEGER DEFAULT 8, c INTEGER DEFAULT 9);
+INSERT INTO ibn_dm BY NAME SELECT 2 AS b;
+
+query III
+SELECT a, b, c FROM ibn_dm;
+----
+5	2	9
+
+statement ok
+CREATE TABLE prep_dml(id INTEGER);
+PREPARE prep_del AS DELETE FROM prep_dml WHERE id = ?;
+
+query I
+EXECUTE prep_del(NULL);
+----
+0
+
+statement ok
+PREPARE prep_bool AS SELECT ?::INTEGER IN (?::INTEGER, ?::INTEGER, ?::INTEGER);
+
+query I
+EXECUTE prep_bool(1, 2, 3, 1);
+----
+1
+
+statement ok
+PREPARE prep_la AS SELECT list_aggregate(?, 'min');
+PREPARE prep_as AS SELECT array_slice(?, 1, 2);
+PREPARE prep_fl AS SELECT flatten(?);
+PREPARE prep_le AS SELECT list_extract(?, 2);
+
+query I
+EXECUTE prep_la([1, 2, 3]);
+----
+1
+
+query T
+EXECUTE prep_la(['hello', 'world']);
+----
+hello
+
+query I
+EXECUTE prep_la(NULL::INT[]);
+----
+NULL
+
+query I
+EXECUTE prep_as([1, 2, 3]);
+----
+[1, 2]
+
+query T
+EXECUTE prep_as('123');
+----
+12
+
+query I
+EXECUTE prep_fl([[1, 2, 3], [4, 5]]);
+----
+[1, 2, 3, 4, 5]
+
+query I
+EXECUTE prep_le([10, 20, 30]);
+----
+20
+
+statement ok
+PREPARE prep_sel AS SELECT to_years($1), CAST(list_value($1) AS BIGINT[]);
+EXECUTE prep_sel(1);
+
+query I
+SELECT CAST(list_value(1) AS BIGINT[]);
+----
+[1]
+
+statement ok
+CREATE TABLE par_src(i INTEGER);
+INSERT INTO par_src VALUES (1), (2), (3);
+COPY par_src TO '/parity_copy.csv';
+CREATE TABLE par_dst(i INTEGER);
+CREATE TABLE par_log(i INTEGER);
+CREATE TRIGGER par_tr AFTER INSERT ON par_dst REFERENCING NEW TABLE AS nr FOR EACH STATEMENT INSERT INTO par_log SELECT i FROM nr;
+COPY par_dst FROM '/parity_copy.csv';
+
+query I
+SELECT i FROM par_log ORDER BY i;
+----
+1
+2
+3
+
+query T
+SUMMARIZE SELECT i FROM par_src WHERE i = 1;
+----
+i
+
+statement ok
+PREPARE par_desc AS DESCRIBE SELECT i FROM par_src WHERE i = $1;
+EXECUTE par_desc(1);
+
+query I
+SELECT range(3);
+----
+[0, 1, 2]
+
+query I
+SELECT range(1, 6, 2);
+----
+[1, 3, 5]
+
+query I
+SELECT -(-9223372036854775808);
+----
+9223372036854775808
+
+statement ok
+CREATE TABLE par_tup(u VARCHAR, e VARCHAR);
+INSERT INTO par_tup VALUES ('a', 'b'), ('c', 'd'), ('e', 'f');
+
+query I
+SELECT COUNT(*) FROM par_tup WHERE (u, e) IN (('a', 'b'), ('e', 'f'));
+----
+2
+
+statement ok
+CREATE TABLE par_strs(i INTEGER);
+INSERT INTO par_strs OVERRIDING SYSTEM VALUE VALUES (1);
+INSERT INTO par_strs (i) OVERRIDING USER VALUE SELECT 2;
+CREATE TYPE par_int AS INTEGER;
+CREATE SCHEMA par_typ_s;
+CREATE TYPE par_typ_s.JSON AS INTEGER;
+
+query I
+SELECT COUNT(*) FROM par_strs;
+----
+2
+
+statement error
+INSERT INTO par_strs OVERRIDING VALUE SELECT 3;
+
+statement error
+INSERT INTO par_strs OVERRIDING SYSTEM VALUE DEFAULT VALUES;
+
+query I
+SELECT [NULL, 5];
+----
+[NULL, 5]
+
+statement ok
+CREATE TABLE par_loop(i INTEGER);
+INSERT INTO par_loop VALUES (1);
+
+loop n 0 3
+
+statement ok
+INSERT INTO par_loop SELECT 0 FROM range(2);
+
+endloop
+
+query I
+SELECT COUNT(*) FROM par_loop;
+----
+7
+
+query I
+SELECT 1.500000;
+----
+1.5
+
+halt

@@ -1,0 +1,95 @@
+namespace duckblood.timezone_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "AT TIME ZONE embedded IANA rules and DST transitions" {
+    let s = duckblood.executor.Session.new()
+    let us = q(mut s, "SELECT TIMESTAMP '2024-03-10 01:30:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-03-10 03:30:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/Phoenix'")?
+    assert row_str(us, 0) == "2024-03-10 06:30:00+00|2024-03-10 07:30:00+00|2024-07-01 16:00:00+00|2024-01-15 19:00:00+00"
+    let back = q(mut s, "SELECT TIMESTAMPTZ '2024-07-01 16:00:00+00' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-01-01 16:00:00+00' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-11-03 05:30:00+00' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-11-03 06:30:00+00' AT TIME ZONE 'America/New_York'")?
+    assert row_str(back, 0) == "2024-07-01 12:00:00|2024-01-01 11:00:00|2024-11-03 01:30:00|2024-11-03 01:30:00"
+    let eu = q(mut s, "SELECT TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'Europe/London', TIMESTAMP '2024-03-31 01:30:00' AT TIME ZONE 'Europe/Berlin', TIMESTAMP '2024-03-31 03:30:00' AT TIME ZONE 'Europe/Berlin', TIMESTAMPTZ '2024-01-01 12:00:00+00' AT TIME ZONE 'Europe/London'")?
+    assert row_str(eu, 0) == "2024-07-01 11:00:00+00|2024-03-31 00:30:00+00|2024-03-31 01:30:00+00|2024-01-01 12:00:00"
+    let au = q(mut s, "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Australia/Sydney', TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'Australia/Sydney', TIMESTAMPTZ '2024-01-15 01:00:00+00' AT TIME ZONE 'Australia/Sydney'")?
+    assert row_str(au, 0) == "2024-01-15 01:00:00+00|2024-07-15 02:00:00+00|2024-01-15 12:00:00"
+    let fixed = q(mut s, "SELECT timezone('Asia/Kolkata', TIMESTAMP '2024-07-01 12:00:00'), TIMESTAMPTZ '2024-07-01 06:30:00+00' AT TIME ZONE 'Asia/Kolkata', TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'Pacific/Honolulu', TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'Asia/Kathmandu'")?
+    assert row_str(fixed, 0) == "2024-07-01 06:30:00+00|2024-07-01 12:00:00|2024-07-01 02:00:00|2024-07-01 06:15:00+00"
+    let misc = q(mut s, "SELECT DATE '2024-07-01' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'Europe/Berlin' AT TIME ZONE 'Europe/Berlin', CAST(NULL AS TIMESTAMP) AT TIME ZONE 'UTC', TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE CAST(NULL AS VARCHAR)")?
+    assert row_str(misc, 0) == "2024-07-01 04:00:00+00|2024-07-01 12:00:00|NULL|NULL"
+    let _ = exec_script(mut s, "CREATE TABLE z(ts TIMESTAMP, zn VARCHAR); INSERT INTO z VALUES (TIMESTAMP '2024-07-01 12:00:00','America/New_York'), (TIMESTAMP '2024-07-01 12:00:00','Asia/Tokyo');")?
+    let dyn = q(mut s, "SELECT ts AT TIME ZONE zn FROM z ORDER BY ts, zn")?
+    assert dyn.rows() == 2 && row_str(dyn, 0) == "2024-07-01 16:00:00+00" && row_str(dyn, 1) == "2024-07-01 03:00:00+00"
+    let named = q(mut s, "SELECT TIMESTAMPTZ '2024-07-01 12:00:00 America/New_York', TIMESTAMPTZ '2021-05-25 04:55:03.382494 EST'")?
+    assert row_str(named, 0) == "2024-07-01 16:00:00+00|2021-05-25 09:55:03.382494+00"
+}
+
+test "SET TimeZone validation session casts and date_diff" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "SET TimeZone = 'pacific/honolulu';")?
+    assert s.db.time_zone == "Pacific/Honolulu"
+    assert row_str(q(mut s, "SELECT current_setting('TimeZone')")?, 0) == "Pacific/Honolulu"
+    let _ = exec_script(mut s, "SET TimeZone = 'america/los_angeles';")?
+    assert s.db.time_zone == "America/Los_Angeles"
+    let casts = q(mut s, "SELECT CAST(TIMESTAMP '2024-07-01 12:00:00' AS TIMESTAMPTZ), CAST(TIMESTAMP '2024-01-15 12:00:00' AS TIMESTAMPTZ), CAST(TIMESTAMPTZ '2024-07-01 19:00:00+00' AS TIMESTAMP), CAST(TIMESTAMPTZ '2024-07-01 19:00:00+00' AS VARCHAR)")?
+    assert row_str(casts, 0) == "2024-07-01 19:00:00+00|2024-01-15 20:00:00+00|2024-07-01 12:00:00|2024-07-01 12:00:00-07"
+    let _ = exec_script(mut s, "SET TimeZone = 'America/Phoenix';")?
+    let diff = q(mut s, "SELECT DATE_DIFF('HOUR', TIMESTAMP '2010-07-07 10:20:00' AT TIME ZONE 'Asia/Bangkok', TIMESTAMP '2010-07-07 10:20:00+00')")?
+    assert row_str(diff, 0) == "14"
+    assert expect_error(mut s, "SET TimeZone = 'Europe/Duck'")
+    assert expect_error(mut s, "SET TimeZone = NULL")
+    assert s.db.time_zone == "America/Phoenix"
+    let _ = exec_script(mut s, "RESET TimeZone;")?
+    assert s.db.time_zone == "UTC"
+    assert row_str(q(mut s, "SELECT current_setting('TimeZone')")?, 0) == "UTC"
+    let s2 = duckblood.executor.Session.new()
+    assert s2.db.time_zone == "UTC"
+    let _ = exec_script(mut s2, "SET TimeZone = 'Asia/Tokyo';")?
+    assert s.db.time_zone == "UTC" && s2.db.time_zone == "Asia/Tokyo"
+}
+
+test "timezone validation errors" {
+    let s = duckblood.executor.Session.new()
+    assert expect_error(mut s, "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'Europe/Duck'")
+    assert expect_error(mut s, "SELECT TIMESTAMPTZ '2024-01-01 00:00:00+00' AT TIME ZONE 'Europe/Duck'")
+    assert expect_error(mut s, "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 7")
+    assert expect_error(mut s, "SELECT 42 AT TIME ZONE 'UTC'")
+    assert expect_error(mut s, "SELECT timezone('Europe/Duck', TIMESTAMP '2024-01-01 00:00:00')")
+    assert expect_error(mut s, "SELECT TIMESTAMPTZ '2024-01-01 00:00:00 Europe/Duck'")
+}

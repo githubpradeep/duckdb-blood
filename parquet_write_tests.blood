@@ -1,0 +1,161 @@
+namespace duckblood.parquet_write_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "SQL COPY exposes Parquet row groups and Snappy compression options" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR, score DOUBLE); INSERT INTO t VALUES (0, 'alpha', 0.0), (1, 'beta', NULL), (2, 'gamma-2', 1.0), (3, 'delta-3', 1.5), (4, 'epsilon-4', 2.0), (5, NULL, 2.5), (6, 'zeta-6', 3.0), (7, 'eta-7', 3.5), (8, 'theta-8', 4.0), (9, 'iota-9', NULL);")?
+    let _ = exec_script(mut s, "COPY t TO '/multi.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 3);")?
+    let multi = s.db.output_bytes("/multi.parquet") ?? []
+    let meta = parquet.read_metadata_slice(multi.view_of())?
+    assert meta.num_rows == 10
+    assert meta.row_groups.len() == 4
+    assert meta.row_groups[0].num_rows == 3 && meta.row_groups[1].num_rows == 3
+    assert meta.row_groups[2].num_rows == 3 && meta.row_groups[3].num_rows == 1
+    for rg_i in 0..meta.row_groups.len() {
+        for ci in 0..3 {
+            match meta.row_groups[rg_i].columns[ci].meta_data {
+                .Some(cm) => assert cm.codec == .Snappy,
+                .None => assert false,
+            }
+        }
+    }
+    let back = q(mut s, "SELECT id, name, score FROM read_parquet('/multi.parquet') ORDER BY id")?
+    assert back.rows() == 10
+    assert row_str(back, 0) == "0|alpha|0.0"
+    assert row_str(back, 1) == "1|beta|NULL"
+    assert row_str(back, 5) == "5|NULL|2.5"
+    assert row_str(back, 9) == "9|iota-9|NULL"
+    let agg = q(mut s, "SELECT COUNT(*), SUM(id), MIN(name), MAX(score) FROM read_parquet('/multi.parquet')")?
+    assert row_str(agg, 0) == "10|45|alpha|4.0"
+    // Writer column statistics prune non-matching row groups in SQL scans.
+    let plan9 = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_parquet('/multi.parquet') WHERE id = 9")?[0])?.message
+    assert plan9.contains("INLINE TABLE [1 rows]")
+    let plan7 = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_parquet('/multi.parquet') WHERE id = 7")?[0])?.message
+    assert plan7.contains("INLINE TABLE [3 rows]")
+    let plan_gt8 = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_parquet('/multi.parquet') WHERE id > 8")?[0])?.message
+    assert plan_gt8.contains("INLINE TABLE [1 rows]")
+    // Explicit uncompressed multi-row-group output.
+    let _ = exec_script(mut s, "COPY t TO '/uncompressed.parquet' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 4);")?
+    let uncomp = s.db.output_bytes("/uncompressed.parquet") ?? []
+    let umeta = parquet.read_metadata_slice(uncomp.view_of())?
+    assert umeta.row_groups.len() == 3
+    assert umeta.row_groups[0].num_rows == 4 && umeta.row_groups[2].num_rows == 2
+    match umeta.row_groups[0].columns[0].meta_data {
+        .Some(cm) => {
+            assert cm.codec == .Uncompressed
+            assert cm.total_compressed_size == cm.total_uncompressed_size
+        },
+        .None => assert false,
+    }
+    let uback = q(mut s, "SELECT COUNT(*), SUM(id), COUNT(score) FROM read_parquet('/uncompressed.parquet')")?
+    assert row_str(uback, 0) == "10|45|8"
+    // Default Parquet COPY uses Snappy and the default row-group size.
+    let _ = exec_script(mut s, "COPY t TO '/default.parquet' (FORMAT PARQUET);")?
+    let def = s.db.output_bytes("/default.parquet") ?? []
+    let dmeta = parquet.read_metadata_slice(def.view_of())?
+    assert dmeta.row_groups.len() == 1
+    match dmeta.row_groups[0].columns[0].meta_data {
+        .Some(cm) => assert cm.codec == .Snappy,
+        .None => assert false,
+    }
+    let dback = q(mut s, "SELECT id FROM read_parquet('/default.parquet') WHERE id >= 8 ORDER BY id")?
+    assert dback.rows() == 2 && row_str(dback, 0) == "8" && row_str(dback, 1) == "9"
+    // COPY option validation.
+    assert expect_error(mut s, "COPY t TO '/bad.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 0)")
+    assert expect_error(mut s, "COPY t TO '/bad.parquet' (FORMAT PARQUET, COMPRESSION GZIP)")
+    assert expect_error(mut s, "COPY t TO '/bad.csv' (FORMAT CSV, COMPRESSION SNAPPY)")
+    // Globbed multi-row-group files compose with SQL.
+    let _ = exec_script(mut s, "COPY (SELECT id + 10 AS id, name FROM t WHERE id < 3) TO '/parts/a.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 1); COPY (SELECT id + 20 AS id, name FROM t WHERE id < 2) TO '/parts/b.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 1);")?
+    let glob = q(mut s, "SELECT COUNT(*), SUM(id) FROM read_parquet('/parts/*.parquet')")?
+    assert row_str(glob, 0) == "5|74"
+}
+
+test "SQL COPY writes Bloom filters and prunes absent in-range values" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE b (id BIGINT, tag VARCHAR); INSERT INTO b VALUES (0, 'tag-0'), (2, 'tag-2'), (4, 'tag-4'), (6, 'tag-6'), (8, 'tag-8'), (10, 'tag-10'), (12, 'tag-12'), (14, 'tag-14');")?
+    let _ = exec_script(mut s, "COPY b TO '/bloom_on.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 4, WRITE_BLOOM_FILTER TRUE);")?
+    let on_bytes = s.db.output_bytes("/bloom_on.parquet") ?? []
+    let meta = parquet.read_metadata_slice(on_bytes.view_of())?
+    assert meta.row_groups.len() == 2
+    for rg_i in 0..meta.row_groups.len() {
+        for ci in 0..2 {
+            match meta.row_groups[rg_i].columns[ci].meta_data {
+                .Some(cm) => {
+                    assert cm.bloom_filter_offset is .Some(_)
+                    assert cm.bloom_filter_length is .Some(_)
+                    assert parquet.try_read_bloom_filter(on_bytes.view_of(), meta, rg_i, ci) is .Some(_)
+                },
+                .None => assert false,
+            }
+        }
+    }
+    // 5 lies within row group 0's min/max (0..6) and is absent from both Bloom filters;
+    // stats alone would retain row group 0, but Bloom pruning removes every row group.
+    let absent = q(mut s, "SELECT COUNT(*) FROM read_parquet('/bloom_on.parquet') WHERE id = 5")?
+    assert row_str(absent, 0) == "0"
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_parquet('/bloom_on.parquet') WHERE id = 5")?[0])?.message
+    assert plan.contains("INLINE TABLE [0 rows]")
+    // 6 is present in row group 0 (0,2,4,6); Bloom retains that row group.
+    let present = q(mut s, "SELECT id, tag FROM read_parquet('/bloom_on.parquet') WHERE id = 6 ORDER BY id")?
+    assert present.rows() == 1 && row_str(present, 0) == "6|tag-6"
+    let plan6 = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM read_parquet('/bloom_on.parquet') WHERE id = 6")?[0])?.message
+    assert plan6.contains("INLINE TABLE [4 rows]")
+    // String equality also uses the Bloom filter.
+    let absent_s = q(mut s, "SELECT COUNT(*) FROM read_parquet('/bloom_on.parquet') WHERE tag = 'tag-5'")?
+    assert row_str(absent_s, 0) == "0"
+    // Disabling writes omits bloom metadata while keeping the file readable.
+    let _ = exec_script(mut s, "COPY b TO '/bloom_off.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 4, WRITE_BLOOM_FILTER FALSE);")?
+    let off_bytes = s.db.output_bytes("/bloom_off.parquet") ?? []
+    let ometa = parquet.read_metadata_slice(off_bytes.view_of())?
+    match ometa.row_groups[0].columns[0].meta_data {
+        .Some(cm) => assert cm.bloom_filter_offset is .None && cm.bloom_filter_length is .None,
+        .None => assert false,
+    }
+    let all = q(mut s, "SELECT COUNT(*), SUM(id) FROM read_parquet('/bloom_off.parquet')")?
+    assert row_str(all, 0) == "8|56"
+    assert expect_error(mut s, "COPY b TO '/bad.parquet' (FORMAT PARQUET, WRITE_BLOOM_FILTER MAYBE)")
+}

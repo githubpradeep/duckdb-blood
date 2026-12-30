@@ -1,0 +1,105 @@
+namespace duckblood.pivot_unpivot_tests
+
+priv fn run(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let out = s.execute(st)?
+        match out.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("\t") }
+        out.push(r.chunk.cell(c, row).to_sql())
+    }
+    out
+}
+
+fn need(opt: Option<duckblood.types.ResultSet>) -> duckblood.types.ResultSet {
+    match opt {
+        .Some(r) => r.clone(),
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+test "standard PIVOT aggregates aliases filters and multi-column ON" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE sales (empid INTEGER, amount INTEGER, month VARCHAR, year INTEGER); INSERT INTO sales VALUES (1, 10000, 'JAN', 2020), (1, 400, 'JAN', 2021), (2, 4500, 'JAN', 2021), (2, 35000, 'JAN', 2020), (1, 5000, 'FEB', 2020), (1, 3000, 'FEB', 2021), (2, 200, 'FEB', 2021), (2, 90500, 'FEB', 2020);")?
+    let r = need(run(mut s, "SELECT * FROM sales PIVOT(SUM(amount) FOR month IN ('JAN', 'FEB', 'MAR') GROUP BY empid) AS p ORDER BY empid")?)
+    assert r.rows() == 2
+    assert row_str(r, 0) == "1\t10400\t8000\tNULL"
+    assert row_str(r, 1) == "2\t39500\t90700\tNULL"
+    let a = need(run(mut s, "SELECT empid, January, February FROM sales PIVOT(SUM(amount) FOR month IN ('JAN' AS January, 'FEB' AS February) GROUP BY empid) AS p ORDER BY empid")?)
+    assert a.rows() == 2 && row_str(a, 0) == "1\t10400\t8000"
+    let c = need(run(mut s, "SELECT * FROM sales PIVOT(COUNT(*) FOR month IN ('JAN', 'DEC') GROUP BY empid) AS p ORDER BY empid")?)
+    assert c.rows() == 2 && row_str(c, 0) == "1\t2\t0"
+    let f = need(run(mut s, "SELECT * FROM (SELECT k, y, v FROM (VALUES (1,'p',1),(1,'p',12),(1,'q',5),(2,'p',20)) t(k,y,v)) PIVOT(SUM(v) FILTER (WHERE v > 1) FOR y IN ('p','q') GROUP BY k) ORDER BY k")?)
+    assert f.rows() == 2
+    assert row_str(f, 0) == "1\t12\t5"
+    assert row_str(f, 1) == "2\t20\tNULL"
+    let multi = need(run(mut s, "SELECT * FROM sales PIVOT(SUM(amount) FOR (month, year) IN (('JAN',2020) AS jan20, ('JAN',2021) AS jan21, ('FEB',2020) AS feb20)) AS p ORDER BY empid")?)
+    assert multi.rows() == 2
+    assert row_str(multi, 0) == "1\t10000\t400\t5000"
+    assert row_str(multi, 1) == "2\t35000\t4500\t90500"
+    let nnull = need(run(mut s, "INSERT INTO sales VALUES (1, 77, NULL, 2020); SELECT * FROM sales PIVOT(SUM(amount) FOR month IN (NULL, 'JAN') GROUP BY empid) AS p ORDER BY empid")?)
+    assert nnull.rows() == 2 && row_str(nnull, 0) == "1\t77\t10400"
+}
+
+test "UNPIVOT standard multi-column aliases null handling and shorthand" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE monthly (empid INTEGER, dept VARCHAR, Jan INTEGER, Feb INTEGER, Mar INTEGER, April INTEGER); INSERT INTO monthly VALUES (1, 'electronics', 100, 200, 300, 100), (2, 'clothes', NULL, 300, 150, 200);")?
+    let u = need(run(mut s, "SELECT * FROM monthly UNPIVOT(sales FOR month IN (jan, feb, mar, april)) ORDER BY empid, month LIMIT 4")?)
+    assert u.rows() == 4
+    assert row_str(u, 0) == "1\telectronics\tApril\t100"
+    assert row_str(u, 1) == "1\telectronics\tFeb\t200"
+    let keep = need(run(mut s, "SELECT empid, dept, april, month, sales FROM monthly UNPIVOT(sales FOR month IN (jan, feb, mar)) ORDER BY empid, month")?)
+    assert keep.rows() == 5
+    assert row_str(keep, 0) == "1\telectronics\t100\tFeb\t200"
+    let labels = need(run(mut s, "SELECT month, sales FROM monthly UNPIVOT(sales FOR month IN (jan AS January, feb AS February)) ORDER BY empid, month")?)
+    assert labels.rows() == 3 && row_str(labels, 0) == "February\t200"
+    let multi = need(run(mut s, "SELECT empid, month, a, b FROM monthly UNPIVOT((a, b) FOR month IN ((jan, feb), (mar, april))) ORDER BY empid, month")?)
+    assert multi.rows() == 4
+    assert row_str(multi, 0) == "1\tJan_Feb\t100\t200"
+    assert row_str(multi, 1) == "1\tMar_April\t300\t100"
+    let incl = need(run(mut s, "SELECT empid, month, sales FROM monthly UNPIVOT INCLUDE NULLS (sales FOR month IN (jan, feb)) WHERE empid = 2 ORDER BY month")?)
+    assert incl.rows() == 2 && row_str(incl, 0) == "2\tFeb\t300" && row_str(incl, 1) == "2\tJan\tNULL"
+    let excl = need(run(mut s, "SELECT empid, month, sales FROM monthly UNPIVOT (sales FOR month IN (jan, feb)) WHERE empid = 2")?)
+    assert excl.rows() == 1 && row_str(excl, 0) == "2\tFeb\t300"
+    let alias = need(run(mut s, "SELECT p.id, p.type, p.m, p.vals FROM monthly UNPIVOT(sales FOR month IN (jan, feb, mar, april)) AS p(id, type, m, vals) ORDER BY p.id, p.m LIMIT 2")?)
+    assert alias.rows() == 2 && row_str(alias, 0) == "1\telectronics\tApril\t100" && row_str(alias, 1) == "1\telectronics\tFeb\t200"
+    let sh = need(run(mut s, "UNPIVOT (SELECT * FROM (VALUES (1, 'e', 10, 20)) t(id, dept, jan, feb)) ON jan, feb INTO NAME month VALUE sales")?)
+    assert sh.rows() == 2
+    assert row_str(sh, 0) == "1\te\tjan\t10"
+}
+
+test "shorthand PIVOT automatic values chaining and validation" {
+    let s = duckblood.executor.Session.new()
+    let _ = run(mut s, "CREATE TABLE cities (country VARCHAR, name VARCHAR, year INTEGER, population INTEGER); INSERT INTO cities VALUES ('NL','Amsterdam',2000,1005), ('NL','Amsterdam',2010,1065), ('NL','Amsterdam',2020,1158), ('US','Seattle',2000,564), ('US','Seattle',2010,608), ('US','Seattle',2020,738);")?
+    let total = need(run(mut s, "PIVOT cities USING SUM(population)")?)
+    assert total.rows() == 1 && row_str(total, 0) == "5138"
+    let by = need(run(mut s, "PIVOT cities ON year USING SUM(population) GROUP BY country ORDER BY country")?)
+    assert by.rows() == 2
+    assert row_str(by, 0) == "NL\t1005\t1065\t1158"
+    assert row_str(by, 1) == "US\t564\t608\t738"
+    let cnt = need(run(mut s, "PIVOT cities ON year GROUP BY country ORDER BY country")?)
+    assert cnt.rows() == 2 && row_str(cnt, 0) == "NL\t1\t1\t1"
+    let upd = need(run(mut s, "PIVOT cities ON (country = 'NL') USING AVG(population) GROUP BY name ORDER BY name")?)
+    assert upd.rows() == 2
+    assert row_str(upd, 0) == "Amsterdam\tNULL\t1076.0"
+    let chain = need(run(mut s, "SELECT * FROM cities PIVOT(SUM(population) FOR year IN (2000, 2010)) AS p UNPIVOT(sales FOR yr IN (\"2000\", \"2010\")) ORDER BY country, yr LIMIT 2")?)
+    assert chain.rows() == 2
+    let bad = try {
+        let _ = run(mut s, "SELECT * FROM cities UNPIVOT(sales FOR month IN (population, name))")?
+        false
+    } catch {
+        duckblood.types.SqlError { .. } => true,
+    }
+    assert bad
+}

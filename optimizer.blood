@@ -1,0 +1,1087 @@
+fn fold_add(mut out: duckblood.plan.BoundExprArena, kind: duckblood.plan.BoundExprKind, ty: duckblood.types.DataType, nullable: bool, label: str) -> u64 {
+    let id = out.add(kind, ty, nullable)
+    if label.len() > 0u64 { out.nodes[id].type_label = label.clone() }
+    id
+}
+
+namespace duckblood.optimizer
+
+// The optimizer is a small rule-based pipeline over the logical plan, mirroring DuckDB's
+// expression rewriter + filter pushdown stage:
+//   1. constant folding over bound expressions,
+//   2. merging adjacent filters and pushing filter conjuncts through inner/cross joins to
+//      the side whose columns they reference.
+// No rows are changed: only expressions proven constant are folded.
+
+// ---------- Constant folding ----------
+
+fn fold_expr(src: duckblood.plan.BoundExprArena, id: u64, mut out: duckblood.plan.BoundExprArena) -> u64 fails { duckblood.types.SqlError } {
+    let node = src.nodes[id].clone()
+    let ty = node.ty
+    let nullable = node.nullable
+    let label = node.type_label.clone()
+    match node.kind {
+        .Const(v) => fold_add(mut out, duckblood.plan.BoundExprKind.Const(v.clone()), ty, nullable, label.clone()),
+        .Column { index } => {
+            let cid = out.column(index, ty)
+            if label.len() > 0u64 { out.nodes[cid].type_label = label.clone() }
+            cid
+        },
+        .ListLit { items } => {
+            let bound: Vec<u64> = []
+            for x in items {
+                bound.push(fold_expr(src, x, mut out)?)
+            }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.ListLit { items: bound }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .StructLit { fields } => {
+            let bound: Vec<(str, u64)> = []
+            for pair in fields {
+                let id = fold_expr(src, pair.1, mut out)?
+                bound.push((pair.0.clone(), id))
+            }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.StructLit { fields: bound }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .MapLit { keys, values } => {
+            let bk: Vec<u64> = []
+            let bv: Vec<u64> = []
+            for x in keys { bk.push(fold_expr(src, x, mut out)?) }
+            for x in values { bv.push(fold_expr(src, x, mut out)?) }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.MapLit { keys: bk, values: bv }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .UnnestCall { arg } => {
+            let a = fold_expr(src, arg, mut out)?
+            fold_add(mut out, duckblood.plan.BoundExprKind.UnnestCall { arg: a }, ty, nullable, label.clone())
+        },
+        .Unary { op, arg } => {
+            let a = fold_expr(src, arg, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Unary { op: op, arg: a }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Binary { op, left, right } => {
+            let l = fold_expr(src, left, mut out)?
+            let r = fold_expr(src, right, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Binary { op: op, left: l, right: r }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .IsNull { arg, negated } => {
+            let a = fold_expr(src, arg, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.IsNull { arg: a, negated: negated }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Between { arg, lo, hi, negated } => {
+            let a = fold_expr(src, arg, mut out)?
+            let l = fold_expr(src, lo, mut out)?
+            let h = fold_expr(src, hi, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Between { arg: a, lo: l, hi: h, negated: negated }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .InList { arg, list, negated } => {
+            let a = fold_expr(src, arg, mut out)?
+            let items: Vec<u64> = []
+            for x in list {
+                items.push(fold_expr(src, x, mut out)?)
+            }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.InList { arg: a, list: items, negated: negated }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Like { arg, pattern, negated } => {
+            let a = fold_expr(src, arg, mut out)?
+            let p = fold_expr(src, pattern, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Like { arg: a, pattern: p, negated: negated }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Cast { arg, ty: target } => {
+            let a = fold_expr(src, arg, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Cast { arg: a, ty: target }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Call { name, args } => {
+            let bound: Vec<u64> = []
+            for x in args {
+                bound.push(fold_expr(src, x, mut out)?)
+            }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Call { name: name.clone(), args: bound }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Case { operand, whens, els } => {
+            let bo: Option<u64> = match operand {
+                .Some(x) => .Some(fold_expr(src, x, mut out)?),
+                .None => .None,
+            }
+            let bw: Vec<(u64, u64)> = []
+            for pair in whens {
+                let c = fold_expr(src, pair.0, mut out)?
+                let v = fold_expr(src, pair.1, mut out)?
+                bw.push((c, v))
+            }
+            let be: Option<u64> = match els {
+                .Some(x) => .Some(fold_expr(src, x, mut out)?),
+                .None => .None,
+            }
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.Case { operand: bo, whens: bw, els: be }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .ScalarSubquery { subplan } => fold_add(mut out, duckblood.plan.BoundExprKind.ScalarSubquery { subplan: subplan }, ty, nullable, label.clone()),
+        .InSubquery { arg, subplan, negated } => {
+            let a = fold_expr(src, arg, mut out)?
+            let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.InSubquery { arg: a, subplan: subplan, negated: negated }, ty, nullable, label.clone())
+            try_fold(mut out, candidate)
+        },
+        .Exists { subplan, negated } => fold_add(mut out, duckblood.plan.BoundExprKind.Exists { subplan: subplan, negated: negated }, ty, nullable, label.clone()),
+        .OuterColumn { depth, index } => fold_add(mut out, duckblood.plan.BoundExprKind.OuterColumn { depth: depth, index: index }, ty, nullable, label.clone()),
+    }
+}
+
+/// Evaluate a candidate; if it references no columns and cannot fail (e.g. division by zero),
+/// replace it with a Const node. Failures stay in the plan and surface at execution time.
+fn try_fold(mut out: duckblood.plan.BoundExprArena, candidate: u64) -> u64 {
+    if has_column(out, candidate) {
+        return candidate
+    }
+    let target_ty = out.nodes[candidate].ty
+    let target_nullable = out.nodes[candidate].nullable
+    let folded: Option<u64> = try {
+        let v = duckblood.eval.eval_const(out, candidate)?
+        .Some(out.add(duckblood.plan.BoundExprKind.Const(v.clone()), target_ty, target_nullable || v.is_null()))
+    } catch {
+        duckblood.types.SqlError { .. } => .None,
+    }
+    folded ?? candidate
+}
+
+/// Conservative column-reference check used before calling the evaluator during folding.
+fn has_column(arena: duckblood.plan.BoundExprArena, id: u64) -> bool {
+    match arena.nodes[id].kind {
+        .Const(_) => false,
+        .Column { .. } => true,
+        .ListLit { items } => {
+            let found = false
+            for x in items {
+                if has_column(arena, x) { found = true }
+            }
+            found
+        },
+        .StructLit { fields } => {
+            let found = false
+            for pair in fields {
+                if has_column(arena, pair.1) { found = true }
+            }
+            found
+        },
+        .MapLit { keys, values } => {
+            let found = false
+            for x in keys {
+                if has_column(arena, x) { found = true }
+            }
+            for x in values {
+                if has_column(arena, x) { found = true }
+            }
+            found
+        },
+        .UnnestCall { arg } => has_column(arena, arg),
+        .Unary { arg, .. } | .IsNull { arg, .. } => has_column(arena, arg),
+        .Cast { arg, ty } => {
+            if ty == .TimestampTz || ((ty == .Timestamp || ty == .Varchar) && arena.nodes[arg].ty == .TimestampTz) {
+                true
+            } else {
+                has_column(arena, arg)
+            }
+        },
+        .Binary { left, right, .. } => has_column(arena, left) || has_column(arena, right),
+        .Between { arg, lo, hi, .. } => has_column(arena, arg) || has_column(arena, lo) || has_column(arena, hi),
+        .InList { arg, list, .. } => {
+            let found = has_column(arena, arg)
+            for x in list {
+                if has_column(arena, x) { found = true }
+            }
+            found
+        },
+        .Like { arg, pattern, .. } => has_column(arena, arg) || has_column(arena, pattern),
+        .Call { name, args, .. } => {
+            let lname = duckblood.types.ascii_lower(name)
+            if lname == "current_setting" || lname == "current_schema" || lname == "current_database" || lname == "nextval" || lname == "currval" || lname == "setval" || lname == "date_diff" || lname == "datediff" {
+                true
+            } else {
+                let found = false
+                for x in args {
+                    if has_column(arena, x) { found = true }
+                }
+                found
+            }
+        },
+        .Case { operand, whens, els } => {
+            let found = false
+            if operand is .Some(x) {
+                if has_column(arena, x) { found = true }
+            }
+            for pair in whens {
+                if has_column(arena, pair.0) || has_column(arena, pair.1) { found = true }
+            }
+            if els is .Some(x) {
+                if has_column(arena, x) { found = true }
+            }
+            found
+        },
+        // Subqueries are materialized by the executor; keep them out of constant folding.
+        .ScalarSubquery { .. } | .Exists { .. } => true,
+        .InSubquery { .. } => true,
+        .OuterColumn { .. } => true,
+    }
+}
+
+fn fold_plan(src: duckblood.plan.QueryPlan, id: u64, mut exprs: duckblood.plan.BoundExprArena, mut nodes: Vec<duckblood.plan.PlanNode>) -> u64 fails { duckblood.types.SqlError } {
+    let kind = src.nodes[id].kind.clone()
+    let schema = src.nodes[id].schema.clone_schema()
+    match kind {
+        .Scan { table, alias } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Scan { table: table.clone(), alias: alias.clone() }, schema: schema })
+            out
+        },
+        .IndexScan { table, alias, index, bounds } => {
+            let nb: Vec<duckblood.plan.IndexBoundSpec> = []
+            for b in bounds {
+                nb.push(duckblood.plan.IndexBoundSpec { key_index: b.key_index, op: b.op, value_expr: fold_expr(src.exprs, b.value_expr, mut exprs)? })
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .IndexScan { table: table.clone(), alias: alias.clone(), index: index.clone(), bounds: nb }, schema: schema })
+            out
+        },
+        .ValuesOne => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .ValuesOne, schema: schema })
+            out
+        },
+        .RangeFunction { name, args, inclusive } => {
+            let na: Vec<u64> = []
+            for a in args {
+                na.push(fold_expr(src.exprs, a, mut exprs)?)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .RangeFunction { name: name.clone(), args: na, inclusive: inclusive }, schema: schema })
+            out
+        },
+        .DynamicTableFunction { name, path_expr, header } => {
+            let np = fold_expr(src.exprs, path_expr, mut exprs)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .DynamicTableFunction { name: name.clone(), path_expr: np, header: header }, schema: schema })
+            out
+        },
+        .UnnestFunction { arg } => {
+            let na = fold_expr(src.exprs, arg, mut exprs)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .UnnestFunction { arg: na }, schema: schema })
+            out
+        },
+        .Values { rows } => {
+            let nrows: Vec<Vec<u64>> = []
+            for row in rows {
+                let nr: Vec<u64> = []
+                for e in row {
+                    nr.push(fold_expr(src.exprs, e, mut exprs)?)
+                }
+                nrows.push(nr)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Values { rows: nrows }, schema: schema })
+            out
+        },
+        .Filter { input, predicate } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let p = fold_expr(src.exprs, predicate, mut exprs)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Filter { input: child, predicate: p }, schema: schema })
+            out
+        },
+        .Project { input, exprs: list } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let bound: Vec<u64> = []
+            for e in list {
+                bound.push(fold_expr(src.exprs, e, mut exprs)?)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Project { input: child, exprs: bound }, schema: schema })
+            out
+        },
+        .Aggregate { input, group_by, aggs, grouping_sets } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let groups: Vec<u64> = []
+            for g in group_by {
+                groups.push(fold_expr(src.exprs, g, mut exprs)?)
+            }
+            let specs: Vec<duckblood.plan.AggSpec> = []
+            for a in aggs {
+                let arg: Option<u64> = match a.arg {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let filter: Option<u64> = match a.filter {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let arg2: Option<u64> = match a.arg2 {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                specs.push(duckblood.plan.AggSpec { func: a.func, arg: arg, arg2: arg2, out_ty: a.out_ty, distinct: a.distinct, filter: filter })
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Aggregate { input: child, group_by: groups, aggs: specs, grouping_sets: grouping_sets.clone() }, schema: schema })
+            out
+        },
+        .Join { left, right, kind: jk, on } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let cond: Option<u64> = match on {
+                .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                .None => .None,
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Join { left: l, right: r, kind: jk, on: cond }, schema: schema })
+            out
+        },
+        .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let cond: Option<u64> = match on {
+                .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                .None => .None,
+            }
+            let lk: Vec<u64> = []
+            for k in left_keys {
+                lk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let rk: Vec<u64> = []
+            for k in right_keys {
+                rk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .HashJoin { left: l, right: r, kind: jk, on: cond, left_keys: lk, right_keys: rk }, schema: schema })
+            out
+        },
+        .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let cond: Option<u64> = match on {
+                .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                .None => .None,
+            }
+            let lk: Vec<u64> = []
+            for k in left_keys {
+                lk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let rk: Vec<u64> = []
+            for k in right_keys {
+                rk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .MergeJoin { left: l, right: r, kind: jk, on: cond, left_keys: lk, right_keys: rk }, schema: schema })
+            out
+        },
+        .LateralJoin { left, right, kind: jk, on } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let cond: Option<u64> = match on {
+                .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                .None => .None,
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .LateralJoin { left: l, right: r, kind: jk, on: cond }, schema: schema })
+            out
+        },
+        .Sort { input, keys } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let nk: Vec<duckblood.plan.SortKey> = []
+            for k in keys {
+                let e = fold_expr(src.exprs, k.expr, mut exprs)?
+                nk.push(duckblood.plan.SortKey { expr: e, desc: k.desc, nulls_first: k.nulls_first })
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Sort { input: child, keys: nk }, schema: schema })
+            out
+        },
+        .Limit { input, limit, offset } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Limit { input: child, limit: limit, offset: offset }, schema: schema })
+            out
+        },
+        .Distinct { input } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Distinct { input: child }, schema: schema })
+            out
+        },
+        .SetOp { op, all, left, right } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .SetOp { op: op, all: all, left: l, right: r }, schema: schema })
+            out
+        },
+        .Window { input, functions } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let fs: Vec<duckblood.plan.WindowSpec> = []
+            for w in functions {
+                let arg: Option<u64> = match w.arg {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let arg2: Option<u64> = match w.arg2 {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let arg3: Option<u64> = match w.arg3 {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let wfilter: Option<u64> = match w.filter {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let parts: Vec<u64> = []
+                for p in w.partition_by {
+                    parts.push(fold_expr(src.exprs, p, mut exprs)?)
+                }
+                let keys: Vec<duckblood.plan.SortKey> = []
+                for k in w.order_by {
+                    keys.push(duckblood.plan.SortKey { expr: fold_expr(src.exprs, k.expr, mut exprs)?, desc: k.desc, nulls_first: k.nulls_first })
+                }
+                let frame_start_expr: Option<u64> = match w.frame_start_expr {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let frame_end_expr: Option<u64> = match w.frame_end_expr {
+                    .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                    .None => .None,
+                }
+                let akeys: Vec<duckblood.plan.SortKey> = []
+                for k in w.arg_order {
+                    akeys.push(duckblood.plan.SortKey { expr: fold_expr(src.exprs, k.expr, mut exprs)?, desc: k.desc, nulls_first: k.nulls_first })
+                }
+                fs.push(duckblood.plan.WindowSpec { func: w.func, arg: arg, arg2: arg2, arg3: arg3, partition_by: parts, order_by: keys, frame: w.frame, frame_start_expr: frame_start_expr, frame_end_expr: frame_end_expr, arg_order: akeys, ignore_nulls: w.ignore_nulls, distinct: w.distinct, filter: wfilter, out_ty: w.out_ty })
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Window { input: child, functions: fs }, schema: schema })
+            out
+        },
+        .RecursiveCte { anchor, step, union_all, work_table, search, cycle } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .RecursiveCte { anchor: anchor, step: step, union_all: union_all, work_table: work_table.clone(), search: search.clone(), cycle: cycle.clone() }, schema: schema })
+            out
+        },
+        .InlineTable { data } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .InlineTable { data: data.clone() }, schema: schema })
+            out
+        },
+        .Unpivot { input, keep, in_cols, labels, exclude_nulls } => {
+            let child = fold_plan(src, input, mut exprs, mut nodes)?
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Unpivot { input: child, keep: keep, in_cols: in_cols, labels: labels, exclude_nulls: exclude_nulls }, schema: schema })
+            out
+        },
+    }
+}
+
+// ---------- Filter pushdown ----------
+
+fn and_exprs(mut a: duckblood.plan.BoundExprArena, x: Option<u64>, y: u64) -> u64 {
+    match x {
+        .None => y,
+        .Some(e) => a.add(duckblood.plan.BoundExprKind.Binary { op: .And, left: e, right: y }, .Boolean, true),
+    }
+}
+
+fn append(refs: Vec<u64>, x: u64) -> Vec<u64> {
+    let out = refs.clone()
+    out.push(x)
+    out
+}
+
+/// Split a conjunction into its top-level conjuncts. Only Binary AND is split; OR is kept.
+fn conjuncts(a: duckblood.plan.BoundExprArena, id: u64, mut out: Vec<u64>) {
+    match a.nodes[id].kind {
+        .Binary { op: .And, left, right } => {
+            conjuncts(a, left, mut out)
+            conjuncts(a, right, mut out)
+        },
+        _ => out.push(id),
+    }
+}
+
+fn combine(mut a: duckblood.plan.BoundExprArena, ids: Vec<u64>) -> Option<u64> {
+    let acc: Option<u64> = .None
+    for id in ids {
+        acc = .Some(and_exprs(mut a, acc, id))
+    }
+    acc
+}
+
+@derive(Copy)
+struct RefSpan {
+    has_col: bool
+    min_col: u64
+    max_col: u64
+}
+
+fn span_of(a: duckblood.plan.BoundExprArena, id: u64) -> RefSpan {
+    match a.nodes[id].kind {
+        .Const(_) => RefSpan { has_col: false, min_col: 0, max_col: 0 },
+        .Column { index } => RefSpan { has_col: true, min_col: index, max_col: index },
+        .ListLit { items } => {
+            let acc = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            for x in items { acc = merge_span(acc, span_of(a, x)) }
+            acc
+        },
+        .StructLit { fields } => {
+            let acc = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            for pair in fields { acc = merge_span(acc, span_of(a, pair.1)) }
+            acc
+        },
+        .MapLit { keys, values } => {
+            let acc = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            for x in keys { acc = merge_span(acc, span_of(a, x)) }
+            for x in values { acc = merge_span(acc, span_of(a, x)) }
+            acc
+        },
+        .UnnestCall { arg } => span_of(a, arg),
+        .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => span_of(a, arg),
+        .Binary { left, right, .. } | .Like { arg: left, pattern: right, .. } => merge_span(span_of(a, left), span_of(a, right)),
+        .Between { arg, lo, hi, .. } => merge_span(span_of(a, arg), merge_span(span_of(a, lo), span_of(a, hi))),
+        .InList { arg, list, .. } => {
+            let s = span_of(a, arg)
+            let acc = s
+            for x in list { acc = merge_span(acc, span_of(a, x)) }
+            acc
+        },
+        .Call { args, .. } => {
+            let acc = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            for x in args { acc = merge_span(acc, span_of(a, x)) }
+            acc
+        },
+        .Case { operand, whens, els } => {
+            let acc0 = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            let acc = match operand {
+                .Some(x) => merge_span(acc0, span_of(a, x)),
+                .None => acc0,
+            }
+            let acc2 = acc
+            for pair in whens {
+                acc2 = merge_span(acc2, span_of(a, pair.0))
+                acc2 = merge_span(acc2, span_of(a, pair.1))
+            }
+            match els {
+                .Some(x) => merge_span(acc2, span_of(a, x)),
+                .None => acc2,
+            }
+        },
+        .ScalarSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => RefSpan { has_col: false, min_col: 0, max_col: 0 },
+        .InSubquery { arg, .. } => span_of(a, arg),
+    }
+}
+
+fn merge_span(a: RefSpan, b: RefSpan) -> RefSpan {
+    if !a.has_col {
+        b
+    } else if !b.has_col {
+        a
+    } else {
+        RefSpan { has_col: true, min_col: std.num.min(a.min_col, b.min_col), max_col: std.num.max(a.max_col, b.max_col) }
+    }
+}
+
+/// Copy an expression, adding `delta` to every column ordinal. Pass 0 to clone; pass
+/// `-left_width` to rebase a predicate from the join output onto the right input.
+fn remap(mut a: duckblood.plan.BoundExprArena, id: u64, delta: i64) -> u64 {
+    let node = a.nodes[id].clone()
+    match node.kind {
+        .Const(v) => a.constant(v.clone()),
+        .Column { index } => {
+            let shifted = (index.to_i64() + delta).to_u64()
+            a.column(shifted, node.ty)
+        },
+        .ListLit { items } => {
+            let bound: Vec<u64> = []
+            for e in items { bound.push(remap(mut a, e, delta)) }
+            a.add(duckblood.plan.BoundExprKind.ListLit { items: bound }, node.ty, node.nullable)
+        },
+        .StructLit { fields } => {
+            let bound: Vec<(str, u64)> = []
+            for pair in fields {
+                let id = remap(mut a, pair.1, delta)
+                bound.push((pair.0.clone(), id))
+            }
+            a.add(duckblood.plan.BoundExprKind.StructLit { fields: bound }, node.ty, node.nullable)
+        },
+        .MapLit { keys, values } => {
+            let bk: Vec<u64> = []
+            let bv: Vec<u64> = []
+            for e in keys { bk.push(remap(mut a, e, delta)) }
+            for e in values { bv.push(remap(mut a, e, delta)) }
+            a.add(duckblood.plan.BoundExprKind.MapLit { keys: bk, values: bv }, node.ty, node.nullable)
+        },
+        .UnnestCall { arg } => {
+            let x = remap(mut a, arg, delta)
+            a.add(duckblood.plan.BoundExprKind.UnnestCall { arg: x }, node.ty, node.nullable)
+        },
+        .Unary { op, arg } => {
+            let x = remap(mut a, arg, delta)
+            a.add(duckblood.plan.BoundExprKind.Unary { op: op, arg: x }, node.ty, node.nullable)
+        },
+        .Binary { op, left, right } => {
+            let l = remap(mut a, left, delta)
+            let r = remap(mut a, right, delta)
+            a.add(duckblood.plan.BoundExprKind.Binary { op: op, left: l, right: r }, node.ty, node.nullable)
+        },
+        .IsNull { arg, negated } => {
+            let x = remap(mut a, arg, delta)
+            a.add(duckblood.plan.BoundExprKind.IsNull { arg: x, negated: negated }, node.ty, node.nullable)
+        },
+        .Between { arg, lo, hi, negated } => {
+            let x = remap(mut a, arg, delta)
+            let l = remap(mut a, lo, delta)
+            let h = remap(mut a, hi, delta)
+            a.add(duckblood.plan.BoundExprKind.Between { arg: x, lo: l, hi: h, negated: negated }, node.ty, node.nullable)
+        },
+        .InList { arg, list, negated } => {
+            let x = remap(mut a, arg, delta)
+            let items: Vec<u64> = []
+            for e in list { items.push(remap(mut a, e, delta)) }
+            a.add(duckblood.plan.BoundExprKind.InList { arg: x, list: items, negated: negated }, node.ty, node.nullable)
+        },
+        .Like { arg, pattern, negated } => {
+            let x = remap(mut a, arg, delta)
+            let p = remap(mut a, pattern, delta)
+            a.add(duckblood.plan.BoundExprKind.Like { arg: x, pattern: p, negated: negated }, node.ty, node.nullable)
+        },
+        .Cast { arg, ty } => {
+            let x = remap(mut a, arg, delta)
+            a.add(duckblood.plan.BoundExprKind.Cast { arg: x, ty: ty }, node.ty, node.nullable)
+        },
+        .Call { name, args } => {
+            let bound: Vec<u64> = []
+            for e in args { bound.push(remap(mut a, e, delta)) }
+            a.add(duckblood.plan.BoundExprKind.Call { name: name.clone(), args: bound }, node.ty, node.nullable)
+        },
+        .Case { operand, whens, els } => {
+            let bo: Option<u64> = match operand {
+                .Some(e) => .Some(remap(mut a, e, delta)),
+                .None => .None,
+            }
+            let bw: Vec<(u64, u64)> = []
+            for pair in whens {
+                let c = remap(mut a, pair.0, delta)
+                let v = remap(mut a, pair.1, delta)
+                bw.push((c, v))
+            }
+            let be: Option<u64> = match els {
+                .Some(e) => .Some(remap(mut a, e, delta)),
+                .None => .None,
+            }
+            a.add(duckblood.plan.BoundExprKind.Case { operand: bo, whens: bw, els: be }, node.ty, node.nullable)
+        },
+        .ScalarSubquery { subplan } => a.add(duckblood.plan.BoundExprKind.ScalarSubquery { subplan: subplan }, node.ty, node.nullable),
+        .InSubquery { arg, subplan, negated } => {
+            let x = remap(mut a, arg, delta)
+            a.add(duckblood.plan.BoundExprKind.InSubquery { arg: x, subplan: subplan, negated: negated }, node.ty, node.nullable)
+        },
+        .Exists { subplan, negated } => a.add(duckblood.plan.BoundExprKind.Exists { subplan: subplan, negated: negated }, node.ty, node.nullable),
+        .OuterColumn { depth, index } => a.add(duckblood.plan.BoundExprKind.OuterColumn { depth: depth, index: index }, node.ty, node.nullable),
+    }
+}
+
+fn wrap_filter(mut nodes: Vec<duckblood.plan.PlanNode>, input: u64, predicate: u64) -> u64 {
+    let schema = nodes[input].schema.clone_schema()
+    let id = nodes.len()
+    nodes.push(duckblood.plan.PlanNode { kind: .Filter { input: input, predicate: predicate }, schema: schema })
+    id
+}
+
+/// Apply `predicate` (which references the output columns of node `node_id` and already lives
+/// in `exprs`) to the optimized node. Merges filters and pushes conjuncts into joins.
+fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExprArena, mut nodes: Vec<duckblood.plan.PlanNode>) -> u64 {
+    let kind = nodes[node_id].kind.clone()
+    match kind {
+        .Filter { input, predicate: existing } => {
+            let merged = and_exprs(mut exprs, .Some(existing), predicate)
+            let old_schema = nodes[node_id].schema.clone_schema()
+            nodes[node_id] = duckblood.plan.PlanNode { kind: .Filter { input: input, predicate: merged }, schema: old_schema }
+            node_id
+        },
+        .Join { left, right, kind: jk, on } => {
+            let parts: Vec<u64> = []
+            conjuncts(exprs, predicate, mut parts)
+            let left_width = nodes[left].schema.fields.len()
+            let left_parts: Vec<u64> = []
+            let right_parts: Vec<u64> = []
+            let stay_parts: Vec<u64> = []
+            for part in parts {
+                let span = span_of(exprs, part)
+                if span.has_col && span.max_col < left_width && (jk == .Inner || jk == .Left || jk == .Cross) {
+                    left_parts.push(part)
+                } else if span.has_col && span.min_col >= left_width && (jk == .Inner || jk == .Right || jk == .Cross) {
+                    right_parts.push(remap(mut exprs, part, -left_width.to_i64()))
+                } else {
+                    stay_parts.push(part)
+                }
+            }
+            let new_left = left
+            let new_right = right
+            if combine(mut exprs, left_parts) is .Some(p) {
+                new_left = wrap_filter(mut nodes, left, p)
+            }
+            if combine(mut exprs, right_parts) is .Some(p) {
+                new_right = wrap_filter(mut nodes, right, p)
+            }
+            let join_schema = nodes[node_id].schema.clone_schema()
+            nodes[node_id] = duckblood.plan.PlanNode { kind: .Join { left: new_left, right: new_right, kind: jk, on: on }, schema: join_schema.clone_schema() }
+            if combine(mut exprs, stay_parts) is .Some(p) {
+                wrap_filter(mut nodes, node_id, p)
+            } else {
+                node_id
+            }
+        },
+        .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            let parts: Vec<u64> = []
+            conjuncts(exprs, predicate, mut parts)
+            let left_width = nodes[left].schema.fields.len()
+            let left_parts: Vec<u64> = []
+            let right_parts: Vec<u64> = []
+            let stay_parts: Vec<u64> = []
+            for part in parts {
+                let span = span_of(exprs, part)
+                if span.has_col && span.max_col < left_width && (jk == .Inner || jk == .Left || jk == .Cross) {
+                    left_parts.push(part)
+                } else if span.has_col && span.min_col >= left_width && (jk == .Inner || jk == .Right || jk == .Cross) {
+                    right_parts.push(remap(mut exprs, part, -left_width.to_i64()))
+                } else {
+                    stay_parts.push(part)
+                }
+            }
+            let new_left = left
+            let new_right = right
+            if combine(mut exprs, left_parts) is .Some(p) {
+                new_left = wrap_filter(mut nodes, left, p)
+            }
+            if combine(mut exprs, right_parts) is .Some(p) {
+                new_right = wrap_filter(mut nodes, right, p)
+            }
+            let join_schema = nodes[node_id].schema.clone_schema()
+            nodes[node_id] = duckblood.plan.PlanNode { kind: .HashJoin { left: new_left, right: new_right, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: join_schema.clone_schema() }
+            if combine(mut exprs, stay_parts) is .Some(p) {
+                wrap_filter(mut nodes, node_id, p)
+            } else {
+                node_id
+            }
+        },
+        .Scan { .. } | .ValuesOne => {
+            wrap_filter(mut nodes, node_id, predicate)
+        },
+        _ => {
+            wrap_filter(mut nodes, node_id, predicate)
+        },
+    }
+}
+
+/// Output columns guaranteed sorted ascending by prefix traversal through identity projections,
+/// filters and limits. Returns column ordinals in the node's output schema.
+fn sorted_cols(nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, id: u64) -> Vec<u64> {
+    match nodes[id].kind {
+        .Sort { input: _, keys } => {
+            let out: Vec<u64> = []
+            let stop = false
+            for k in keys {
+                if stop {
+                    continue
+                }
+                if k.desc {
+                    stop = true
+                    continue
+                }
+                match exprs.nodes[k.expr].kind {
+                    .Column { index } => {
+                        if index < nodes[id].schema.fields.len() {
+                            out.push(index)
+                        } else {
+                            stop = true
+                        }
+                    },
+                    _ => {
+                        stop = true
+                    },
+                }
+            }
+            out
+        },
+        .Project { input, exprs: list } => {
+            let child = sorted_cols(nodes, exprs, input)
+            let out: Vec<u64> = []
+            let stop = false
+            for c in child {
+                if stop {
+                    continue
+                }
+                let found: Option<u64> = .None
+                for i in 0..list.len() {
+                    match exprs.nodes[list[i]].kind {
+                        .Column { index } => {
+                            if index == c && found is .None {
+                                found = .Some(i)
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                match found {
+                    .Some(i) => out.push(i),
+                    .None => {
+                        stop = true
+                    },
+                }
+            }
+            out
+        },
+        .Filter { input, .. } => sorted_cols(nodes, exprs, input),
+        .Limit { input, .. } => sorted_cols(nodes, exprs, input),
+        _ => [],
+    }
+}
+
+fn can_use_merge_join(nodes: Vec<duckblood.plan.PlanNode>, exprs: duckblood.plan.BoundExprArena, left: u64, right: u64, left_keys: Vec<u64>, right_keys: Vec<u64>) -> bool {
+    if left_keys.len() == 0 || left_keys.len() != right_keys.len() {
+        return false
+    }
+    let lw = nodes[left].schema.fields.len()
+    let rw = nodes[right].schema.fields.len()
+    let lcols: Vec<u64> = []
+    let rcols: Vec<u64> = []
+    for i in 0..left_keys.len() {
+        match exprs.nodes[left_keys[i]].kind {
+            .Column { index } => if index < lw { lcols.push(index) } else { return false },
+            _ => return false,
+        }
+        match exprs.nodes[right_keys[i]].kind {
+            .Column { index } => if index >= lw && index < lw + rw { rcols.push(index - lw) } else { return false },
+            _ => return false,
+        }
+    }
+    let lsorted = sorted_cols(nodes, exprs, left)
+    let rsorted = sorted_cols(nodes, exprs, right)
+    if lsorted.len() < lcols.len() || rsorted.len() < rcols.len() {
+        return false
+    }
+    for i in 0..lcols.len() {
+        if lsorted[i] != lcols[i] {
+            return false
+        }
+        if rsorted[i] != rcols[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn push_node(old_nodes: Vec<duckblood.plan.PlanNode>, id: u64, mut exprs: duckblood.plan.BoundExprArena, mut nodes: Vec<duckblood.plan.PlanNode>) -> u64 {
+    let kind = old_nodes[id].kind.clone()
+    let schema = old_nodes[id].schema.clone_schema()
+    match kind {
+        .Scan { table, alias } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Scan { table: table.clone(), alias: alias.clone() }, schema: schema })
+            out
+        },
+        .IndexScan { table, alias, index, bounds } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .IndexScan { table: table.clone(), alias: alias.clone(), index: index.clone(), bounds: bounds }, schema: schema })
+            out
+        },
+        .ValuesOne => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .ValuesOne, schema: schema })
+            out
+        },
+        .RangeFunction { name, args, inclusive } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .RangeFunction { name: name.clone(), args: args, inclusive: inclusive }, schema: schema })
+            out
+        },
+        .DynamicTableFunction { name, path_expr, header } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .DynamicTableFunction { name: name.clone(), path_expr: path_expr, header: header }, schema: schema })
+            out
+        },
+        .UnnestFunction { arg } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .UnnestFunction { arg: arg }, schema: schema })
+            out
+        },
+        .Values { rows } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Values { rows: rows }, schema: schema })
+            out
+        },
+        .Filter { input, predicate } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            apply_filter(child, predicate, mut exprs, mut nodes)
+        },
+        .Project { input, exprs: list } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Project { input: child, exprs: list }, schema: schema })
+            out
+        },
+        .Aggregate { input, group_by, aggs, grouping_sets } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Aggregate { input: child, group_by: group_by, aggs: aggs, grouping_sets: grouping_sets }, schema: schema })
+            out
+        },
+        .Join { left, right, kind: jk, on } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Join { left: l, right: r, kind: jk, on: on }, schema: schema })
+            out
+        },
+        .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            if can_use_merge_join(nodes, exprs, l, r, left_keys.clone(), right_keys.clone()) {
+                nodes.push(duckblood.plan.PlanNode { kind: .MergeJoin { left: l, right: r, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: schema })
+            } else {
+                nodes.push(duckblood.plan.PlanNode { kind: .HashJoin { left: l, right: r, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: schema })
+            }
+            out
+        },
+        .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .MergeJoin { left: l, right: r, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: schema })
+            out
+        },
+        .LateralJoin { left, right, kind: jk, on } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .LateralJoin { left: l, right: r, kind: jk, on: on }, schema: schema })
+            out
+        },
+        .Sort { input, keys } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Sort { input: child, keys: keys }, schema: schema })
+            out
+        },
+        .Limit { input, limit, offset } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Limit { input: child, limit: limit, offset: offset }, schema: schema })
+            out
+        },
+        .Distinct { input } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Distinct { input: child }, schema: schema })
+            out
+        },
+        .SetOp { op, all, left, right } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .SetOp { op: op, all: all, left: l, right: r }, schema: schema })
+            out
+        },
+        .Window { input, functions } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Window { input: child, functions: functions }, schema: schema })
+            out
+        },
+        .RecursiveCte { anchor, step, union_all, work_table, search, cycle } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .RecursiveCte { anchor: anchor, step: step, union_all: union_all, work_table: work_table.clone(), search: search.clone(), cycle: cycle.clone() }, schema: schema })
+            out
+        },
+        .InlineTable { data } => {
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .InlineTable { data: data.clone() }, schema: schema })
+            out
+        },
+        .Unpivot { input, keep, in_cols, labels, exclude_nulls } => {
+            let child = push_node(old_nodes, input, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .Unpivot { input: child, keep: keep, in_cols: in_cols, labels: labels, exclude_nulls: exclude_nulls }, schema: schema })
+            out
+        },
+    }
+}
+
+/// Run all optimizer passes and the cost-based planning pass with database statistics.
+pub fn optimize_with_db(db: duckblood.storage.Database, src: duckblood.plan.QueryPlan) -> duckblood.plan.QueryPlan fails { duckblood.types.SqlError } {
+    let folded_exprs = duckblood.plan.BoundExprArena.new()
+    // Optimize nested subquery plans first; outer expression nodes keep their subplan indices.
+    for sp in src.exprs.subplans {
+        folded_exprs.subplans.push(optimize_with_db(db, sp)?)
+    }
+    let folded_nodes: Vec<duckblood.plan.PlanNode> = []
+    let root1 = fold_plan(src, src.root, mut folded_exprs, mut folded_nodes)?
+    let out_nodes: Vec<duckblood.plan.PlanNode> = []
+    let root2 = push_node(folded_nodes, root1, mut folded_exprs, mut out_nodes)
+    let plan = duckblood.plan.QueryPlan { nodes: out_nodes, root: root2, exprs: folded_exprs, estimates: [] }
+    duckblood.cost.plan_costs(db, plan)?
+}
+
+
+
+test "constant folding and join predicate pushdown" {
+    let db = duckblood.storage.Database.empty()
+    let a_cols: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+        duckblood.storage.ColumnDef { name: "x", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    let b_cols: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+        duckblood.storage.ColumnDef { name: "y", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("a", a_cols, false, [], [])?
+    db.create_table("b", b_cols, false, [], [])?
+    let stmts = duckblood.parser.parse_sql("SELECT a.id, b.y FROM a JOIN b ON a.id = b.id WHERE a.x = 1 + 1 AND b.y > 10 - 3")?
+    let rid = match stmts[0].kind {
+        .Query(id) => id,
+        _ => 0,
+    }
+    let q = duckblood.optimizer.optimize_with_db(db, duckblood.binder.bind_query(db, stmts[0].queries, rid, stmts[0].exprs)?)?
+    let text = duckblood.plan.explain(q)
+    assert text.contains("PROJECT [#0, #3]")
+    assert text.contains("HASH INNER JOIN ON (#0 = #2)")
+    assert text.contains("FILTER (#1 = 2)")
+    assert text.contains("FILTER (#1 > 7)")
+    // No filter remains above the join: the join is directly under PROJECT.
+    assert text.contains("PROJECT [#0, #3]\n  HASH INNER JOIN")
+}
+
+test "left join keeps right predicate above the join" {
+    let db = duckblood.storage.Database.empty()
+    let a_cols: Vec<duckblood.storage.ColumnDef> = [duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" }]
+    let b_cols: Vec<duckblood.storage.ColumnDef> = [
+        duckblood.storage.ColumnDef { name: "id", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+        duckblood.storage.ColumnDef { name: "y", ty: .Integer, not_null: false, primary_key: false, generated_sql: "", default_sql: "" },
+    ]
+    db.create_table("a", a_cols, false, [], [])?
+    db.create_table("b", b_cols, false, [], [])?
+    let stmts = duckblood.parser.parse_sql("SELECT a.id, b.y FROM a LEFT JOIN b ON a.id = b.id WHERE b.y IS NULL")?
+    let rid = match stmts[0].kind {
+        .Query(id) => id,
+        _ => 0,
+    }
+    let q = duckblood.optimizer.optimize_with_db(db, duckblood.binder.bind_query(db, stmts[0].queries, rid, stmts[0].exprs)?)?
+    let text = duckblood.plan.explain(q)
+    assert text.contains("PROJECT [#0, #2]\n  FILTER (#2 IS NULL)\n    HASH LEFT JOIN")
+}

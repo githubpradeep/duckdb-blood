@@ -1,0 +1,57 @@
+namespace duckblood.parity_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+test "runner loops numeric comparison and dml count smoke" {
+    let s = duckblood.executor.Session.new()
+    let script = "statement ok\nCREATE TABLE lt(i INTEGER);\n\nstatement ok\nINSERT INTO lt VALUES (1);\n\nloop n 0 3\n\nstatement ok\nINSERT INTO lt SELECT 0 FROM range(2);\n\nendloop\n\nquery I\nSELECT COUNT(*) FROM lt;\n----\n7\n\nquery I\nSELECT 43.0;\n----\n43\n\nquery I\nSELECT 1.500000;\n----\n1.5\n\nquery I\nINSERT INTO lt VALUES (99);\n----\n1\n"
+    let rep = duckblood.sqllogictest.run_text(mut s, script)
+    assert rep.failed == 0 && rep.passed == 9
+    assert duckblood.sqllogictest.format_report(rep).contains("9 passed, 0 failed")
+}
+
+test "copy from describe summarize array helpers tuples overriding and type ddl" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE src(i INTEGER); INSERT INTO src VALUES (1), (2), (3); COPY src TO '/copy_src.csv'; CREATE TABLE dst(i INTEGER); CREATE TABLE dst_log(i INTEGER); CREATE TRIGGER dst_tr AFTER INSERT ON dst REFERENCING NEW TABLE AS nr FOR EACH STATEMENT INSERT INTO dst_log SELECT i FROM nr; COPY dst FROM '/copy_src.csv';")?
+    let logs = q(mut s, "SELECT i FROM dst_log ORDER BY i")?
+    assert logs.rows() == 3 && row_str(logs, 0) == "1" && row_str(logs, 2) == "3"
+    let d = q(mut s, "SUMMARIZE SELECT i FROM src WHERE i = 1")?
+    assert d.rows() == 1
+    let _ = exec_script(mut s, "PREPARE pd AS DESCRIBE SELECT i FROM src WHERE i = $1; EXECUTE pd(1);")?
+    let r = q(mut s, "SELECT range(3), range(1, 6, 2), -(-9223372036854775808)")?
+    assert row_str(r, 0) == "[0, 1, 2]|[1, 3, 5]|9223372036854775808"
+    let _ = exec_script(mut s, "CREATE TABLE tup(u VARCHAR, e VARCHAR); INSERT INTO tup VALUES ('a', 'b'), ('c', 'd'), ('e', 'f');")?
+    let t = q(mut s, "SELECT COUNT(*) FROM tup WHERE (u, e) IN (('a', 'b'), ('e', 'f'))")?
+    assert row_str(t, 0) == "2"
+    let _ = exec_script(mut s, "CREATE TABLE strs(i INTEGER); INSERT INTO strs OVERRIDING SYSTEM VALUE VALUES (1); INSERT INTO strs (i) OVERRIDING USER VALUE SELECT 2; CREATE TYPE my_int AS INTEGER; CREATE SCHEMA typ_s; CREATE TYPE typ_s.JSON AS INTEGER;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM strs")?, 0) == "2"
+    let ln = q(mut s, "SELECT [NULL, 5]")?
+    assert row_str(ln, 0) == "[NULL, 5]"
+}

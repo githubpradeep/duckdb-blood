@@ -1,0 +1,131 @@
+namespace duckblood.table_values_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "range and generate_series table functions with VALUES and column aliases" {
+    let s = duckblood.executor.Session.new()
+    let r = q(mut s, "SELECT * FROM range(5)")?
+    assert r.rows() == 5
+    assert r.schema.fields[0].name == "range"
+    assert row_str(r, 0) == "0" && row_str(r, 4) == "4"
+    let r2 = q(mut s, "SELECT x FROM range(2, 6) AS r(x) ORDER BY x")?
+    assert r2.rows() == 4
+    assert row_str(r2, 0) == "2" && row_str(r2, 3) == "5"
+    let r3 = q(mut s, "SELECT x FROM range(1, 10, 3) AS r(x) ORDER BY x")?
+    assert r3.rows() == 3
+    assert row_str(r3, 0) == "1" && row_str(r3, 2) == "7"
+    let r4 = q(mut s, "SELECT x FROM range(5, 0, -2) AS r(x) ORDER BY x")?
+    assert r4.rows() == 3
+    assert row_str(r4, 0) == "1" && row_str(r4, 2) == "5"
+    let g1 = q(mut s, "SELECT n FROM generate_series(1, 4) AS g(n) ORDER BY n")?
+    assert g1.rows() == 4
+    assert row_str(g1, 0) == "1" && row_str(g1, 3) == "4"
+    let g2 = q(mut s, "SELECT n FROM generate_series(4, 1, -2) AS g(n) ORDER BY n")?
+    assert g2.rows() == 2 && row_str(g2, 0) == "2" && row_str(g2, 1) == "4"
+    let cnt = q(mut s, "SELECT COUNT(*), SUM(range) FROM range(1000)")?
+    assert row_str(cnt, 0) == "1000|499500"
+    let nullr = q(mut s, "SELECT * FROM range(NULL)")?
+    assert nullr.rows() == 0
+    assert expect_error(mut s, "SELECT * FROM range(1, 5, 0)")
+    assert expect_error(mut s, "SELECT * FROM range('a')")
+    assert expect_error(mut s, "SELECT * FROM range(1, 2, 3, 4)")
+    // VALUES query nodes with alias column lists and standalone execution.
+    let vals = q(mut s, "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name) ORDER BY id")?
+    assert vals.rows() == 2
+    assert row_str(vals, 0) == "1|a" && row_str(vals, 1) == "2|b"
+    let direct = q(mut s, "VALUES (10, 'x'), (20, 'y')")?
+    assert direct.rows() == 2
+    assert row_str(direct, 0) == "10|x"
+    let sub = q(mut s, "SELECT a, b FROM (SELECT 1, 2) AS s(a, b)")?
+    assert row_str(sub, 0) == "1|2"
+    assert expect_error(mut s, "SELECT * FROM (VALUES (1), (1, 2)) AS v(a)")
+}
+
+test "LATERAL table functions and LATERAL VALUES derived tables" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, n BIGINT); INSERT INTO t VALUES (1, 2), (2, 0), (3, 3);")?
+    let inner = q(mut s, "SELECT t.id, r.v FROM t JOIN LATERAL range(t.n) AS r(v) ON true ORDER BY t.id, r.v")?
+    assert inner.rows() == 5
+    assert row_str(inner, 0) == "1|0"
+    assert row_str(inner, 1) == "1|1"
+    assert row_str(inner, 2) == "3|0"
+    assert row_str(inner, 4) == "3|2"
+    let left = q(mut s, "SELECT t.id, r.v FROM t LEFT JOIN LATERAL range(t.n) AS r(v) ON true ORDER BY t.id, r.v")?
+    assert left.rows() == 6
+    assert row_str(left, 2) == "2|NULL"
+    let inc = q(mut s, "SELECT t.id, g.n FROM t JOIN LATERAL generate_series(1, t.n) AS g(n) ON true ORDER BY t.id, g.n")?
+    assert inc.rows() == 5
+    assert row_str(inc, 0) == "1|1"
+    assert row_str(inc, 4) == "3|3"
+    let full = q(mut s, "SELECT t.id, r.v FROM t FULL JOIN LATERAL range(t.n) AS r(v) ON true ORDER BY t.id, r.v")?
+    assert full.rows() == 6
+    assert row_str(full, 2) == "2|NULL"
+    let vals = q(mut s, "SELECT t.id, v.a, v.b FROM t JOIN LATERAL (VALUES (t.id * 10, t.id * 100), (t.id + 100, t.id + 1000)) AS v(a, b) ON true ORDER BY t.id, v.a")?
+    assert vals.rows() == 6
+    assert row_str(vals, 0) == "1|10|100"
+    assert row_str(vals, 1) == "1|101|1001"
+    assert row_str(vals, 5) == "3|103|1003"
+    let vals_left = q(mut s, "SELECT t.id, v.k FROM t LEFT JOIN LATERAL (VALUES (t.n), (t.n + 5)) AS v(k) ON v.k > 5 ORDER BY t.id")?
+    assert vals_left.rows() == 3
+    assert row_str(vals_left, 0) == "1|7"
+    assert row_str(vals_left, 1) == "2|NULL"
+    assert row_str(vals_left, 2) == "3|8"
+    let vals_full = q(mut s, "SELECT t.id, v.x FROM t FULL JOIN LATERAL (VALUES (t.id)) AS v(x) ON v.x = 2 ORDER BY t.id, v.x")?
+    assert vals_full.rows() == 5
+    assert row_str(vals_full, 0) == "1|NULL"
+    assert row_str(vals_full, 1) == "2|2"
+    assert row_str(vals_full, 2) == "3|NULL"
+    assert row_str(vals_full, 3) == "NULL|1"
+    assert row_str(vals_full, 4) == "NULL|3"
+    // Literal-file table functions can also be lateral (uncorrelated inline scan per left row).
+    s.db.add_file("/lat.csv", std.bytes.of_str("x\n7\n8\n"))
+    let csv = q(mut s, "SELECT t.id, c.x FROM t LEFT JOIN LATERAL read_csv('/lat.csv') AS c(x) ON true WHERE t.id = 1 ORDER BY c.x")?
+    assert csv.rows() == 2
+    assert row_str(csv, 0) == "1|7" && row_str(csv, 1) == "1|8"
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT t.id, r.v FROM t JOIN LATERAL range(t.n) AS r(v) ON true")?[0])?.message
+    assert plan.contains("LATERAL INNER JOIN")
+    assert plan.contains("RANGE [OUTER#0.#1]")
+}

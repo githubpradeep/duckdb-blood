@@ -1,0 +1,173 @@
+namespace duckblood.cost_planner_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn plan_sql(mut s: duckblood.executor.Session, sql: str) -> duckblood.plan.QueryPlan fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let rid = match stmts[0].kind {
+        .Query(id) => id,
+        _ => 0,
+    }
+    let bound = duckblood.binder.bind_query(s.db, stmts[0].queries, rid, stmts[0].exprs)?
+    duckblood.optimizer.optimize_with_db(s.db, bound)?
+}
+
+priv fn filter_estimate(plan: duckblood.plan.QueryPlan) -> duckblood.plan.PlanEstimate {
+    for i in 0..plan.nodes.len() {
+        match plan.nodes[i].kind {
+            .Filter { .. } => return plan.estimates[i].clone(),
+            _ => (),
+        }
+    }
+    duckblood.plan.PlanEstimate { rows: -1.0, cost: -1.0, selectivity: -1.0 }
+}
+
+priv fn find_estimate(plan: duckblood.plan.QueryPlan, tag: str) -> Option<duckblood.plan.PlanEstimate> {
+    for i in 0..plan.nodes.len() {
+        let hit = match plan.nodes[i].kind {
+            .Scan { .. } => tag == "scan",
+            .IndexScan { .. } => tag == "index",
+            .Join { .. } => tag == "join",
+            .HashJoin { .. } => tag == "hash",
+            .MergeJoin { .. } => tag == "merge",
+            _ => false,
+        }
+        if hit {
+            return .Some(plan.estimates[i].clone())
+        }
+    }
+    .None
+}
+
+test "column statistics and predicate selectivity estimates" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'b', NULL), (3, 'a', 30), (4, NULL, 40), (5, 'a', 50);")?
+    let stats = duckblood.cost.analyze_table(s.db.table("t")?)?
+    assert stats.row_count == 5
+    assert stats.columns.len() == 3
+    assert stats.columns[0].null_count == 0 && stats.columns[0].distinct_count == 5
+    assert stats.columns[0].has_minmax && stats.columns[0].min_value.to_sql() == "1" && stats.columns[0].max_value.to_sql() == "5"
+    assert stats.columns[1].null_count == 1 && stats.columns[1].distinct_count == 2
+    assert stats.columns[2].null_count == 1 && stats.columns[2].distinct_count == 4
+    let eq = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE id = 3")?)
+    assert eq.rows > 0.9 && eq.rows < 1.1 && eq.selectivity > 0.19 && eq.selectivity < 0.21
+    let range = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE id > 3")?)
+    assert range.rows > 1.9 && range.rows < 2.1
+    let isnull = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE v IS NULL")?)
+    assert isnull.rows > 0.9 && isnull.rows < 1.1 && isnull.selectivity > 0.19 && isnull.selectivity < 0.21
+    let notnull = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE grp IS NOT NULL")?)
+    assert notnull.rows > 3.9 && notnull.rows < 4.1
+    let conj = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE id > 3 AND grp = 'a'")?)
+    assert conj.rows > 0.79 && conj.rows < 0.81
+    let disj = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE id = 1 OR id = 2")?)
+    assert disj.rows > 1.7 && disj.rows < 1.9
+    let inlist = filter_estimate(plan_sql(mut s, "SELECT id FROM t WHERE id IN (1, 2, 3)")?)
+    assert inlist.rows > 2.9 && inlist.rows < 3.1
+    // Estimates appear in EXPLAIN without changing the rendered plan prefix lines.
+    let rendered = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM t WHERE id = 3")?[0])?.message
+    assert rendered.contains("FILTER (#0 = 3)")
+    assert rendered.contains("-- estimate: rows=")
+    let r = q(mut s, "SELECT id FROM t WHERE id = 3")?
+    assert r.rows() == 1 && row_str(r, 0) == "3"
+}
+
+test "cost-based index scan versus sequential scan choice" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE big (id BIGINT, payload VARCHAR); INSERT INTO big SELECT range + 1, 'row' FROM range(100); CREATE INDEX big_idx ON big (id);")?
+    let selective = plan_sql(mut s, "SELECT id FROM big WHERE id = 50")?
+    let idx_est = find_estimate(selective, "index")
+    assert idx_est is .Some(_)
+    match idx_est {
+        .Some(e) => assert e.rows > 0.9 && e.rows < 1.1,
+        .None => assert false,
+    }
+    let rendered_selective = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM big WHERE id = 50")?[0])?.message
+    assert rendered_selective.contains("INDEX SCAN big AS big USING big_idx ON [50]")
+    let selective_rows = q(mut s, "SELECT id, payload FROM big WHERE id = 50")?
+    assert selective_rows.rows() == 1 && row_str(selective_rows, 0) == "50|row"
+    // A predicate matching the full index range is cheaper as a sequential scan.
+    let full = plan_sql(mut s, "SELECT id FROM big WHERE id >= 1")?
+    assert find_estimate(full, "index") is .None
+    let scan_est = find_estimate(full, "scan")
+    assert scan_est is .Some(_)
+    match scan_est {
+        .Some(e) => assert e.rows > 99.9 && e.rows < 100.1,
+        .None => assert false,
+    }
+    let rendered_full = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM big WHERE id >= 1")?[0])?.message
+    assert rendered_full.contains("SCAN big AS big") && !rendered_full.contains("INDEX SCAN")
+    let all_rows = q(mut s, "SELECT COUNT(*) FROM big WHERE id >= 1")?
+    assert row_str(all_rows, 0) == "100"
+}
+
+test "cost-based join cardinality estimates and physical join choice" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE a (id BIGINT, v BIGINT); INSERT INTO a SELECT range + 1, range * 2 FROM range(100); CREATE TABLE b (id BIGINT, w BIGINT); INSERT INTO b SELECT range + 1, range * 3 FROM range(20);")?
+    let hash_plan = plan_sql(mut s, "SELECT a.id, b.w FROM a JOIN b ON a.id = b.id")?
+    let hash_est = find_estimate(hash_plan, "hash")
+    assert hash_est is .Some(_)
+    match hash_est {
+        .Some(e) => assert e.rows > 19.9 && e.rows < 20.1 && e.cost > 0.0,
+        .None => assert false,
+    }
+    let rendered_hash = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT a.id, b.w FROM a JOIN b ON a.id = b.id")?[0])?.message
+    assert rendered_hash.contains("HASH INNER JOIN ON")
+    // Filter pushdown reduces the estimated left side and the join cardinality.
+    let filtered = plan_sql(mut s, "SELECT a.id, b.w FROM a JOIN b ON a.id = b.id WHERE a.id > 90")?
+    let filtered_est = find_estimate(filtered, "hash")
+    match filtered_est {
+        .Some(e) => assert e.rows > 9.9 && e.rows < 10.1,
+        .None => assert false,
+    }
+    // Sorted inputs choose merge join with the same cardinality estimate.
+    let merge_plan = plan_sql(mut s, "SELECT aa.id, bb.w FROM (SELECT id, v FROM a ORDER BY id) AS aa JOIN (SELECT id, w FROM b ORDER BY id) AS bb ON aa.id = bb.id")?
+    let merge_est = find_estimate(merge_plan, "merge")
+    assert merge_est is .Some(_)
+    match merge_est {
+        .Some(e) => assert e.rows > 19.9 && e.rows < 20.1 && e.cost > 0.0,
+        .None => assert false,
+    }
+    let rendered_merge = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT aa.id, bb.w FROM (SELECT id, v FROM a ORDER BY id) AS aa JOIN (SELECT id, w FROM b ORDER BY id) AS bb ON aa.id = bb.id")?[0])?.message
+    assert rendered_merge.contains("MERGE INNER JOIN ON")
+    // Non-equi joins remain nested-loop Join with a predicate-selectivity estimate.
+    let nonequi = plan_sql(mut s, "SELECT a.id FROM a JOIN b ON a.id < b.id")?
+    let loop_est = find_estimate(nonequi, "join")
+    assert loop_est is .Some(_)
+    match loop_est {
+        .Some(e) => assert e.rows > 500.0 && e.rows < 700.0,
+        .None => assert false,
+    }
+    let hashed = q(mut s, "SELECT COUNT(*) FROM a JOIN b ON a.id = b.id")?
+    assert row_str(hashed, 0) == "20"
+    let merged = q(mut s, "SELECT COUNT(*) FROM (SELECT id, v FROM a ORDER BY id) aa JOIN (SELECT id, w FROM b ORDER BY id) bb ON aa.id = bb.id")?
+    assert row_str(merged, 0) == "20"
+}

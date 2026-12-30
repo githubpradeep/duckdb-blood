@@ -1,0 +1,130 @@
+namespace duckblood.block_storage_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn copy_with_flip(data: Vec<u8>, offset: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = if i == offset { data[i] ^ 255 } else { data[i] }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn prefix_bytes(data: Vec<u8>, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(data[0..len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "block checkpoint writes checksummed 4096-byte pages and rejects corruption" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE big (id BIGINT, v BIGINT, s VARCHAR); INSERT INTO big SELECT range, range * 2, 'payload' FROM range(1200);")?
+    provide { std.sys.MemFs } {
+        let path = "/blocks.db"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let cp_buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+        let cp = std.bytes.Bytes.into_vec(move cp_buf)
+        assert cp.len() % 4096 == 0
+        assert cp.len() >= 3 * 4096
+        assert std.text.from_utf8_slice(cp[0..5])? == "DBLB1"
+        assert std.bytes.load_u32_le(cp.view_of(), 5) == 4096
+        let page_count = std.bytes.load_u32_le(cp.view_of(), 9).to_u64()
+        let snapshot_len = std.bytes.load_u64_le(cp.view_of(), 13)
+        assert page_count >= 2
+        assert snapshot_len > 0 && snapshot_len <= page_count * 4080
+        assert snapshot_len > (page_count - 1) * 4080
+        let loaded = duckblood.persist.load_database(path)?
+        assert loaded.table("big")?.total_rows == 1200
+        // Corrupt a data-page payload byte: load_database rejects the page checksum.
+        let bad_page = copy_with_flip(cp.clone(), 4096 + 16 + 10)
+        std.sys.Fs.write_atomic("/bad_page.db", bad_page.view_of())?
+        let page_rejected = try {
+            let _ = duckblood.persist.load_database("/bad_page.db")?
+            false
+        } catch {
+            duckblood.types.SqlError { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert page_rejected
+        // Corrupt the header checksum: load_database rejects the block header.
+        let bad_header = copy_with_flip(cp, 21)
+        std.sys.Fs.write_atomic("/bad_header.db", bad_header.view_of())?
+        let header_rejected = try {
+            let _ = duckblood.persist.load_database("/bad_header.db")?
+            false
+        } catch {
+            duckblood.types.SqlError { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert header_rejected
+        // Raw DBLD9 snapshots remain readable as legacy checkpoints.
+        let legacy = duckblood.persist.encode_database(s.db)?
+        std.sys.Fs.write_atomic("/legacy.db", legacy.view_of())?
+        let legacy_db = duckblood.persist.load_database("/legacy.db")?
+        assert legacy_db.table("big")?.total_rows == 1200
+    }
+}
+
+test "block WAL records changed pages and recovers from torn or corrupt tails" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE big (id BIGINT, v BIGINT); INSERT INTO big SELECT range, range * 2 FROM range(1500); CREATE TABLE tail (id BIGINT, note VARCHAR); INSERT INTO tail VALUES (1, 'one');")?
+    provide { std.sys.MemFs } {
+        let path = "/walblocks.db"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let cp_buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+        let cp = std.bytes.Bytes.into_vec(move cp_buf)
+        let cp_pages = std.bytes.load_u32_le(cp.view_of(), 9).to_u64()
+        assert cp_pages >= 3
+        let _ = exec_script(mut s, "INSERT INTO tail VALUES (2, 'two');")?
+        duckblood.persist.append_wal(s.db, path)?
+        let wp = duckblood.persist.wal_path_for(path)
+        let w1_buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        let w1 = std.bytes.Bytes.into_vec(move w1_buf)
+        assert std.text.from_utf8_slice(w1[0..5])? == "DBLW2"
+        assert w1.len() >= 5 + 12 + 20
+        assert std.text.from_utf8_slice(w1[17..21])? == "DBP1"
+        let new_page_count = std.bytes.load_u32_le(w1.view_of(), 29).to_u64()
+        let changed_pages = std.bytes.load_u32_le(w1.view_of(), 33).to_u64()
+        // Only the changed tail page(s) are in the WAL, not every checkpoint page.
+        assert changed_pages >= 1 && changed_pages < cp_pages
+        assert new_page_count >= 1
+        assert duckblood.persist.recover_database(path)?.table("tail")?.total_rows == 2
+        assert duckblood.persist.load_database(path)?.table("tail")?.total_rows == 1
+        let _ = exec_script(mut s, "INSERT INTO tail VALUES (3, 'three');")?
+        duckblood.persist.append_wal(s.db, path)?
+        assert duckblood.persist.recover_database(path)?.table("tail")?.total_rows == 3
+        let good_buf = std.sys.Fs.read_regular_bounded(wp, std.u64.MAX)?
+        let good = std.bytes.Bytes.into_vec(move good_buf)
+        // A checksum-corrupt final WAL record stops replay at the previous record.
+        let bad_tail = copy_with_flip(good.clone(), good.len() - 1)
+        std.sys.Fs.write_atomic(wp, bad_tail.view_of())?
+        assert duckblood.persist.recover_database(path)?.table("tail")?.total_rows == 2
+        // A torn final record also stops at the previous committed record.
+        let torn = prefix_bytes(good, good.len() - 5)
+        std.sys.Fs.write_atomic(wp, torn.view_of())?
+        assert duckblood.persist.recover_database(path)?.table("tail")?.total_rows == 2
+        // Appending after the torn tail truncates it and records the new committed state.
+        let _ = exec_script(mut s, "INSERT INTO tail VALUES (4, 'four');")?
+        duckblood.persist.append_wal(s.db, path)?
+        assert duckblood.persist.recover_database(path)?.table("tail")?.total_rows == 4
+        // Checkpoint consolidation rewrites the block file with 4 rows and removes the WAL.
+        duckblood.persist.checkpoint_database(s.db, path)?
+        assert !std.sys.Fs.exists(wp)?
+        assert duckblood.persist.load_database(path)?.table("tail")?.total_rows == 4
+        assert duckblood.persist.recover_database(path)?.table("big")?.total_rows == 1500
+    }
+}

@@ -1,0 +1,114 @@
+namespace duckblood.temp_schema_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "TEMP schema shadowing qualification and drops" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1); CREATE TEMP TABLE t(a INTEGER); INSERT INTO t VALUES (2);")?
+    assert row_str(q(mut s, "SELECT a FROM t")?, 0) == "2"
+    assert row_str(q(mut s, "SELECT a FROM temp.main.t")?, 0) == "2"
+    assert row_str(q(mut s, "SELECT a FROM temp.t")?, 0) == "2"
+    assert row_str(q(mut s, "SELECT a FROM main.t")?, 0) == "1"
+    let _ = exec_script(mut s, "UPDATE t SET a = 20; UPDATE main.t SET a = 10;")?
+    assert row_str(q(mut s, "SELECT a FROM t")?, 0) == "20"
+    assert row_str(q(mut s, "SELECT a FROM main.t")?, 0) == "10"
+    let _ = exec_script(mut s, "DELETE FROM t;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM t")?, 0) == "0"
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM main.t")?, 0) == "1"
+    let _ = exec_script(mut s, "DROP TABLE temp.main.t;")?
+    assert row_str(q(mut s, "SELECT a FROM t")?, 0) == "10"
+    let _ = exec_script(mut s, "CREATE TEMPORARY TABLE main.x(i INTEGER); INSERT INTO x VALUES (7);")?
+    assert row_str(q(mut s, "SELECT i FROM temp.main.x")?, 0) == "7"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE p(v INTEGER); INSERT INTO p VALUES (5); CREATE TABLE p(v INTEGER); INSERT INTO main.p VALUES (9);")?
+    assert row_str(q(mut s, "SELECT v FROM p")?, 0) == "5"
+    assert row_str(q(mut s, "SELECT v FROM main.p")?, 0) == "9"
+    let _ = exec_script(mut s, "DROP TABLE p;")?
+    assert row_str(q(mut s, "SELECT v FROM p")?, 0) == "9"
+    assert expect_error(mut s, "CREATE TABLE temp.bad(i INTEGER)")
+    let _ = exec_script(mut s, "DROP TABLE main.p;")?
+    assert expect_error(mut s, "SELECT * FROM p")
+}
+
+test "TEMP view shadowing replace and persistence exclusion" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE VIEW v AS SELECT 1 AS x; CREATE TEMP VIEW v AS SELECT 2 AS x;")?
+    assert row_str(q(mut s, "SELECT x FROM v")?, 0) == "2"
+    assert row_str(q(mut s, "SELECT x FROM temp.main.v")?, 0) == "2"
+    assert row_str(q(mut s, "SELECT x FROM main.v")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE OR REPLACE TEMP VIEW v AS SELECT 3 AS x;")?
+    assert row_str(q(mut s, "SELECT x FROM temp.main.v")?, 0) == "3"
+    assert row_str(q(mut s, "SELECT x FROM main.v")?, 0) == "1"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE tp(a INTEGER); INSERT INTO tp VALUES (4); CREATE INDEX tpidx ON tp(a); CREATE TEMP TABLE tv AS SELECT 9 AS k;")?
+    provide { std.sys.MemFs } {
+        duckblood.persist.save_database(s.db, "/temp_excluded.dbld")?
+        let loaded = duckblood.persist.load_database("/temp_excluded.dbld")?
+        assert loaded.tables.len() == 0
+        assert loaded.views.len() == 1
+        assert loaded.indexes.len() == 0
+        assert !loaded.has_stored_table("temp.main.tp") && !loaded.has_stored_view("temp.main.v") && !loaded.has_stored_table("temp.main.tv")
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        assert row_str(q(mut s2, "SELECT x FROM v")?, 0) == "1"
+        assert expect_error(mut s2, "SELECT * FROM tp")
+    }
+}
+
+test "TEMP catalog isolation between sessions" {
+    let base = duckblood.executor.Session.new()
+    let _ = exec_script(mut base, "CREATE TABLE shared(v INTEGER); INSERT INTO shared VALUES (1);")?
+    let s1 = duckblood.executor.Session.new()
+    let s2 = duckblood.executor.Session.new()
+    s1.db = base.db.clone()
+    s2.db = base.db.clone()
+    let _ = exec_script(mut s1, "CREATE TEMP TABLE shared(v INTEGER); INSERT INTO shared VALUES (100); CREATE TEMP VIEW myview AS SELECT 7 AS x;")?
+    assert row_str(q(mut s1, "SELECT v FROM shared")?, 0) == "100"
+    assert row_str(q(mut s1, "SELECT v FROM main.shared")?, 0) == "1"
+    assert row_str(q(mut s2, "SELECT v FROM shared")?, 0) == "1"
+    assert expect_error(mut s2, "SELECT * FROM myview")
+    assert expect_error(mut s2, "SELECT * FROM temp.main.sharedv")
+    let _ = exec_script(mut s2, "CREATE TEMP TABLE shared(v INTEGER); INSERT INTO shared VALUES (200); CREATE TEMP VIEW myview AS SELECT 8 AS x;")?
+    assert row_str(q(mut s1, "SELECT v FROM shared")?, 0) == "100"
+    assert row_str(q(mut s1, "SELECT x FROM myview")?, 0) == "7"
+    assert row_str(q(mut s2, "SELECT v FROM shared")?, 0) == "200"
+    assert row_str(q(mut s2, "SELECT x FROM myview")?, 0) == "8"
+    let _ = exec_script(mut s2, "DROP TABLE shared;")?
+    assert row_str(q(mut s2, "SELECT v FROM shared")?, 0) == "1"
+    assert row_str(q(mut s1, "SELECT v FROM shared")?, 0) == "100"
+}

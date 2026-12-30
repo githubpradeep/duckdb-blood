@@ -1,0 +1,262 @@
+namespace duckblood.index_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => {
+                last = .Some(r)
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 {
+            out.push("|")
+        }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => {
+            failed = true
+        },
+    }
+    failed
+}
+
+test "CREATE INDEX metadata unique indexes DROP INDEX and transactions" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30);")?
+    let _ = exec_script(mut s, "CREATE INDEX idx_id ON t (id); CREATE INDEX idx_grp ON t (grp);")?
+    assert s.db.indexes.len() == 2
+    assert s.db.has_index("idx_id")
+    assert s.db.indexes[0].table == "t"
+    assert s.db.indexes[0].columns.len() == 1 && s.db.indexes[0].columns[0] == 0
+    assert !s.db.indexes[0].unique
+    assert expect_error(mut s, "CREATE INDEX idx_id ON t (id)")
+    assert !expect_error(mut s, "CREATE INDEX IF NOT EXISTS idx_id ON t (id)")
+    assert s.db.indexes.len() == 2
+    assert expect_error(mut s, "CREATE INDEX bad ON missing (id)")
+    assert expect_error(mut s, "CREATE INDEX bad ON t (missing)")
+    assert expect_error(mut s, "CREATE INDEX bad ON t (id, id)")
+    assert expect_error(mut s, "CREATE INDEX bad ON t ()")
+    // Unique index validates existing rows and enforces uniqueness for later inserts/updates.
+    let _ = exec_script(mut s, "CREATE UNIQUE INDEX uq_v ON t (v);")?
+    assert s.db.indexes.len() == 3
+    assert s.db.indexes[2].unique
+    assert s.db.table("t")?.unique_sets.len() == 2
+    assert expect_error(mut s, "INSERT INTO t VALUES (4, 'c', 20)")
+    let cnt = q(mut s, "SELECT COUNT(*) FROM t")?
+    assert row_str(cnt, 0) == "3"
+    assert expect_error(mut s, "UPDATE t SET v = 10 WHERE id = 2")
+    let v2 = q(mut s, "SELECT v FROM t WHERE id = 2")?
+    assert row_str(v2, 0) == "20"
+    let _ = exec_script(mut s, "CREATE TABLE uq_src (a BIGINT, b BIGINT); INSERT INTO uq_src VALUES (1, 1), (1, 1);")?
+    assert expect_error(mut s, "CREATE UNIQUE INDEX uq_ab ON uq_src (a, b)")
+    // Dropping the unique index removes its UNIQUE set and allows duplicates again.
+    let _ = exec_script(mut s, "DROP INDEX uq_v; INSERT INTO t VALUES (4, 'c', 20);")?
+    assert s.db.indexes.len() == 2
+    assert s.db.table("t")?.unique_sets.len() == 1
+    assert expect_error(mut s, "DROP INDEX uq_v")
+    assert !expect_error(mut s, "DROP INDEX IF EXISTS uq_v")
+    // DDL participates in transaction rollback.
+    let _ = exec_script(mut s, "BEGIN; CREATE INDEX tx_idx ON t (v); ROLLBACK;")?
+    assert !s.db.has_index("tx_idx")
+    let _ = exec_script(mut s, "BEGIN; DROP INDEX idx_id; ROLLBACK;")?
+    assert s.db.has_index("idx_id")
+    // DROP TABLE removes indexes attached to the table.
+    let _ = exec_script(mut s, "CREATE TABLE tmp (x BIGINT); CREATE INDEX tmp_idx ON tmp (x); DROP TABLE tmp;")?
+    assert !s.db.has_index("tmp_idx")
+}
+
+test "predicate-driven index scan plans and results" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'a', 40); CREATE INDEX idx_id ON t (id); CREATE INDEX idx_grp ON t (grp);")?
+    let plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id = 2")?[0])?.message
+    assert plan.contains("INDEX SCAN t AS t USING idx_id ON [2]")
+    assert plan.contains("FILTER (#0 = 2)")
+    let plan_expr = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id = 1 + 1")?[0])?.message
+    assert plan_expr.contains("INDEX SCAN t AS t USING idx_id ON [2]")
+    let one = q(mut s, "SELECT id, grp FROM t WHERE id = 2")?
+    assert one.rows() == 1 && row_str(one, 0) == "2|b"
+    let by_grp = q(mut s, "SELECT id FROM t WHERE grp = 'a' ORDER BY id")?
+    assert by_grp.rows() == 3
+    assert row_str(by_grp, 0) == "1" && row_str(by_grp, 2) == "4"
+    // Residual filter still applies after the index lookup.
+    let resid = q(mut s, "SELECT id FROM t WHERE id = 2 AND v > 100")?
+    assert resid.rows() == 0
+    let conflict = q(mut s, "SELECT id FROM t WHERE id = 1 AND id = 2")?
+    assert conflict.rows() == 0
+    // Null equality, OR, and column-to-column comparisons do not use the index;
+    // non-equality predicates do use the B+ tree range scan.
+    let nullq = q(mut s, "SELECT id FROM t WHERE id = NULL")?
+    assert nullq.rows() == 0
+    let or_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id = 1 OR id = 2")?[0])?.message
+    assert or_plan.contains("SCAN t AS t") && !or_plan.contains("INDEX SCAN")
+    let range_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id > 1")?[0])?.message
+    assert range_plan.contains("INDEX SCAN t AS t USING idx_id ON [> 1]")
+    let col_cmp_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id = v")?[0])?.message
+    assert col_cmp_plan.contains("SCAN t AS t") && !col_cmp_plan.contains("INDEX SCAN")
+    // Composite index uses the longest equality prefix.
+    let _ = exec_script(mut s, "CREATE TABLE c (a BIGINT, b BIGINT, payload VARCHAR); INSERT INTO c VALUES (1, 2, 'x'), (1, 3, 'y'), (2, 2, 'z'); CREATE INDEX idx_ab ON c (a, b);")?
+    let full_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT payload FROM c WHERE a = 1 AND b = 2")?[0])?.message
+    assert full_plan.contains("INDEX SCAN c AS c USING idx_ab ON [1, 2]")
+    let full = q(mut s, "SELECT payload FROM c WHERE a = 1 AND b = 2")?
+    assert full.rows() == 1 && row_str(full, 0) == "x"
+    let prefix_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT b FROM c WHERE a = 1 ORDER BY b")?[0])?.message
+    assert prefix_plan.contains("INDEX SCAN c AS c USING idx_ab ON [1]")
+    let prefix = q(mut s, "SELECT b FROM c WHERE a = 1 ORDER BY b")?
+    assert prefix.rows() == 2 && row_str(prefix, 0) == "2" && row_str(prefix, 1) == "3"
+    let nonprefix_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT a FROM c WHERE b = 2")?[0])?.message
+    assert nonprefix_plan.contains("SCAN c AS c") && !nonprefix_plan.contains("INDEX SCAN")
+    // Index lookup sees rows inserted/updated/deleted after index creation.
+    let _ = exec_script(mut s, "INSERT INTO t VALUES (5, 'b', 50); UPDATE t SET grp = 'z' WHERE id = 1; DELETE FROM t WHERE id = 3;")?
+    let after = q(mut s, "SELECT id FROM t WHERE grp = 'a' ORDER BY id")?
+    assert after.rows() == 1 && row_str(after, 0) == "4"
+    let del = q(mut s, "SELECT id FROM t WHERE id = 3")?
+    assert del.rows() == 0
+}
+
+test "indexes persist through DBLD7 checkpoints and WAL recovery" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, grp VARCHAR, v BIGINT); INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30); CREATE INDEX idx_id ON t (id); CREATE UNIQUE INDEX uq_v ON t (v);")?
+    provide { std.sys.MemFs } {
+        let path = "/idx.dbld"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let loaded = duckblood.persist.recover_database(path)?
+        assert loaded.indexes.len() == 2
+        assert loaded.indexes[0].name == "idx_id" && !loaded.indexes[0].unique
+        assert loaded.indexes[1].name == "uq_v" && loaded.indexes[1].unique
+        assert loaded.table("t")?.unique_sets.len() == 2
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let plan = s2.execute(duckblood.parser.parse_sql("EXPLAIN SELECT * FROM t WHERE id = 2")?[0])?.message
+        assert plan.contains("INDEX SCAN t AS t USING idx_id ON [2]")
+        let rows = q(mut s2, "SELECT id FROM t WHERE grp = 'a' ORDER BY id")?
+        assert rows.rows() == 2
+        assert expect_error(mut s2, "INSERT INTO t VALUES (4, 'c', 20)")
+        // WAL snapshot carries index metadata changes too.
+        let _ = exec_script(mut s2, "DROP INDEX uq_v; CREATE INDEX idx_grp ON t (grp); INSERT INTO t VALUES (4, 'c', 20);")?
+        duckblood.persist.append_wal(s2.db, path)?
+        let recovered = duckblood.persist.recover_database(path)?
+        assert recovered.indexes.len() == 2
+        assert recovered.has_index("idx_id") && recovered.has_index("idx_grp")
+        assert !recovered.has_index("uq_v")
+        assert recovered.table("t")?.total_rows == 4
+        // Checkpoint consolidation after WAL replay keeps the index catalog intact.
+        duckblood.persist.checkpoint_database(recovered.clone(), path)?
+        let final_db = duckblood.persist.recover_database(path)?
+        assert final_db.indexes.len() == 2
+        assert final_db.table("t")?.total_rows == 4
+        let s3 = duckblood.executor.Session.new()
+        s3.db = final_db
+        let rows3 = q(mut s3, "SELECT id FROM t WHERE grp = 'c'")?
+        assert rows3.rows() == 1 && row_str(rows3, 0) == "4"
+    }
+}
+
+
+test "B+ tree indexes support range composite prefix and tree updates" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE items (id BIGINT, grp VARCHAR, val BIGINT); INSERT INTO items SELECT range + 1, CASE WHEN range % 3 = 0 THEN 'a' WHEN range % 3 = 1 THEN 'b' ELSE 'c' END, (range + 1) * 10 FROM range(40); CREATE INDEX idx_id ON items (id); CREATE INDEX idx_gid ON items (grp, id);")?
+    let idx = s.db.index("idx_id")?
+    assert idx.tree.nodes.len() > 1
+    assert !idx.tree.nodes[idx.tree.root].leaf
+    let bounds: Vec<duckblood.storage.IndexBoundValue> = [duckblood.storage.IndexBoundValue { key_index: 0, op: .Gt, value: .Int(38) }]
+    let row_ids = idx.tree.lookup_bounds(bounds)
+    assert row_ids.len() == 2
+    assert row_ids[0] == 38 && row_ids[1] == 39
+    let range_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM items WHERE id > 38 ORDER BY id")?[0])?.message
+    assert range_plan.contains("INDEX SCAN items AS items USING idx_id ON [> 38]")
+    let gt = q(mut s, "SELECT id FROM items WHERE id > 38 ORDER BY id")?
+    assert gt.rows() == 2 && row_str(gt, 0) == "39" && row_str(gt, 1) == "40"
+    let between = q(mut s, "SELECT id FROM items WHERE id >= 10 AND id <= 12 ORDER BY id")?
+    assert between.rows() == 3 && row_str(between, 0) == "10" && row_str(between, 2) == "12"
+    let before = q(mut s, "SELECT id FROM items WHERE id < 3 ORDER BY id")?
+    assert before.rows() == 2 && row_str(before, 0) == "1" && row_str(before, 1) == "2"
+    let btwn = q(mut s, "SELECT id FROM items WHERE id BETWEEN 20 AND 22 ORDER BY id")?
+    assert btwn.rows() == 3 && row_str(btwn, 0) == "20" && row_str(btwn, 2) == "22"
+    // Composite index: equality prefix + range on the next key, and leading-column range.
+    let comp_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM items WHERE grp = 'b' AND id > 34 ORDER BY id")?[0])?.message
+    assert comp_plan.contains("INDEX SCAN items AS items USING idx_gid")
+    let comp = q(mut s, "SELECT id FROM items WHERE grp = 'b' AND id > 34 ORDER BY id")?
+    assert comp.rows() == 2 && row_str(comp, 0) == "35" && row_str(comp, 1) == "38"
+    let prefix = q(mut s, "SELECT id FROM items WHERE grp = 'c' ORDER BY id")?
+    assert prefix.rows() == 13 && row_str(prefix, 0) == "3" && row_str(prefix, 12) == "39"
+    let lead_range_plan = s.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM items WHERE grp > 'b' ORDER BY id")?[0])?.message
+    assert lead_range_plan.contains("INDEX SCAN items AS items USING idx_gid")
+    let lead_range = q(mut s, "SELECT id FROM items WHERE grp > 'b' ORDER BY id")?
+    assert lead_range.rows() == 13 && row_str(lead_range, 0) == "3" && row_str(lead_range, 12) == "39"
+    let comp_between = q(mut s, "SELECT id FROM items WHERE grp = 'b' AND id BETWEEN 20 AND 23 ORDER BY id")?
+    assert comp_between.rows() == 2 && row_str(comp_between, 0) == "20" && row_str(comp_between, 1) == "23"
+    // DML rebuilds the index tree so subsequent range scans see new/deleted/updated rows.
+    let _ = exec_script(mut s, "INSERT INTO items VALUES (100, 'z', 1000); UPDATE items SET id = 200 WHERE id = 1; DELETE FROM items WHERE id = 40;")?
+    let idx_after = s.db.index("idx_id")?
+    assert idx_after.tree.nodes.len() > 1
+    let high = q(mut s, "SELECT id FROM items WHERE id > 99 ORDER BY id")?
+    assert high.rows() == 2 && row_str(high, 0) == "100" && row_str(high, 1) == "200"
+    let gone = q(mut s, "SELECT id FROM items WHERE id = 40")?
+    assert gone.rows() == 0
+    let moved = q(mut s, "SELECT id FROM items WHERE id = 200")?
+    assert moved.rows() == 1 && row_str(moved, 0) == "200"
+}
+
+test "B+ tree index structures persist through DBLD8 and WAL recovery" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TABLE big (id BIGINT, tag VARCHAR); INSERT INTO big SELECT range + 1, CASE WHEN range % 2 = 0 THEN 'even' ELSE 'odd' END FROM range(40); CREATE INDEX big_idx ON big (id); CREATE INDEX big_tag ON big (tag, id);")?
+    provide { std.sys.MemFs } {
+        let path = "/btree.dbld"
+        duckblood.persist.checkpoint_database(s.db, path)?
+        let loaded = duckblood.persist.recover_database(path)?
+        let idx = loaded.index("big_idx")?
+        assert idx.tree.nodes.len() > 1
+        assert !idx.tree.nodes[idx.tree.root].leaf
+        let tag_idx = loaded.index("big_tag")?
+        assert tag_idx.tree.nodes.len() > 1
+        let s2 = duckblood.executor.Session.new()
+        s2.db = loaded
+        let plan = s2.execute(duckblood.parser.parse_sql("EXPLAIN SELECT id FROM big WHERE id > 35")?[0])?.message
+        assert plan.contains("INDEX SCAN big AS big USING big_idx ON [> 35]")
+        let rows = q(mut s2, "SELECT id FROM big WHERE id > 35 ORDER BY id")?
+        assert rows.rows() == 5 && row_str(rows, 0) == "36" && row_str(rows, 4) == "40"
+        let odd_high = q(mut s2, "SELECT id FROM big WHERE tag = 'odd' AND id > 35 ORDER BY id")?
+        assert odd_high.rows() == 3 && row_str(odd_high, 0) == "36" && row_str(odd_high, 2) == "40"
+        let _ = exec_script(mut s2, "INSERT INTO big VALUES (41, 'odd'); UPDATE big SET id = 50 WHERE id = 41; DELETE FROM big WHERE id = 1;")?
+        duckblood.persist.append_wal(s2.db, path)?
+        let recovered = duckblood.persist.recover_database(path)?
+        let ridx = recovered.index("big_idx")?
+        assert ridx.tree.nodes.len() > 1
+        assert !ridx.tree.nodes[ridx.tree.root].leaf
+        let s3 = duckblood.executor.Session.new()
+        s3.db = recovered.clone()
+        let r50 = q(mut s3, "SELECT id FROM big WHERE id = 50")?
+        assert r50.rows() == 1 && row_str(r50, 0) == "50"
+        let r1 = q(mut s3, "SELECT id FROM big WHERE id = 1")?
+        assert r1.rows() == 0
+        duckblood.persist.checkpoint_database(recovered.clone(), path)?
+        let final_db = duckblood.persist.recover_database(path)?
+        let fidx = final_db.index("big_idx")?
+        assert fidx.tree.nodes.len() > 1
+    }
+}

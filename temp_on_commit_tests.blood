@@ -1,0 +1,97 @@
+namespace duckblood.temp_on_commit_tests
+
+priv fn exec_script(mut s: duckblood.executor.Session, sql: str) -> Option<duckblood.types.ResultSet> fails { duckblood.types.SqlError } {
+    let stmts = duckblood.parser.parse_sql(sql)?
+    let last: Option<duckblood.types.ResultSet> = .None
+    for st in stmts {
+        let outcome = s.execute(st)?
+        match outcome.result {
+            .Some(r) => last = .Some(r),
+            .None => (),
+        }
+    }
+    last
+}
+
+priv fn q(mut s: duckblood.executor.Session, sql: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match exec_script(mut s, sql)? {
+        .Some(r) => r,
+        .None => duckblood.types.ResultSet.empty(duckblood.types.Schema.empty()),
+    }
+}
+
+priv fn row_str(r: duckblood.types.ResultSet, row: u64) -> str {
+    let out = ""
+    for c in 0..r.schema.fields.len() {
+        if c > 0 { out.push("|") }
+        out.push(r.cell(c, row).to_sql())
+    }
+    out
+}
+
+priv fn expect_error(mut s: duckblood.executor.Session, sql: str) -> bool {
+    let failed = false
+    try {
+        let _ = exec_script(mut s, sql)?
+    } catch {
+        duckblood.types.SqlError { .. } => failed = true,
+    }
+    failed
+}
+
+test "CREATE TEMP TABLE ON COMMIT PRESERVE and DELETE ROWS" {
+    let s = duckblood.executor.Session.new()
+    let _ = exec_script(mut s, "CREATE TEMP TABLE pres(i INTEGER) ON COMMIT PRESERVE ROWS; INSERT INTO pres VALUES (1); BEGIN; INSERT INTO pres VALUES (2); COMMIT;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM pres")?, 0) == "2"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE del(i INTEGER) ON COMMIT DELETE ROWS; INSERT INTO del VALUES (1);")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM del")?, 0) == "1"
+    let _ = exec_script(mut s, "BEGIN; INSERT INTO del VALUES (2);")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM del")?, 0) == "2"
+    let _ = exec_script(mut s, "COMMIT;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM del")?, 0) == "0"
+    let _ = exec_script(mut s, "INSERT INTO del VALUES (3); BEGIN; INSERT INTO del VALUES (4); ROLLBACK;")?
+    assert row_str(q(mut s, "SELECT i FROM del")?, 0) == "3"
+    let _ = exec_script(mut s, "BEGIN; UPDATE del SET i = 30; COMMIT;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM del")?, 0) == "0"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE dctas ON COMMIT DELETE ROWS AS SELECT 5 AS v;")?
+    assert row_str(q(mut s, "SELECT v FROM dctas")?, 0) == "5"
+    let _ = exec_script(mut s, "BEGIN; COMMIT;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dctas")?, 0) == "0"
+    let _ = exec_script(mut s, "CREATE TEMP TABLE dpost AS SELECT 7 AS v ON COMMIT DELETE ROWS;")?
+    let _ = exec_script(mut s, "BEGIN; COMMIT;")?
+    assert row_str(q(mut s, "SELECT COUNT(*) FROM dpost")?, 0) == "0"
+    let _ = exec_script(mut s, "BEGIN; CREATE TEMP TABLE newdel(i INTEGER) ON COMMIT DELETE ROWS; INSERT INTO newdel VALUES (1); ROLLBACK;")?
+    assert expect_error(mut s, "SELECT * FROM newdel")
+    assert expect_error(mut s, "CREATE TABLE bad(i INTEGER) ON COMMIT PRESERVE ROWS")
+    assert expect_error(mut s, "CREATE TEMP TABLE bad2(i INTEGER) ON COMMIT DROP")
+    assert expect_error(mut s, "CREATE TEMP TABLE bad3(i INTEGER) ON COMMIT SOMETHING")
+}
+
+test "schema DDL and temporary schema rejection" {
+    let s = duckblood.executor.Session.new()
+    assert s.db.has_schema("main")
+    let _ = exec_script(mut s, "CREATE SCHEMA s1;")?
+    assert s.db.has_schema("s1")
+    assert expect_error(mut s, "CREATE SCHEMA s1")
+    let _ = exec_script(mut s, "CREATE SCHEMA IF NOT EXISTS s1; CREATE OR REPLACE SCHEMA s1;")?
+    let _ = exec_script(mut s, "CREATE TEMP TABLE keep(v INTEGER); INSERT INTO keep VALUES (9); CREATE SCHEMA temp;")?
+    assert s.db.has_schema("temp")
+    let _ = exec_script(mut s, "DROP SCHEMA temp CASCADE;")?
+    assert !s.db.has_schema("temp")
+    assert row_str(q(mut s, "SELECT v FROM keep")?, 0) == "9"
+    let _ = exec_script(mut s, "DROP SCHEMA s1 RESTRICT;")?
+    assert !s.db.has_schema("s1")
+    assert expect_error(mut s, "DROP SCHEMA s1")
+    let _ = exec_script(mut s, "DROP SCHEMA IF EXISTS s1;")?
+    assert expect_error(mut s, "DROP SCHEMA main")
+    assert expect_error(mut s, "CREATE TEMPORARY SCHEMA zzz")
+    assert expect_error(mut s, "CREATE TEMP SCHEMA IF NOT EXISTS zzz")
+    assert expect_error(mut s, "CREATE OR REPLACE TEMPORARY SCHEMA temp.zzz")
+    provide { std.sys.MemFs } {
+        let _ = exec_script(mut s, "CREATE SCHEMA persisted;")?
+        duckblood.persist.save_database(s.db, "/schemas.dbld")?
+        let loaded = duckblood.persist.load_database("/schemas.dbld")?
+        assert loaded.has_schema("main") && loaded.has_schema("persisted") && !loaded.has_schema("tmp_schema")
+        assert !loaded.has_schema("temp")
+    }
+}
