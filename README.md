@@ -38,6 +38,7 @@ cd examples/olap_arena
 ./setup.sh
 ./run_demo.sh --open           # writes out/index.html + out/results.json
 ./record_video.sh              # optional: writes media/olap_arena_demo.mp4 (Chrome+ffmpeg)
+./record_terminal_video.sh     # optional: writes media/terminal_demo.mp4 (real CLI capture replay)
 ```
 
 The demo is a correctness/portability showcase — DuckDB remains dramatically faster; see [examples/olap_arena/README.md](examples/olap_arena/README.md).

@@ -61,7 +61,8 @@ Outputs:
 
 - `examples/olap_arena/out/index.html` — self-contained visual dashboard
 - `examples/olap_arena/out/results.json` — timings, query text, result previews, match flags
-- Optional video: `./record_video.sh` (needs Chrome/Chromium + `ffmpeg`) writes `media/olap_arena_demo.mp4` and poster; Playwright is installed into the demo venv on demand
+- Optional dashboard video: `./record_video.sh` (needs Chrome/Chromium + `ffmpeg`) writes `media/olap_arena_demo.mp4` and poster; Playwright is installed into the demo venv on demand
+- Optional terminal side-by-side video: `./record_terminal_video.sh` runs both real CLIs, verifies results, and writes `media/terminal_demo.mp4` + poster; downloads DuckDB CLI v2.0.1 into the demo venv if missing
 
 The demo installs the DuckDB Python package inside `examples/olap_arena/.venv` (not into the system Python) and generates deterministic CSV fixtures in `examples/olap_arena/data/`.
 

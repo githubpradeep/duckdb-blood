@@ -14,3 +14,5 @@ examples/olap_arena/.venv/
 examples/olap_arena/data/
 examples/olap_arena/out/
 .DS_Store
+__pycache__/
+*.pyc

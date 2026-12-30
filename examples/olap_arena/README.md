@@ -30,6 +30,16 @@ cd examples/olap_arena
 
 Recording uses an installed Chrome/Chromium via Playwright (installed into `.venv` on demand from `requirements-video.txt`) and system `ffmpeg`. Run `run_demo.sh` first so `out/index.html` exists. Optional flags: `record_video.sh --keep-raw`, `record_video.sh --html PATH --out PATH`.
 
+### Record the terminal side-by-side video
+
+```sh
+./record_terminal_video.sh
+# -> media/terminal_demo.mp4        (H.264, 1440x1000, 25 fps)
+# -> media/terminal_demo_poster.png
+```
+
+This runs both real CLIs (`duckdb` and `duckblood`) over the same CSV-backed databases, verifies result rows, then records a terminal-style side-by-side replay of the actual captured command output with live typing/output reveal, timing badges, match verdicts and a final summary slide. If the DuckDB CLI is not present, the script downloads DuckDB CLI v2.0.1 into `.venv/bin/duckdb` (macOS/Linux); alternatively set `DUCKDB_CLI=/path/to/duckdb`. It also needs Chrome/Chromium, Playwright and `ffmpeg`.
+
 ## Options
 
 ```sh
@@ -80,6 +90,11 @@ examples/olap_arena/
   dashboard_template.html  self-contained visual dashboard template
   record_video.sh          wrapper to record the dashboard video
   record_video.py          Playwright screen recording + ffmpeg H.264 encoding
+  terminal_demo.py         runs both CLIs, verifies results, builds terminal_demo.html
+  terminal_template.html   terminal-style side-by-side replay template
+  record_terminal_video.sh wrapper to record the terminal video
+  record_terminal_video.py Playwright screen recording + ffmpeg H.264 encoding
+  media/                   recorded demo videos and posters
   generate_data.py         deterministic CSV dataset generator
   requirements.txt         DuckDB Python dependency
   requirements-video.txt   optional Playwright dependency for video recording

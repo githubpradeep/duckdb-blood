@@ -2,7 +2,7 @@ SHELL := /bin/sh
 PREFIX ?= $(HOME)/.local/bin
 VERSION := 0.1.0
 
-.PHONY: build check lint test install demo video dist clean
+.PHONY: build check lint test install demo video dashboard-video terminal-video dist clean
 
 build:
 	blood build
@@ -23,10 +23,15 @@ demo:
 	./examples/olap_arena/setup.sh
 	./examples/olap_arena/run_demo.sh --open
 
-video:
+dashboard-video:
 	./examples/olap_arena/setup.sh
 	./examples/olap_arena/run_demo.sh
 	./examples/olap_arena/record_video.sh
+
+terminal-video:
+	./examples/olap_arena/record_terminal_video.sh
+
+video: dashboard-video terminal-video
 
 dist:
 	rm -rf dist
