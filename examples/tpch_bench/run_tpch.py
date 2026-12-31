@@ -117,20 +117,30 @@ def ensure_duckdb_db(duckdb_cli: Path, data_dir: Path, db_path: Path, scale: str
     stamp.write_text(scale + "\n")
 
 
+DATE_CASTS = [
+    "ALTER TABLE lineitem ALTER COLUMN l_shipdate TYPE DATE;",
+    "ALTER TABLE lineitem ALTER COLUMN l_commitdate TYPE DATE;",
+    "ALTER TABLE lineitem ALTER COLUMN l_receiptdate TYPE DATE;",
+    "ALTER TABLE orders ALTER COLUMN o_orderdate TYPE DATE;",
+]
+
+
 def ensure_duckblood_db(binary: Path, data_dir: Path, db_path: Path, scale: str) -> None:
     stamp = data_dir / "duckblood.stamp"
-    if db_path.exists() and stamp.exists() and stamp.read_text().strip() == scale:
+    stamp_value = "dates-v1:" + scale
+    if db_path.exists() and stamp.exists() and stamp.read_text().strip() == stamp_value:
         return
     if db_path.exists():
         db_path.unlink()
     cmd = [str(binary), "--db", str(db_path)]
     for t in TABLES:
         cmd.extend(["--csv", f"{t}={data_dir / (t + '.csv')}"])
-    cmd.extend(["-c", "SELECT COUNT(*) FROM lineitem;"])
+    # Match the DATE schema that DuckDB's read_csv_auto/dbgen gives these TPC-H columns.
+    cmd.extend(["-c", " ".join(DATE_CASTS) + " SELECT COUNT(*) FROM lineitem;"])
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"duckblood TPC-H load failed:\n{proc.stderr}")
-    stamp.write_text(scale + "\n")
+    stamp.write_text(stamp_value + "\n")
 
 
 def parse_duckblood_table(text: str) -> list[list[str]]:

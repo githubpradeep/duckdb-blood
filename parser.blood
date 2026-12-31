@@ -945,7 +945,20 @@ fn parse_primary(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { d
             let _ = p.advance() // (
             let args: Vec<u64> = []
             let named_args: Vec<(str, u64)> = []
-            if !p.is_sym(")") {
+            if (duckblood.types.eq_name(name, "substring") || duckblood.types.eq_name(name, "substr")) && !p.is_sym(")") {
+                let first = parse_expr(mut p, mut a)?
+                args.push(first)
+                if p.eat_kw("FROM") {
+                    args.push(parse_expr(mut p, mut a)?)
+                    if p.eat_kw("FOR") {
+                        args.push(parse_expr(mut p, mut a)?)
+                    }
+                } else {
+                    while p.eat_sym(",") {
+                        args.push(parse_expr(mut p, mut a)?)
+                    }
+                }
+            } else if !p.is_sym(")") {
                 loop {
                     if p.peek().kind == .Word && (p.peek_at(1).text == ":=" || p.peek_at(1).text == "=") {
                         let aname = duckblood.types.ascii_lower(p.expect_word()?)
@@ -980,20 +993,34 @@ fn parse_primary(mut p: Parser, mut a: duckblood.ast.ExprArena) -> u64 fails { d
                 star = true
             } else if !p.is_sym(")") {
                 distinct = p.eat_kw("DISTINCT")
-                loop {
-                    if p.peek().kind == .Word && (p.peek_at(1).text == ":=" || p.peek_at(1).text == "=") {
-                        let aname = duckblood.types.ascii_lower(p.expect_word()?)
-                        let _ = p.advance()
-                        let aval = parse_expr(mut p, mut a)?
-                        args.push(aval)
-                        named_args.push((aname, aval))
-                    } else {
+                if (duckblood.types.eq_name(name, "substring") || duckblood.types.eq_name(name, "substr")) && !distinct {
+                    args.push(parse_expr(mut p, mut a)?)
+                    if p.eat_kw("FROM") {
                         args.push(parse_expr(mut p, mut a)?)
+                        if p.eat_kw("FOR") {
+                            args.push(parse_expr(mut p, mut a)?)
+                        }
+                    } else {
+                        while p.eat_sym(",") {
+                            args.push(parse_expr(mut p, mut a)?)
+                        }
                     }
-                    if p.eat_sym(",") {
-                        continue
+                } else {
+                    loop {
+                        if p.peek().kind == .Word && (p.peek_at(1).text == ":=" || p.peek_at(1).text == "=") {
+                            let aname = duckblood.types.ascii_lower(p.expect_word()?)
+                            let _ = p.advance()
+                            let aval = parse_expr(mut p, mut a)?
+                            args.push(aval)
+                            named_args.push((aname, aval))
+                        } else {
+                            args.push(parse_expr(mut p, mut a)?)
+                        }
+                        if p.eat_sym(",") {
+                            continue
+                        }
+                        break
                     }
-                    break
                 }
             }
             let arg_order: Vec<duckblood.ast.OrderItem> = []

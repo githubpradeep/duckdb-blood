@@ -1,5 +1,27 @@
 namespace duckblood.eval
 
+fn in_values_result(x: duckblood.types.Value, vals: Vec<duckblood.types.Value>, negated: bool) -> duckblood.types.Value {
+    if x.is_null() {
+        return duckblood.types.Value.Null
+    }
+    let found = false
+    let saw_null = false
+    for y in vals {
+        if y.is_null() {
+            saw_null = true
+        } else if duckblood.types.compare_values(x, y) == .Equal {
+            found = true
+        }
+    }
+    if found {
+        .Bool(!negated)
+    } else if saw_null {
+        duckblood.types.Value.Null
+    } else {
+        .Bool(negated)
+    }
+}
+
 fn plan_has_outer_ref(plan: duckblood.plan.QueryPlan) -> bool {
     for node in plan.exprs.nodes {
         if node.kind is .OuterColumn { .. } {
@@ -90,6 +112,51 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
         },
         .Binary { op, left, right } => {
             let a = eval_with_env(arena, left, chunk, row, mut db, outer)?
+            if op == .And {
+                match a {
+                    .Bool(false) => return .Bool(false),
+                    .Bool(true) => {
+                        let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
+                        return match b {
+                            .Bool(v) => .Bool(v),
+                            .Null => .Null,
+                            _ => binary_value_typed(op, a, b, arena.nodes[id].ty)?,
+                        }
+                    },
+                    .Null => {
+                        let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
+                        return match b {
+                            .Bool(false) => .Bool(false),
+                            .Bool(true) => .Null,
+                            .Null => .Null,
+                            _ => binary_value_typed(op, a, b, arena.nodes[id].ty)?,
+                        }
+                    },
+                    _ => (),
+                }
+            } else if op == .Or {
+                match a {
+                    .Bool(true) => return .Bool(true),
+                    .Bool(false) => {
+                        let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
+                        return match b {
+                            .Bool(v) => .Bool(v),
+                            .Null => .Null,
+                            _ => binary_value_typed(op, a, b, arena.nodes[id].ty)?,
+                        }
+                    },
+                    .Null => {
+                        let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
+                        return match b {
+                            .Bool(true) => .Bool(true),
+                            .Bool(false) => .Null,
+                            .Null => .Null,
+                            _ => binary_value_typed(op, a, b, arena.nodes[id].ty)?,
+                        }
+                    },
+                    _ => (),
+                }
+            }
             let b = eval_with_env(arena, right, chunk, row, mut db, outer)?
             binary_value_typed(op, a, b, arena.nodes[id].ty)?
         },
@@ -216,12 +283,41 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             value
         },
         .Exists { subplan, negated } => {
+            let plan = arena.subplans[subplan]
+            let uncorrelated = !plan_has_outer_ref(plan)
+            let cache_key = if uncorrelated { "EXISTS:${duckblood.plan.explain(plan)}" } else { "" }
+            if uncorrelated {
+                for pair in db.scalar_cache {
+                    if pair.0 == cache_key {
+                        match pair.1 {
+                            .Bool(has) => return .Bool(if negated { !has } else { has }),
+                            _ => (),
+                        }
+                    }
+                }
+            }
             let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
             let has = res.chunk.row_count > 0
+            if uncorrelated {
+                db.scalar_cache.push((cache_key, duckblood.types.Value.Bool(has)))
+            }
             .Bool(if negated { !has } else { has })
         },
         .InSubquery { arg, subplan, negated } => {
             let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
+            let plan = arena.subplans[subplan]
+            let uncorrelated = !plan_has_outer_ref(plan)
+            let cache_key = if uncorrelated { "IN:${duckblood.plan.explain(plan)}" } else { "" }
+            if uncorrelated {
+                for pair in db.scalar_cache {
+                    if pair.0 == cache_key {
+                        match pair.1 {
+                            .List(vals) => return in_values_result(x, vals, negated),
+                            _ => (),
+                        }
+                    }
+                }
+            }
             let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
             if res.schema.fields.len() != 1 {
                 fail duckblood.types.SqlError { message: "IN subquery must return exactly one column" }
@@ -229,23 +325,14 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             if x.is_null() {
                 duckblood.types.Value.Null
             } else {
-                let found = false
-                let saw_null = false
+                let vals: Vec<duckblood.types.Value> = []
                 for r in 0..res.chunk.row_count {
-                    let y = res.chunk.cell(0, r)
-                    if y.is_null() {
-                        saw_null = true
-                    } else if duckblood.types.compare_values(x, y) == .Equal {
-                        found = true
-                    }
+                    vals.push(res.chunk.cell(0, r))
                 }
-                if found {
-                    .Bool(!negated)
-                } else if saw_null {
-                    duckblood.types.Value.Null
-                } else {
-                    .Bool(negated)
+                if uncorrelated {
+                    db.scalar_cache.push((cache_key, duckblood.types.Value.List(vals.clone())))
                 }
+                in_values_result(x, vals, negated)
             }
         },
     }

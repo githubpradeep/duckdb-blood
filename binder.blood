@@ -5642,11 +5642,43 @@ fn collect_reorder_edges(src: duckblood.ast.ExprArena, id: u64, schemas: Vec<duc
     }
 }
 
+fn collect_where_reorder_edges(src: duckblood.ast.ExprArena, id: u64, schemas: Vec<duckblood.types.Schema>, mut edges: Vec<ReorderEdge>) {
+    match src.nodes[id] {
+        .Binary { op, left, right } => {
+            if op == .And {
+                collect_where_reorder_edges(src, left, schemas.clone(), mut edges)
+                collect_where_reorder_edges(src, right, schemas, mut edges)
+            } else if op == .Eq {
+                match src.nodes[left] {
+                    .Column { table: t1, name: n1 } => match src.nodes[right] {
+                        .Column { table: t2, name: n2 } => {
+                            match resolve_reorder_col(schemas.clone(), t1, n1) {
+                                .Some(a) => match resolve_reorder_col(schemas, t2, n2) {
+                                    .Some(b) => {
+                                        if a.0 != b.0 {
+                                            edges.push(ReorderEdge { la: a.0, ca: a.1, lb: b.0, cb: b.1, used: false })
+                                        }
+                                    },
+                                    .None => (),
+                                },
+                                .None => (),
+                            }
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
 /// Statistics-driven join-order pass for chains of 3+ base-table inner/cross joins with simple
 /// column-equality ON conjuncts. Leaves are ordered greedily by table row count (smallest first,
 /// preferring leaves connected to the already-joined set); a final projection restores the
 /// original FROM column order so parent expressions remain valid.
-fn try_bind_reordered_joins(db: duckblood.storage.Database, first: duckblood.ast.TableRef, joins: Vec<duckblood.ast.JoinClause>, src: duckblood.ast.ExprArena, mut nodes: Vec<duckblood.plan.PlanNode>, mut exprs: duckblood.plan.BoundExprArena) -> Option<u64> fails { duckblood.types.SqlError } {
+fn try_bind_reordered_joins(db: duckblood.storage.Database, first: duckblood.ast.TableRef, joins: Vec<duckblood.ast.JoinClause>, where_expr: Option<u64>, src: duckblood.ast.ExprArena, mut nodes: Vec<duckblood.plan.PlanNode>, mut exprs: duckblood.plan.BoundExprArena) -> Option<u64> fails { duckblood.types.SqlError } {
     if joins.len() < 2 {
         return .None
     }
@@ -5683,6 +5715,10 @@ fn try_bind_reordered_joins(db: duckblood.storage.Database, first: duckblood.ast
             },
             .None => (),
         }
+    }
+    match where_expr {
+        .Some(we) => collect_where_reorder_edges(src, we, schemas.clone(), mut edges),
+        .None => (),
     }
     let chosen: Vec<bool> = []
     for _ in 0..n {
@@ -5823,7 +5859,7 @@ fn bind_select(db: duckblood.storage.Database, stmt: duckblood.ast.SelectStmt, s
     let using_indices: Vec<u64> = []
     if stmt.from is .Some(tr) {
         let hint = if stmt.joins.len() == 0 { scan_hint_for_select(stmt, tr, src) } else { no_scan_hint() }
-        let reordered = try_bind_reordered_joins(db, tr.clone(), stmt.joins.clone(), src, mut nodes, mut exprs)?
+        let reordered = try_bind_reordered_joins(db, tr.clone(), stmt.joins.clone(), stmt.where_expr, src, mut nodes, mut exprs)?
         match reordered {
             .Some(r) => {
                 root = r

@@ -47,7 +47,7 @@ cd examples/olap_arena
 ./record_terminal_video.sh     # optional: writes media/terminal_demo.mp4 (real CLI capture replay)
 ```
 
-The OLAP Arena demo is a **custom four-query showcase** (not an industry-standard benchmark); see [examples/olap_arena/README.md](examples/olap_arena/README.md). Industry-standard TPC-H readiness is tracked with the unmodified 22 official queries in [examples/tpch_bench/README.md](examples/tpch_bench/README.md), and performance work is tracked in [PERFORMANCE_GOAL.md](PERFORMANCE_GOAL.md).
+The OLAP Arena demo is a **custom four-query showcase** (not an industry-standard benchmark); see [examples/olap_arena/README.md](examples/olap_arena/README.md). Industry-standard TPC-H readiness is tracked with the unmodified 22 official queries in [examples/tpch_bench/README.md](examples/tpch_bench/README.md) (currently 22/22 result-match at SF 0.01; correlated-subquery queries still need performance work), and performance work is tracked in [PERFORMANCE_GOAL.md](PERFORMANCE_GOAL.md).
 
 ## Try it
 

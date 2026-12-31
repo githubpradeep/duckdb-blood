@@ -529,6 +529,20 @@ struct RefSpan {
     max_col: u64
 }
 
+fn plan_has_outer_ref(plan: duckblood.plan.QueryPlan) -> bool {
+    for node in plan.exprs.nodes {
+        if node.kind is .OuterColumn { .. } {
+            return true
+        }
+    }
+    for sp in plan.exprs.subplans {
+        if plan_has_outer_ref(sp) {
+            return true
+        }
+    }
+    false
+}
+
 fn span_of(a: duckblood.plan.BoundExprArena, id: u64) -> RefSpan {
     match a.nodes[id].kind {
         .Const(_) => RefSpan { has_col: false, min_col: 0, max_col: 0 },
@@ -580,8 +594,28 @@ fn span_of(a: duckblood.plan.BoundExprArena, id: u64) -> RefSpan {
                 .None => acc2,
             }
         },
-        .ScalarSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => RefSpan { has_col: false, min_col: 0, max_col: 0 },
-        .InSubquery { arg, .. } => span_of(a, arg),
+        .OuterColumn { .. } => RefSpan { has_col: false, min_col: 0, max_col: 0 },
+        .ScalarSubquery { subplan } => {
+            if subplan < a.subplans.len() && plan_has_outer_ref(a.subplans[subplan]) {
+                RefSpan { has_col: true, min_col: 0, max_col: std.u64.MAX }
+            } else {
+                RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            }
+        },
+        .Exists { subplan, .. } => {
+            if subplan < a.subplans.len() && plan_has_outer_ref(a.subplans[subplan]) {
+                RefSpan { has_col: true, min_col: 0, max_col: std.u64.MAX }
+            } else {
+                RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            }
+        },
+        .InSubquery { arg, subplan, .. } => {
+            if subplan < a.subplans.len() && plan_has_outer_ref(a.subplans[subplan]) {
+                RefSpan { has_col: true, min_col: 0, max_col: std.u64.MAX }
+            } else {
+                span_of(a, arg)
+            }
+        },
     }
 }
 
@@ -695,11 +729,130 @@ fn remap(mut a: duckblood.plan.BoundExprArena, id: u64, delta: i64) -> u64 {
     }
 }
 
+fn or_branches(a: duckblood.plan.BoundExprArena, id: u64, mut out: Vec<u64>) {
+    match a.nodes[id].kind {
+        .Binary { op: .Or, left, right } => {
+            or_branches(a, left, mut out)
+            or_branches(a, right, mut out)
+        },
+        _ => out.push(id),
+    }
+}
+
+fn branch_cross_pair(a: duckblood.plan.BoundExprArena, id: u64, left_width: u64) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<u64> = []
+    conjuncts(a, id, mut parts)
+    for part in parts {
+        match a.nodes[part].kind {
+            .Binary { op: .Eq, left, right } => {
+                let ls = span_of(a, left)
+                let rs = span_of(a, right)
+                if ls.has_col && ls.min_col == ls.max_col && rs.has_col && rs.min_col == rs.max_col {
+                    if ls.max_col < left_width && rs.min_col >= left_width {
+                        return .Some((left, right, ls.min_col, rs.min_col))
+                    } else if rs.max_col < left_width && ls.min_col >= left_width {
+                        return .Some((right, left, rs.min_col, ls.min_col))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn branch_has_cross_pair(a: duckblood.plan.BoundExprArena, id: u64, left_width: u64, lc: u64, rc: u64) -> bool {
+    let parts: Vec<u64> = []
+    conjuncts(a, id, mut parts)
+    for part in parts {
+        match a.nodes[part].kind {
+            .Binary { op: .Eq, left, right } => {
+                let ls = span_of(a, left)
+                let rs = span_of(a, right)
+                if ls.has_col && ls.min_col == ls.max_col && rs.has_col && rs.min_col == rs.max_col {
+                    if (ls.min_col == lc && rs.min_col == rc) || (rs.min_col == lc && ls.min_col == rc) {
+                        return true
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn or_common_join_key(a: duckblood.plan.BoundExprArena, id: u64, left_width: u64) -> Option<(u64, u64)> {
+    let branches: Vec<u64> = []
+    or_branches(a, id, mut branches)
+    if branches.len() < 2u64 {
+        return .None
+    }
+    match branch_cross_pair(a, branches[0], left_width) {
+        .Some(pair) => {
+            for i in 1..branches.len() {
+                if !branch_has_cross_pair(a, branches[i], left_width, pair.2, pair.3) {
+                    return .None
+                }
+            }
+            .Some((pair.0, pair.1))
+        },
+        .None => .None,
+    }
+}
+
 fn wrap_filter(mut nodes: Vec<duckblood.plan.PlanNode>, input: u64, predicate: u64) -> u64 {
     let schema = nodes[input].schema.clone_schema()
     let id = nodes.len()
     nodes.push(duckblood.plan.PlanNode { kind: .Filter { input: input, predicate: predicate }, schema: schema })
     id
+}
+
+fn can_remap_columns(a: duckblood.plan.BoundExprArena, id: u64, mapping: Vec<Option<u64>>) -> bool {
+    match a.nodes[id].kind {
+        .Const(_) => true,
+        .Column { index } => index < mapping.len() && mapping[index] is .Some(_),
+        .ListLit { items } => {
+            for e in items { if !can_remap_columns(a, e, mapping) { return false } }
+            true
+        },
+        .StructLit { fields } => {
+            for pair in fields { if !can_remap_columns(a, pair.1, mapping) { return false } }
+            true
+        },
+        .MapLit { keys, values } => {
+            for e in keys { if !can_remap_columns(a, e, mapping) { return false } }
+            for e in values { if !can_remap_columns(a, e, mapping) { return false } }
+            true
+        },
+        .UnnestCall { arg } => can_remap_columns(a, arg, mapping),
+        .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => can_remap_columns(a, arg, mapping),
+        .Binary { left, right, .. } => can_remap_columns(a, left, mapping) && can_remap_columns(a, right, mapping),
+        .Between { arg, lo, hi, .. } => can_remap_columns(a, arg, mapping) && can_remap_columns(a, lo, mapping) && can_remap_columns(a, hi, mapping),
+        .InList { arg, list, .. } => {
+            if !can_remap_columns(a, arg, mapping) { return false }
+            for e in list { if !can_remap_columns(a, e, mapping) { return false } }
+            true
+        },
+        .Like { arg, pattern, .. } => can_remap_columns(a, arg, mapping) && can_remap_columns(a, pattern, mapping),
+        .Call { args, .. } => {
+            for e in args { if !can_remap_columns(a, e, mapping) { return false } }
+            true
+        },
+        .Case { operand, whens, els } => {
+            match operand {
+                .Some(e) => if !can_remap_columns(a, e, mapping) { return false },
+                .None => (),
+            }
+            for pair in whens {
+                if !can_remap_columns(a, pair.0, mapping) || !can_remap_columns(a, pair.1, mapping) { return false }
+            }
+            match els {
+                .Some(e) => can_remap_columns(a, e, mapping),
+                .None => true,
+            }
+        },
+        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => false,
+    }
 }
 
 fn remap_columns_in_place(mut a: duckblood.plan.BoundExprArena, id: u64, mapping: Vec<Option<u64>>) -> bool {
@@ -806,11 +959,63 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
                 new_right = apply_filter(right, p, mut exprs, mut nodes)
             }
             let join_schema = nodes[node_id].schema.clone_schema()
-            nodes[node_id] = duckblood.plan.PlanNode { kind: .Join { left: new_left, right: new_right, kind: jk, on: on }, schema: join_schema.clone_schema() }
-            if combine(mut exprs, stay_parts) is .Some(p) {
-                wrap_filter(mut nodes, node_id, p)
+            if jk == .Cross {
+                let lkeys: Vec<u64> = []
+                let rkeys: Vec<u64> = []
+                let residual: Vec<u64> = []
+                for part in stay_parts {
+                    let keyed = false
+                    match exprs.nodes[part].kind {
+                        .Binary { op, left: pl, right: pr } => {
+                            if op == .Eq {
+                                let ls = span_of(exprs, pl)
+                                let rs = span_of(exprs, pr)
+                                if ls.has_col && ls.max_col < left_width && rs.has_col && rs.min_col >= left_width {
+                                    lkeys.push(pl)
+                                    rkeys.push(pr)
+                                    keyed = true
+                                } else if rs.has_col && rs.max_col < left_width && ls.has_col && ls.min_col >= left_width {
+                                    lkeys.push(pr)
+                                    rkeys.push(pl)
+                                    keyed = true
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                    if !keyed {
+                        match or_common_join_key(exprs, part, left_width) {
+                            .Some(pair) => {
+                                lkeys.push(pair.0)
+                                rkeys.push(pair.1)
+                            },
+                            .None => (),
+                        }
+                        residual.push(part)
+                    }
+                }
+                if lkeys.len() > 0u64 {
+                    nodes[node_id] = duckblood.plan.PlanNode { kind: .HashJoin { left: new_left, right: new_right, kind: .Inner, on: .None, left_keys: lkeys, right_keys: rkeys }, schema: join_schema.clone_schema() }
+                    if combine(mut exprs, residual) is .Some(p) {
+                        wrap_filter(mut nodes, node_id, p)
+                    } else {
+                        node_id
+                    }
+                } else {
+                    nodes[node_id] = duckblood.plan.PlanNode { kind: .Join { left: new_left, right: new_right, kind: jk, on: on }, schema: join_schema.clone_schema() }
+                    if combine(mut exprs, residual) is .Some(p) {
+                        wrap_filter(mut nodes, node_id, p)
+                    } else {
+                        node_id
+                    }
+                }
             } else {
-                node_id
+                nodes[node_id] = duckblood.plan.PlanNode { kind: .Join { left: new_left, right: new_right, kind: jk, on: on }, schema: join_schema.clone_schema() }
+                if combine(mut exprs, stay_parts) is .Some(p) {
+                    wrap_filter(mut nodes, node_id, p)
+                } else {
+                    node_id
+                }
             }
         },
         .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
@@ -859,12 +1064,27 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
                 }
             }
             if all_direct {
-                let trial = exprs.clone()
-                if remap_columns_in_place(mut trial, predicate, mapping) {
-                    exprs.nodes = trial.nodes
+                let parts: Vec<u64> = []
+                conjuncts(exprs, predicate, mut parts)
+                let pushable: Vec<u64> = []
+                let stay: Vec<u64> = []
+                for part in parts {
+                    if can_remap_columns(exprs, part, mapping.clone()) {
+                        let _ = remap_columns_in_place(mut exprs, part, mapping.clone())
+                        pushable.push(part)
+                    } else {
+                        stay.push(part)
+                    }
+                }
+                if pushable.len() > 0u64 {
                     let old_schema = nodes[node_id].schema.clone_schema()
-                    let new_input = apply_filter(input, predicate, mut exprs, mut nodes)
-                    nodes[node_id] = duckblood.plan.PlanNode { kind: .Project { input: new_input, exprs: items }, schema: old_schema }
+                    if combine(mut exprs, pushable) is .Some(p) {
+                        let new_input = apply_filter(input, p, mut exprs, mut nodes)
+                        nodes[node_id] = duckblood.plan.PlanNode { kind: .Project { input: new_input, exprs: items }, schema: old_schema }
+                    }
+                    if combine(mut exprs, stay) is .Some(p) {
+                        return wrap_filter(mut nodes, node_id, p)
+                    }
                     return node_id
                 }
             }
