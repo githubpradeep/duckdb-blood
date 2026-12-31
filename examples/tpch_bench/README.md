@@ -17,6 +17,13 @@ TPC-H, TPC-DS or ClickBench.
   own persistent databases. Both run as separate CLI processes per query. Query
   text is not modified or filtered: all 22 TPC-H queries are attempted and every
   timeout/error/mismatch is reported.
+- **Official answers:** when the upstream checkout has
+  `extension/tpch/dbgen/answers/sf<scale>/qNN.csv`, results are also compared
+  against the official TPC-H answer files for both engines (use
+  `--no-official` to skip). Current SF 0.01 run: **22/22 DuckDB matches**, and
+  **21/22 official-answer matches**; Q11 differs between the DuckDB CLI v2.0.1
+  `tpch` extension's generated data and the upstream answer CSV for both
+  engines (reported as `official=BASELINE-DIFF`, not a duckblood mismatch).
 
 This is a self-run TPC-H implementation check, not a certified/audited TPC-H
 benchmark result under the TPC's formal pricing and ACID rules.

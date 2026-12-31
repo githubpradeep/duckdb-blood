@@ -558,14 +558,14 @@ pub fn compare_values(a: Value, b: Value) -> Ordering {
         (.TimestampTz(x), .TimestampTz(y)) => x.cmp(y),
         (.TimestampTz(x), .Timestamp(y)) => x.cmp(y),
         (.Timestamp(x), .TimestampTz(y)) => x.cmp(y),
-        (.Date(x), .TimestampTz(y)) => (x * 86400000000i64).cmp(y),
-        (.TimestampTz(x), .Date(y)) => x.cmp(y * 86400000000i64),
+        (.Date(x), .TimestampTz(y)) => cmp_date_days_to_micros(x, y),
+        (.TimestampTz(x), .Date(y)) => compare_reverse(cmp_date_days_to_micros(y, x)),
         (.TimestampTz(_), .Null) => .Greater,
         (.Null, .TimestampTz(_)) => .Less,
         (.TimestampTz(_), _) => .Less,
         (_, .TimestampTz(_)) => .Greater,
-        (.Date(x), .Timestamp(y)) => (x * 86400000000i64).cmp(y),
-        (.Timestamp(x), .Date(y)) => x.cmp(y * 86400000000i64),
+        (.Date(x), .Timestamp(y)) => cmp_date_days_to_micros(x, y),
+        (.Timestamp(x), .Date(y)) => compare_reverse(cmp_date_days_to_micros(y, x)),
         (.Interval(am, ad, au), .Interval(bm, bd, bu)) => interval_compare_values(am, ad, au, bm, bd, bu),
         (.Interval(_, _, _), .Null) => .Greater,
         (.Null, .Interval(_, _, _)) => .Less,
@@ -2002,6 +2002,16 @@ pub fn decimal_mul_values(an: bool, ah: u64, al: u64, as: i64, bn: bool, bh: u64
 
 fn compare_reverse(o: Ordering) -> Ordering {
     if o == .Less { .Greater } else if o == .Greater { .Less } else { .Equal }
+}
+
+fn cmp_date_days_to_micros(days: i64, micros: i64) -> Ordering {
+    if days > 106751991i64 {
+        return .Greater
+    }
+    if days < -106751992i64 {
+        return .Less
+    }
+    (days * 86400000000i64).cmp(micros)
 }
 
 fn hugeint_max_mag() -> (u64, u64) {

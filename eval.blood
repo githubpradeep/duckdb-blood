@@ -1137,7 +1137,13 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
             .List(vals) => vals,
             .Text(stext) => {
                 let chars: Vec<duckblood.types.Value> = []
-                for k in 0..stext.len() { chars.push(.Text(stext[k..k + 1u64].clone())) }
+                let at: u64 = 0
+                while at < stext.len() {
+                    let dec = std.text.decode_char(stext, at)
+                    let next = at + dec.len
+                    chars.push(.Text(stext[at..next].clone()))
+                    at = next
+                }
                 chars
             },
             _ => fail duckblood.types.SqlError { message: "$name expects a LIST argument" },
@@ -1967,7 +1973,14 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
         if start < 1 {
             start = 1
         }
-        let from = (start - 1).to_u64()
+        let skip_chars = (start - 1).to_u64()
+        let from: u64 = 0
+        let skipped: u64 = 0
+        while from < s.len() && skipped < skip_chars {
+            let dec = std.text.decode_char(s, from)
+            from += dec.len
+            skipped += 1
+        }
         if from >= s.len() {
             return .Text("")
         }
@@ -1976,7 +1989,15 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
             if len < 0 {
                 len = 0
             }
-            std.num.min(s.len(), from + len.to_u64())
+            let at = from
+            let taken: u64 = 0
+            let want = len.to_u64()
+            while at < s.len() && taken < want {
+                let dec = std.text.decode_char(s, at)
+                at += dec.len
+                taken += 1
+            }
+            at
         } else {
             s.len()
         }
@@ -2001,6 +2022,18 @@ test "arithmetic and three valued logic" {
     assert duckblood.types.value_identical(binary_value_typed(.Or, .Bool(true), .Null, .Boolean)?, .Bool(true))
     assert binary_value_typed(.And, .Bool(true), .Null, .Boolean)?.is_null()
     assert binary_value_typed(.Eq, .Int(2), .Null, .Boolean)?.is_null()
+}
+
+test "substring counts unicode characters and date comparison does not overflow" {
+    let arena = duckblood.plan.BoundExprArena.new()
+    let s = arena.constant(.Text("🦆abcdef"))
+    let start = arena.constant(.Int(2))
+    let len = arena.constant(.Int(3))
+    let args: Vec<u64> = [s, start, len]
+    let sub = arena.add(duckblood.plan.BoundExprKind.Call { name: "substring", args: args }, .Varchar, true)
+    assert eval_const(arena, sub)?.to_sql() == "abc"
+    assert duckblood.types.compare_values(.Timestamp(0), .Date(9223372036854775807)) == .Less
+    assert duckblood.types.compare_values(.Date(-9223372036854775807), .Timestamp(0)) == .Less
 }
 
 test "like wildcards" {

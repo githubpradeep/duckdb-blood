@@ -227,6 +227,7 @@ def main() -> int:
     parser.add_argument("--scale", default="0.01")
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--only", default="", help="comma-separated query numbers, e.g. 1,6,14")
+    parser.add_argument("--no-official", action="store_true", help="skip official TPC-H answer-file comparison")
     args = parser.parse_args()
 
     binary = args.duckblood.resolve()
@@ -248,6 +249,7 @@ def main() -> int:
     if args.only.strip():
         selected = sorted({int(x) for x in args.only.split(",") if x.strip()})
 
+    answer_dir = args.upstream.resolve() / "extension" / "tpch" / "dbgen" / "answers" / f"sf{args.scale}"
     results = []
     for qn in selected:
         qid = f"q{qn:02d}"
@@ -280,6 +282,24 @@ def main() -> int:
         else:
             status = "DUCKDB_" + d_status
             detail = d_out
+        official_path = answer_dir / f"{qid}.csv"
+        official_checked = False
+        official_match: bool | None = None
+        official_duckdb_match: bool | None = None
+        if not args.no_official and official_path.exists():
+            official_checked = True
+            with official_path.open(newline="") as fh:
+                parsed = list(csv.reader(fh, delimiter="|"))
+            # Official TPC-H answer files use an empty field for NULL and have a header row.
+            official_rows = []
+            for row in parsed[1:]:
+                if row:
+                    official_rows.append([c if c != "" else "NULL" for c in row])
+                else:
+                    # A single blank line in a one-column answer file represents NULL.
+                    official_rows.append(["NULL"])
+            official_match = b_status == "OK" and rows_match(official_rows, blood_rows)
+            official_duckdb_match = d_status == "OK" and rows_match(official_rows, duck_rows)
         results.append(
             {
                 "query": qid,
@@ -289,14 +309,28 @@ def main() -> int:
                 "duckblood_seconds": b_time,
                 "duckdb_rows": len(duck_rows),
                 "duckblood_rows": len(blood_rows),
+                "official_checked": official_checked,
+                "official_match": official_match,
+                "official_duckdb_match": official_duckdb_match,
             }
         )
+        official_note = ""
+        if official_checked:
+            if official_match and official_duckdb_match:
+                official_note = "  official=OK"
+            elif official_duckdb_match and not official_match:
+                official_note = "  official=MISMATCH"
+            elif not official_duckdb_match and official_match:
+                official_note = "  official=OK(duckdb-diff)"
+            else:
+                official_note = "  official=BASELINE-DIFF"
         print(
             f"{qid}  {status:<9} duckdb={d_time*1000:8.1f}ms  "
-            f"duckblood={b_time*1000:9.1f}ms  {detail}",
+            f"duckblood={b_time*1000:9.1f}ms  {detail}{official_note}",
             flush=True,
         )
 
+    official_results = [r for r in results if r["official_checked"]]
     summary = {
         "benchmark": "TPC-H",
         "source": "Upstream DuckDB extension/tpch/dbgen/queries (unmodified)",
@@ -308,6 +342,18 @@ def main() -> int:
         "mismatched": sum(1 for r in results if r["status"] == "MISMATCH"),
         "timed_out": sum(1 for r in results if r["status"] == "TIMEOUT"),
         "errored": sum(1 for r in results if r["status"] == "ERROR"),
+        "official_checked": len(official_results),
+        "official_matched": sum(1 for r in official_results if r["official_match"] is True),
+        "official_mismatched": sum(1 for r in official_results if r["official_match"] is False),
+        "official_duckdb_matched": sum(1 for r in official_results if r["official_duckdb_match"] is True),
+        "official_baseline_diffs": sum(
+            1 for r in official_results
+            if r["official_match"] is False and r["official_duckdb_match"] is False
+        ),
+        "official_blood_only_mismatches": sum(
+            1 for r in official_results
+            if r["official_match"] is False and r["official_duckdb_match"] is True
+        ),
     }
     payload = {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -318,10 +364,18 @@ def main() -> int:
     print(
         f"summary: {summary['matched']}/{summary['total']} matched, "
         f"{summary['mismatched']} mismatch, {summary['timed_out']} timeout, "
-        f"{summary['errored']} error"
+        f"{summary['errored']} error; official answers: "
+        f"{summary['official_matched']}/{summary['official_checked']} matched "
+        f"(duckdb={summary['official_duckdb_matched']}/{summary['official_checked']}, "
+        f"baseline_diffs={summary['official_baseline_diffs']}, "
+        f"duckblood_only_mismatches={summary['official_blood_only_mismatches']})"
     )
     print(f"results: {out_dir / 'results.json'}")
-    return 0 if summary["matched"] == summary["total"] else 1
+    ok = (
+        summary["matched"] == summary["total"]
+        and summary["official_blood_only_mismatches"] == 0
+    )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

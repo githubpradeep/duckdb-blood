@@ -2,7 +2,7 @@ SHELL := /bin/sh
 PREFIX ?= $(HOME)/.local/bin
 VERSION := 0.1.0
 
-.PHONY: build check lint test install demo tpch video dashboard-video terminal-video dist clean
+.PHONY: build check lint test install demo tpch fuzz triage video dashboard-video terminal-video dist clean
 
 build:
 	blood build
@@ -25,6 +25,12 @@ demo:
 
 tpch:
 	./examples/tpch_bench/run_tpch.py
+
+fuzz:
+	./examples/differential_fuzz/run_fuzz.py
+
+triage:
+	./examples/upstream_triage/run_triage.py --jobs 8 --timeout 3
 
 dashboard-video:
 	./examples/olap_arena/setup.sh
