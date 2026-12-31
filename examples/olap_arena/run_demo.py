@@ -286,7 +286,7 @@ def main() -> int:
             "duckdb_runs": args.duckdb_runs,
             "duckblood_runs": args.duckblood_runs,
             "duckdb_timing": "in-process query execution, best of N after warm-up",
-            "duckblood_timing": "CLI invocation against prebuilt DBLD9 database, includes CLI startup",
+            "duckblood_timing": "CLI invocation against prebuilt DBLD10 database, includes CLI startup",
             "duckblood_db_build_seconds": db_build_seconds,
         },
         "summary": {

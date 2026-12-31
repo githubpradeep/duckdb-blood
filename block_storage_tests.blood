@@ -88,7 +88,7 @@ test "block WAL records changed pages and recovers from torn or corrupt tails" {
         let cp_buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
         let cp = std.bytes.Bytes.into_vec(move cp_buf)
         let cp_pages = std.bytes.load_u32_le(cp.view_of(), 9).to_u64()
-        assert cp_pages >= 3
+        assert cp_pages >= 2
         let _ = exec_script(mut s, "INSERT INTO tail VALUES (2, 'two');")?
         duckblood.persist.append_wal(s.db, path)?
         let wp = duckblood.persist.wal_path_for(path)

@@ -72,18 +72,19 @@ fn require_type(actual: duckblood.types.DataType, want: duckblood.types.DataType
 
 /// Build a Scan over a catalog table, retagging every field with the relation alias.
 fn bind_scan(db: duckblood.storage.Database, tr: duckblood.ast.TableRef, mut nodes: Vec<duckblood.plan.PlanNode>) -> u64 fails { duckblood.types.SqlError } {
-    let table = db.table(tr.name)?
-    let base = table.schema()
+    let meta = db.table_meta(tr.name)?
+    let table_name = meta.0
+    let base = meta.1
     let schema = duckblood.types.Schema.empty()
     for f in base.fields {
         schema.fields.push(duckblood.types.Field { name: f.name.clone(), table: tr.alias.clone(), ty: f.ty })
     }
-    let plan_table: str = if duckblood.storage.is_temp_object_name(table.name) {
-        table.name.clone()
-    } else if db.has_stored_table("temp.main.${table.name}") {
-        "main.${table.name}"
+    let plan_table: str = if duckblood.storage.is_temp_object_name(table_name) {
+        table_name.clone()
+    } else if db.has_stored_table("temp.main.${table_name}") {
+        "main.${table_name}"
     } else {
-        table.name.clone()
+        table_name.clone()
     }
     add_plan(mut nodes, duckblood.plan.PlanKind.Scan { table: plan_table, alias: tr.alias.clone() }, schema)
 }
@@ -4424,8 +4425,7 @@ fn try_eval_simple_plan_chunk(db: duckblood.storage.Database, nodes: Vec<duckblo
     let schema = nodes[id].schema.clone_schema()
     match nodes[id].kind.clone() {
         .Scan { table, .. } => {
-            let t = db.table(table)?
-            let r = t.read_all()?
+            let r = db.scan_table(table)?
             .Some(r.chunk)
         },
         .ValuesOne => {
@@ -5664,13 +5664,13 @@ fn try_bind_reordered_joins(db: duckblood.storage.Database, first: duckblood.ast
         if tr.query is .Some(_) || tr.function_args.len() > 0 || tr.lateral || !db.has_table(tr.name) {
             return .None
         }
-        let t = db.table(tr.name)?
+        let meta = db.table_meta(tr.name)?
         let sc = duckblood.types.Schema.empty()
-        for f in t.schema().fields {
+        for f in meta.1.fields {
             sc.fields.push(duckblood.types.Field { name: f.name.clone(), table: tr.alias.clone(), ty: f.ty })
         }
         schemas.push(sc)
-        rows.push(if t.total_rows > 0 { t.total_rows } else { 1 })
+        rows.push(if meta.2 > 0 { meta.2 } else { 1 })
     }
     let edges: Vec<ReorderEdge> = []
     for j in joins {

@@ -43,6 +43,48 @@ Per-query terminal budgets for the 10× target:
 - `cte_window_rank`: ≤ 0.129s
 - `subquery_case_agg`: ≤ 0.241s
 
+## Status — achieved (2026-12-31)
+
+Terminal CLI (`examples/olap_arena/out/terminal_results.json`, warm run):
+
+| Query | DuckDB CLI | duckblood CLI | Speed gap | Result |
+|---|---:|---:|---:|---|
+| filter_group_aggregate | 0.038s | 0.060s | 1.6× | MATCH |
+| multi_join_aggregate | 0.036s | 0.065s | 1.8× | MATCH |
+| cte_window_rank | 0.039s | 0.077s | 1.9× | MATCH |
+| subquery_case_agg | 0.035s | 0.092s | 2.7× | MATCH |
+| **total** | **0.148s** | **0.293s** | **1.96× geomean** | **4/4 MATCH** |
+
+- duckblood total improved **11.438s → 0.293s (39× faster)**; geomean gap
+  **47.7× → 1.96×**. Target and stretch latency targets met.
+- Dashboard harness (`examples/olap_arena/out/results.json`): duckblood total
+  **8.628s → 0.318s (27.1× faster)**; total ≤ 0.35s stretch target met;
+  geomean gap **793.9× → 37.7×**; **4/4 MATCH**.
+- Correctness verification: 297 Blood tests passing, 984 curated sqllogictest
+  cases passing, 308 upstream files / 3,380 cases passing, `blood check` ok,
+  `blood lint` exit 0 with 0 warnings, `blood build` ok, upstream `duckdb/`
+  untouched.
+
+Key changes that produced the speedup:
+
+- Persistent snapshots moved to the `DBLD10` columnar format (per-column
+  varint-encoded primitives, null bitmaps only when needed; legacy `DBLD9`
+  remains readable), shrinking the demo database from ~14.7 MB to ~2.7 MB and
+  removing the full snapshot copy on load.
+- Row-group size raised from 4 to 2048 rows; table scans and decoder writes
+  bypass per-row validation/cast/Value boxing.
+- CLI skips checkpointing read-only queries; query execution skips full
+  database snapshots for read-only statements; uncorrelated scalar subqueries
+  are evaluated once and cached for the statement.
+- Hash joins specialise single BIGINT keys with native `i64` hash tables and
+  skip redundant equality re-checks; direct-column projections clone columns
+  instead of evaluating per row.
+- Aggregation/grouping reuses key buffers and avoids per-row key vectors;
+  filter pushdown now passes through column projections and recursively
+  through join trees; cost statistics use bounded sampling and typed integer
+  scans; column copying avoids intermediate `Value` boxing; window/sort
+  comparators stop cloning sort rows per comparison.
+
 ## Guardrails / definition of done
 
 - Exact ordered result rows still match DuckDB on 4/4 OLAP Arena queries.

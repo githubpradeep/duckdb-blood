@@ -1,5 +1,19 @@
 namespace duckblood.eval
 
+fn plan_has_outer_ref(plan: duckblood.plan.QueryPlan) -> bool {
+    for node in plan.exprs.nodes {
+        if node.kind is .OuterColumn { .. } {
+            return true
+        }
+    }
+    for sp in plan.exprs.subplans {
+        if plan_has_outer_ref(sp) {
+            return true
+        }
+    }
+    false
+}
+
 fn cast_with_timezone(v: duckblood.types.Value, ty: duckblood.types.DataType, tz: str) -> duckblood.types.Value fails { duckblood.types.SqlError } {
     if ty == .TimestampTz {
         match v {
@@ -25,8 +39,7 @@ fn cast_with_timezone(v: duckblood.types.Value, ty: duckblood.types.DataType, tz
 /// rows (index 0 is the immediately enclosing query block); correlated subqueries execute their
 /// stored subplan per outer row with the current row prepended to that stack.
 pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckblood.types.DataChunk, row: u64, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.Value fails { duckblood.types.SqlError } {
-    let node = arena.nodes[id].clone()
-    match node.kind {
+    match arena.nodes[id].kind {
         .Const(v) => v.clone(),
         .ListLit { items } => {
             let vals: Vec<duckblood.types.Value> = []
@@ -176,17 +189,31 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             }
         },
         .ScalarSubquery { subplan } => {
+            let plan = arena.subplans[subplan]
+            let uncorrelated = !plan_has_outer_ref(plan)
+            let cache_key = if uncorrelated { duckblood.plan.explain(plan) } else { "" }
+            if uncorrelated {
+                for pair in db.scalar_cache {
+                    if pair.0 == cache_key {
+                        return pair.1.clone()
+                    }
+                }
+            }
             let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
             if res.schema.fields.len() != 1 {
                 fail duckblood.types.SqlError { message: "scalar subquery must return exactly one column" }
             }
-            if res.chunk.row_count == 0 {
+            let value = if res.chunk.row_count == 0 {
                 duckblood.types.Value.Null
             } else if res.chunk.row_count > 1 {
                 fail duckblood.types.SqlError { message: "scalar subquery returned more than one row" }
             } else {
                 res.chunk.cell(0, 0)
             }
+            if uncorrelated {
+                db.scalar_cache.push((cache_key, value.clone()))
+            }
+            value
         },
         .Exists { subplan, negated } => {
             let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
@@ -1272,6 +1299,7 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
             db.sequences[idx].last_value = next
             db.sequences[idx].has_last = true
             db.sequences[idx].pending_next = .None
+            db.dirty = true
             return .Int(next)
         }
         if !sq.has_last {
@@ -1299,6 +1327,7 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
         }
         db.sequences[idx].last_value = next
         db.sequences[idx].has_last = true
+        db.dirty = true
         return .Int(next)
     }
     if n == "currval" {
@@ -1364,6 +1393,7 @@ fn eval_scalar(name: str, args: Vec<u64>, arena: duckblood.plan.BoundExprArena, 
         } else {
             db.sequences[idx].pending_next = .Some(value)
         }
+        db.dirty = true
         return .Int(value)
     }
     for v in vals {

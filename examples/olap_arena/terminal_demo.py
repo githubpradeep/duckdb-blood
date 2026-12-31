@@ -184,7 +184,7 @@ def main() -> int:
         },
         "methodology": {
             "duckdb_timing": "DuckDB CLI process against prebuilt .duckdb file",
-            "duckblood_timing": "duckblood CLI process against prebuilt DBLD9 file",
+            "duckblood_timing": "duckblood CLI process against prebuilt DBLD10 file",
             "duckdb_db_build_seconds": duck_build,
             "duckblood_db_build_seconds": blood_build,
             "verification": "DuckDB CSV rows vs duckblood box rows, exact ordered compare",

@@ -257,10 +257,13 @@ fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { duc
             std.NotFound {} => fail duckblood.types.SqlError { message: "option --csv expects TABLE=FILE, got '$spec'" },
         }
         let _ = duckblood.csv.import_csv(mut session.db, kv.before.trim(), kv.after.trim(), true)?
+        session.db.dirty = true
     }
     let rendered = execute_text(mut session, sql)?
     std.sys.Stdio.write_out(rendered)?
-    save_attached_catalogs(session.db, wal_mode)?
+    if session.db.dirty {
+        save_attached_catalogs(session.db, wal_mode)?
+    }
     for o in session.db.outputs.clone() {
         std.sys.Fs.write_atomic(o.path.clone(), o.data.view_of())?
     }
@@ -269,7 +272,7 @@ fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { duc
             std.sys.Fs.remove(d.clone())?
         }
     }
-    if db_path is .Some(path) && !session.in_tx {
+    if db_path is .Some(path) && !session.in_tx && session.db.dirty {
         if wal_mode {
             duckblood.persist.append_wal(session.db, path)?
         } else {

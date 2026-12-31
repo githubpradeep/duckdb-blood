@@ -1037,6 +1037,48 @@ pub fn Column.push(mut c: Column, v: Value) {
     }
 }
 
+/// Append one row's cell from a same-typed column without boxing it as a Value in between.
+pub fn Column.copy_cell_from(mut dst: Column, src: Column, row: u64) {
+    if src.nulls[row] {
+        dst.push(Value.Null)
+        return
+    }
+    match src.ty {
+        .Boolean => {
+            dst.nulls.push(false)
+            dst.bools.push(src.bools[row])
+        },
+        .Integer => {
+            dst.nulls.push(false)
+            dst.ints.push(src.ints[row])
+        },
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            dst.nulls.push(false)
+            dst.uints.push(src.uints[row])
+        },
+        .Double => {
+            dst.nulls.push(false)
+            dst.floats.push(src.floats[row])
+        },
+        .Varchar => {
+            dst.nulls.push(false)
+            dst.texts.push(src.texts[row].clone())
+        },
+        .Date | .Timestamp | .TimestampTz | .Time => {
+            dst.nulls.push(false)
+            dst.ints.push(src.ints[row])
+        },
+        .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval | .Struct | .Map | .Any => {
+            dst.nulls.push(false)
+            dst.objects.push(src.objects[row].clone())
+        },
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => {
+            dst.nulls.push(false)
+            dst.lists.push(src.lists[row].clone())
+        },
+    }
+}
+
 /// Read a column cell as a materialized scalar (text is cloned).
 pub fn Column.get(c: Column, row: u64) -> Value {
     if c.nulls[row] {

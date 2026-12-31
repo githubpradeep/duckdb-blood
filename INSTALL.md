@@ -80,7 +80,7 @@ The archive excludes generated demo environments/data and `.blood/` build state.
 Keep these expectations visible:
 
 - This is a **DuckDB-inspired partial SQL engine subset**, not full DuckDB parity.
-- Native storage formats are `DBLD9`/`DBLB1`/`DBLW2`/`DBLM1`, not DuckDB file formats.
+- Native storage formats are `DBLD10` (columnar; legacy `DBLD9` readable)/`DBLB1`/`DBLW2`/`DBLM1`, not DuckDB file formats.
 - Not production hardened: no extension loading, limited SQL/catalog/function breadth, no performance parity with DuckDB.
 - See `README.md` and `STUDY.md` for detailed feature coverage and limitations.
 - See `LICENSE` for licensing terms.

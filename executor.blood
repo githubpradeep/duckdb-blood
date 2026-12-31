@@ -20,7 +20,7 @@ fn outcome_message(m: str) -> ExecOutcome {
 
 fn copy_into(mut dst: duckblood.types.DataChunk, offset: u64, src: duckblood.types.DataChunk, row: u64, ncols: u64) {
     for c in 0..ncols {
-        dst.columns[offset + c].push(src.columns[c].get(row))
+        dst.columns[offset + c].copy_cell_from(src.columns[c], row)
     }
 }
 
@@ -479,6 +479,122 @@ struct GroupState {
 
 /// Type-tagged encoding used for hash grouping and DISTINCT. Length-prefixed text prevents
 /// collisions between values and separators.
+/// Append the same type-tagged key encoding used by `encode_value` into an existing buffer.
+pub fn encode_value_into(mut out: str, v: duckblood.types.Value) {
+    match v {
+        .Null => out.push("N;"),
+        .Bool(b) => out.push(if b { "B1;" } else { "B0;" }),
+        .Int(i) => {
+            out.push("I")
+            std.text.push_i64(mut out, i)
+            out.push(";")
+        },
+        .UInt(u) => {
+            out.push("U")
+            std.text.push_u64(mut out, u)
+            out.push(";")
+        },
+        .Float(f) => {
+            out.push("F")
+            std.text.push_u64(mut out, f.to_bits())
+            out.push(";")
+        },
+        .Decimal(neg, hi, lo, scale) => {
+            out.push("C")
+            out.push(if neg { "1" } else { "0" })
+            out.push(":")
+            std.text.push_u64(mut out, hi)
+            out.push(":")
+            std.text.push_u64(mut out, lo)
+            out.push(":")
+            std.text.push_i64(mut out, scale)
+            out.push(";")
+        },
+        .HugeInt(neg, hi, lo) => {
+            out.push("H")
+            out.push(if neg { "1" } else { "0" })
+            out.push(":")
+            std.text.push_u64(mut out, hi)
+            out.push(":")
+            std.text.push_u64(mut out, lo)
+            out.push(";")
+        },
+        .UHugeInt(hi, lo) => {
+            out.push("W")
+            std.text.push_u64(mut out, hi)
+            out.push(":")
+            std.text.push_u64(mut out, lo)
+            out.push(";")
+        },
+        .Text(s) => {
+            out.push("T")
+            std.text.push_u64(mut out, s.len())
+            out.push(":")
+            out.push(s)
+            out.push(";")
+        },
+        .Date(d) => {
+            out.push("D")
+            std.text.push_i64(mut out, d)
+            out.push(";")
+        },
+        .Timestamp(us) => {
+            out.push("P")
+            std.text.push_i64(mut out, us)
+            out.push(";")
+        },
+        .TimestampTz(us) => {
+            out.push("Z")
+            std.text.push_i64(mut out, us)
+            out.push(";")
+        },
+        .Time(us) => {
+            out.push("R")
+            std.text.push_i64(mut out, us)
+            out.push(";")
+        },
+        .Interval(months, days, micros) => {
+            out.push("V")
+            std.text.push_i64(mut out, months)
+            out.push(":")
+            std.text.push_i64(mut out, days)
+            out.push(":")
+            std.text.push_i64(mut out, micros)
+            out.push(";")
+        },
+        .List(vals) => {
+            out.push("L")
+            std.text.push_u64(mut out, vals.len())
+            out.push(":")
+            for i in 0..vals.len() {
+                encode_value_into(mut out, vals[i].clone())
+            }
+            out.push(";")
+        },
+        .Struct(fields) => {
+            out.push("S")
+            std.text.push_u64(mut out, fields.len())
+            out.push(":")
+            for i in 0..fields.len() {
+                out.push(fields[i].0.clone())
+                out.push("=")
+                encode_value_into(mut out, fields[i].1.clone())
+            }
+            out.push(";")
+        },
+        .Map(entries) => {
+            out.push("M")
+            std.text.push_u64(mut out, entries.len())
+            out.push(":")
+            for i in 0..entries.len() {
+                encode_value_into(mut out, entries[i].0.clone())
+                encode_value_into(mut out, entries[i].1.clone())
+            }
+            out.push(";")
+        },
+    }
+}
+
 pub fn encode_value(v: duckblood.types.Value) -> str {
     match v {
         .Null => "N;",
@@ -1061,7 +1177,7 @@ fn ordered_frame_rows(plan_exprs: duckblood.plan.BoundExprArena, chunk: duckbloo
         }
         cands.push(SortRow { row: rows[j].row, keys: keys, dirs: dirs, nulls_first: nulls })
     }
-    cands.sort_by { a, b => cmp_sort_rows(a.clone(), b.clone()) }
+    cands.sort_by { a, b => cmp_sort_rows(a, b) }
     for c in cands {
         out.push(c.row)
     }
@@ -1418,6 +1534,168 @@ fn join_key_tuple(plan_exprs: duckblood.plan.BoundExprArena, keys: Vec<u64>, com
     .Some(key)
 }
 
+/// A hash join key is usually a direct column reference. Reading it straight from the
+/// owning side's chunk avoids materialising a combined left+right row for every key.
+fn direct_join_keys_ok(plan_exprs: duckblood.plan.BoundExprArena, keys: Vec<u64>, shift: u64) -> bool {
+    for k in keys {
+        match plan_exprs.nodes[k].kind {
+            .Column { index } => {
+                if shift > 0u64 && index < shift {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn direct_join_key(plan_exprs: duckblood.plan.BoundExprArena, keys: Vec<u64>, chunk: duckblood.types.DataChunk, row: u64, shift: u64) -> Option<str> {
+    let key = ""
+    for k in keys {
+        let index = match plan_exprs.nodes[k].kind {
+            .Column { index } => index,
+            _ => 0,
+        }
+        let ci = if shift == 0u64 { index } else { index - shift }
+        let v = chunk.columns[ci].get(row)
+        if v.is_null() {
+            return .None
+        }
+        key.push(encode_value(v))
+    }
+    .Some(key)
+}
+
+fn key_expr_same(plan_exprs: duckblood.plan.BoundExprArena, a: u64, b: u64) -> bool {
+    match (plan_exprs.nodes[a].kind, plan_exprs.nodes[b].kind) {
+        (.Column { index: x }, .Column { index: y }) => x == y,
+        (.Cast { arg: xa, ty: xt }, .Cast { arg: xb, ty: yt }) => xt == yt && key_expr_same(plan_exprs, xa, xb),
+        _ => false,
+    }
+}
+
+fn on_conjuncts_implied(plan_exprs: duckblood.plan.BoundExprArena, id: u64, left_keys: Vec<u64>, right_keys: Vec<u64>) -> bool {
+    match plan_exprs.nodes[id].kind {
+        .Binary { op, left, right } => {
+            if op == .And {
+                on_conjuncts_implied(plan_exprs, left, left_keys, right_keys) && on_conjuncts_implied(plan_exprs, right, left_keys, right_keys)
+            } else if op == .Eq {
+                for i in 0..left_keys.len() {
+                    if (key_expr_same(plan_exprs, left, left_keys[i]) && key_expr_same(plan_exprs, right, right_keys[i])) || (key_expr_same(plan_exprs, left, right_keys[i]) && key_expr_same(plan_exprs, right, left_keys[i])) {
+                        return true
+                    }
+                }
+                false
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+fn on_implied_by_keys(plan_exprs: duckblood.plan.BoundExprArena, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64>) -> bool {
+    if left_keys.len() == 0 || left_keys.len() != right_keys.len() {
+        return false
+    }
+    match on {
+        .Some(pred) => on_conjuncts_implied(plan_exprs, pred, left_keys, right_keys),
+        .None => true,
+    }
+}
+
+/// Return (left column, right column) when a hash join is a single direct BIGINT key.
+fn single_int_join_cols(plan_exprs: duckblood.plan.BoundExprArena, left_keys: Vec<u64>, right_keys: Vec<u64>, l: duckblood.types.DataChunk, r: duckblood.types.DataChunk, lw: u64) -> Option<(u64, u64)> {
+    if left_keys.len() != 1 || right_keys.len() != 1 {
+        return .None
+    }
+    let li = match plan_exprs.nodes[left_keys[0]].kind {
+        .Column { index } => index,
+        _ => return .None,
+    }
+    let ri = match plan_exprs.nodes[right_keys[0]].kind {
+        .Column { index } => index,
+        _ => return .None,
+    }
+    if li >= lw || ri < lw || li >= l.columns.len() || ri - lw >= r.columns.len() {
+        return .None
+    }
+    if l.columns[li].ty != .Integer || r.columns[ri - lw].ty != .Integer {
+        return .None
+    }
+    .Some((li, ri - lw))
+}
+
+fn exec_int_hash_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet, out_schema: duckblood.types.Schema, jk: duckblood.ast.JoinKind, on: Option<u64>, plan_exprs: duckblood.plan.BoundExprArena, left_col: u64, right_col: u64, skip_on: bool, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    let combo_schema = concat_fields(l.schema, r.schema)
+    let lw = l.chunk.columns.len()
+    let rw = r.chunk.columns.len()
+    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
+    let index: Map<i64, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    let right_matched: Vec<bool> = []
+    let rcol = r.chunk.columns[right_col]
+    for j in 0..r.chunk.row_count {
+        right_matched.push(false)
+        if rcol.nulls[j] {
+            continue
+        }
+        let key = rcol.ints[j]
+        match index.lookup(key) {
+            .Some(bi) => buckets[bi].push(j),
+            .None => {
+                let bi = buckets.len()
+                buckets.push([j])
+                index.insert(key, bi)
+            },
+        }
+    }
+    let bucket_count = buckets.len()
+    let lcol = l.chunk.columns[left_col]
+    for i in 0..l.chunk.row_count {
+        let matched = false
+        if !lcol.nulls[i] {
+            match index.lookup(lcol.ints[i]) {
+                .Some(bi) => {
+                    if bi < bucket_count {
+                        let rows_len = buckets[bi].len()
+                        for ri in 0..rows_len {
+                            let j = buckets[bi][ri]
+                            let is_match = true
+                            if !skip_on && on is .Some(pred) {
+                                let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
+                                is_match = match duckblood.eval.eval_with_env(plan_exprs, pred, combo, 0, mut db, outer)? {
+                                    .Bool(b) => b,
+                                    .Null => false,
+                                    _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                                }
+                            }
+                            if is_match {
+                                emit_join_pair(mut out, l, i, r, j, lw, rw)
+                                matched = true
+                                right_matched[j] = true
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !matched && (jk == .Left || jk == .Full) {
+            emit_null_right(mut out, l, i, lw, rw)
+        }
+    }
+    if jk == .Right || jk == .Full {
+        for j in 0..r.chunk.row_count {
+            if !right_matched[j] {
+                emit_null_left(mut out, r, j, lw, rw)
+            }
+        }
+    }
+    out
+}
+
 struct RecWorkMeta {
     depth: u64
     search_path: str
@@ -1627,8 +1905,7 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
     match kind {
         .Scan { table, alias } => {
             let _ = alias
-            let t = db.table(table)?
-            let all = t.read_all()?
+            let all = db.scan_table(table)?
             duckblood.types.ResultSet { schema: out_schema, chunk: all.chunk }
         },
         .IndexScan { table, alias: _, index, bounds } => {
@@ -1814,16 +2091,36 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
             let src = exec_node(mut db, plan, input, outer)?
             let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), src.chunk.row_count) }
             let has_unnest = false
+            let all_columns = true
             for k in 0..exprs.len() {
                 if plan.exprs.nodes[exprs[k]].kind is .UnnestCall { .. } {
                     has_unnest = true
                 }
+                if !(plan.exprs.nodes[exprs[k]].kind is .Column { .. }) {
+                    all_columns = false
+                }
+            }
+            if !has_unnest && all_columns {
+                for k in 0..exprs.len() {
+                    let ci = match plan.exprs.nodes[exprs[k]].kind {
+                        .Column { index } => index,
+                        _ => 0,
+                    }
+                    out.chunk.columns[k] = src.chunk.columns[ci].clone()
+                }
+                out.chunk.row_count = src.chunk.row_count
+                return out
             }
             if !has_unnest {
                 for r in 0..src.chunk.row_count {
                     for k in 0..exprs.len() {
-                        let v = duckblood.eval.eval_with_env(plan.exprs, exprs[k], src.chunk, r, mut db, outer)?
-                        let _ = out.chunk.columns[k].push_cast(v)?
+                        match plan.exprs.nodes[exprs[k]].kind {
+                            .Column { index } => out.chunk.columns[k].copy_cell_from(src.chunk.columns[index], r),
+                            _ => {
+                                let v = duckblood.eval.eval_with_env(plan.exprs, exprs[k], src.chunk, r, mut db, outer)?
+                                let _ = out.chunk.columns[k].push_cast(v)?
+                            },
+                        }
                     }
                     out.chunk.row_count += 1
                 }
@@ -1916,80 +2213,99 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
         .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
             let l = exec_node(mut db, plan, left, outer)?
             let r = exec_node(mut db, plan, right, outer)?
-            let combo_schema = concat_fields(l.schema, r.schema)
             let lw = l.chunk.columns.len()
             let rw = r.chunk.columns.len()
-            let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
-            // Build: map encoded right key tuples to buckets of right row indices (skipping NULL keys,
-            // which can never satisfy SQL equality).
-            let index: Map<str, u64> = Map.new()
-            let buckets: Vec<Vec<u64>> = []
-            let right_matched: Vec<bool> = []
-            for j in 0..r.chunk.row_count {
-                right_matched.push(false)
-                let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .None, r.chunk, .Some(j))
-                match join_key_tuple(plan.exprs, right_keys, key_chunk, mut db, outer)? {
-                    .Some(key) => {
-                        match index.lookup(key.clone()) {
-                            .Some(bi) => {
-                                buckets[bi].push(j)
-                            },
-                            .None => {
-                                let bi = buckets.len()
-                                buckets.push([j])
-                                index.insert(key, bi)
-                            },
+            let skip_on = on_implied_by_keys(plan.exprs, on, left_keys, right_keys)
+            match single_int_join_cols(plan.exprs, left_keys, right_keys, l.chunk, r.chunk, lw) {
+                .Some(cols) => exec_int_hash_join(l, r, out_schema, jk, on, plan.exprs, cols.0, cols.1, skip_on, mut db, outer)?,
+                .None => {
+                    let combo_schema = concat_fields(l.schema, r.schema)
+                    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
+                    let direct_right = direct_join_keys_ok(plan.exprs, right_keys, lw)
+                    let direct_left = direct_join_keys_ok(plan.exprs, left_keys, 0)
+                    // Build: map encoded right key tuples to buckets of right row indices (skipping NULL keys,
+                    // which can never satisfy SQL equality).
+                    let index: Map<str, u64> = Map.new()
+                    let buckets: Vec<Vec<u64>> = []
+                    let right_matched: Vec<bool> = []
+                    for j in 0..r.chunk.row_count {
+                        right_matched.push(false)
+                        let right_key: Option<str> = if direct_right {
+                            direct_join_key(plan.exprs, right_keys, r.chunk, j, lw)
+                        } else {
+                            let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .None, r.chunk, .Some(j))
+                            join_key_tuple(plan.exprs, right_keys, key_chunk, mut db, outer)?
                         }
-                    },
-                    .None => (),
-                }
-            }
-            let bucket_count = buckets.len()
-            // Probe: preserve left-row order and right-row order within each bucket, matching
-            // nested-loop output ordering while touching only hash-matching candidates.
-            for i in 0..l.chunk.row_count {
-                let matched = false
-                let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .None)
-                let bucket_idx: Option<u64> = match join_key_tuple(plan.exprs, left_keys, key_chunk, mut db, outer)? {
-                    .Some(key) => index.lookup(key.clone()),
-                    .None => .None,
-                }
-                match bucket_idx {
-                    .Some(bi) => {
-                        if bi < bucket_count {
-                            let rows = buckets[bi].clone()
-                            for j in rows {
-                                let is_match = true
-                                if on is .Some(pred) {
-                                    let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
-                                    is_match = match duckblood.eval.eval_with_env(plan.exprs, pred, combo, 0, mut db, outer)? {
-                                        .Bool(b) => b,
-                                        .Null => false,
-                                        _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                        match right_key {
+                            .Some(key) => {
+                                match index.lookup(key.clone()) {
+                                    .Some(bi) => {
+                                        buckets[bi].push(j)
+                                    },
+                                    .None => {
+                                        let bi = buckets.len()
+                                        buckets.push([j])
+                                        index.insert(key, bi)
+                                    },
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    let bucket_count = buckets.len()
+                    // Probe: preserve left-row order and right-row order within each bucket, matching
+                    // nested-loop output ordering while touching only hash-matching candidates.
+                    for i in 0..l.chunk.row_count {
+                        let matched = false
+                        let left_key: Option<str> = if direct_left {
+                            direct_join_key(plan.exprs, left_keys, l.chunk, i, 0)
+                        } else {
+                            let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .None)
+                            join_key_tuple(plan.exprs, left_keys, key_chunk, mut db, outer)?
+                        }
+                        let bucket_idx: Option<u64> = match left_key {
+                            .Some(key) => index.lookup(key.clone()),
+                            .None => .None,
+                        }
+                        match bucket_idx {
+                            .Some(bi) => {
+                                if bi < bucket_count {
+                                    let rows_len = buckets[bi].len()
+                                    for ri in 0..rows_len {
+                                        let j = buckets[bi][ri]
+                                        let is_match = true
+                                        if !skip_on && on is .Some(pred) {
+                                            let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
+                                            is_match = match duckblood.eval.eval_with_env(plan.exprs, pred, combo, 0, mut db, outer)? {
+                                                .Bool(b) => b,
+                                                .Null => false,
+                                                _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                                            }
+                                        }
+                                        if is_match {
+                                            emit_join_pair(mut out, l, i, r, j, lw, rw)
+                                            matched = true
+                                            right_matched[j] = true
+                                        }
                                     }
                                 }
-                                if is_match {
-                                    emit_join_pair(mut out, l, i, r, j, lw, rw)
-                                    matched = true
-                                    right_matched[j] = true
-                                }
+                            },
+                            .None => (),
+                        }
+                        if !matched && (jk == .Left || jk == .Full) {
+                            emit_null_right(mut out, l, i, lw, rw)
+                        }
+                    }
+                    if jk == .Right || jk == .Full {
+                        for j in 0..r.chunk.row_count {
+                            if !right_matched[j] {
+                                emit_null_left(mut out, r, j, lw, rw)
                             }
                         }
-                    },
-                    .None => (),
-                }
-                if !matched && (jk == .Left || jk == .Full) {
-                    emit_null_right(mut out, l, i, lw, rw)
-                }
-            }
-            if jk == .Right || jk == .Full {
-                for j in 0..r.chunk.row_count {
-                    if !right_matched[j] {
-                        emit_null_left(mut out, r, j, lw, rw)
                     }
-                }
+                    out
+                },
             }
-            out
         },
         .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
             let l = exec_node(mut db, plan, left, outer)?
@@ -2020,8 +2336,8 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                     .None => (),
                 }
             }
-            lrows.sort_by { a, b => duckblood.storage.compare_index_keys(a.key.clone(), b.key.clone()) }
-            rrows.sort_by { a, b => duckblood.storage.compare_index_keys(a.key.clone(), b.key.clone()) }
+            lrows.sort_by { a, b => duckblood.storage.compare_index_keys(a.key, b.key) }
+            rrows.sort_by { a, b => duckblood.storage.compare_index_keys(a.key, b.key) }
             let i: u64 = 0
             let j: u64 = 0
             while i < lrows.len() && j < rrows.len() {
@@ -2229,24 +2545,27 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
             }
             let groups: Vec<GroupState> = []
             let index: Map<str, u64> = Map.new()
+            let encoded = ""
             for r in 0..src.chunk.row_count {
-                let key: Vec<duckblood.types.Value> = []
-                let encoded = ""
+                std.text.clear(mut encoded)
                 for g in group_by {
                     let v = duckblood.eval.eval_with_env(plan.exprs, g, src.chunk, r, mut db, outer)?
-                    encoded.push(encode_value(v.clone()))
-                    key.push(v)
+                    encode_value_into(mut encoded, v)
                 }
-                let found = index.lookup(encoded.clone())
+                let found = index.lookup(encoded)
                 let gi: u64 = match found {
                     .Some(existing) => existing,
                     .None => {
+                        let key: Vec<duckblood.types.Value> = []
+                        for g in group_by {
+                            key.push(duckblood.eval.eval_with_env(plan.exprs, g, src.chunk, r, mut db, outer)?)
+                        }
                         let accs: Vec<AccState> = []
                         for spec in aggs {
                             accs.push(acc_init_spec(spec, plan.exprs)?)
                         }
                         let new_idx = groups.len()
-                        groups.push(GroupState { key: key.clone(), accs: accs })
+                        groups.push(GroupState { key: key, accs: accs })
                         index.insert(encoded.clone(), new_idx)
                         new_idx
                     },
@@ -2313,7 +2632,7 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                 }
                 rows.push(SortRow { row: r, keys: vals, dirs: dirs.clone(), nulls_first: nulls_first.clone() })
             }
-            rows.sort_by { a, b => cmp_sort_rows(a.clone(), b.clone()) }
+            rows.sort_by { a, b => cmp_sort_rows(a, b) }
             let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), rows.len()) }
             for sr in rows {
                 copy_into(mut out.chunk, 0, src.chunk, sr.row, width)
@@ -2390,7 +2709,7 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                     vals.push(.Int(r.to_i64()))
                     rows.push(SortRow { row: r, keys: vals, dirs: dirs.clone(), nulls_first: nulls_first.clone() })
                 }
-                rows.sort_by { a, b => cmp_sort_rows(a.clone(), b.clone()) }
+                rows.sort_by { a, b => cmp_sort_rows(a, b) }
                 let values: Vec<duckblood.types.Value> = []
                 for _ in 0..nrows {
                     values.push(duckblood.types.Value.Null)
@@ -2768,6 +3087,9 @@ fn row_key(chunk: duckblood.types.DataChunk, width: u64, row: u64) -> str {
 /// Execute a plan with an explicit outer-row stack. Subqueries are evaluated by `eval_with_env`,
 /// which prepends the current row to this stack when recursing into a stored subplan.
 pub fn execute_plan_with_outer(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    if outer.len() == 0u64 {
+        db.scalar_cache.clear()
+    }
     exec_node(mut db, plan, plan.root, outer)?
 }
 
@@ -6977,10 +7299,33 @@ fn execute_merge(mut db: duckblood.storage.Database, table: str, alias: str, usi
     }
 }
 
+fn query_stmt_may_mutate(qa: duckblood.ast.QueryArena, root: u64, src: duckblood.ast.ExprArena) -> bool {
+    for c in qa.nodes[root].ctes {
+        if c.dml_sql.len() > 0u64 {
+            return true
+        }
+    }
+    for node in src.nodes {
+        match node {
+            .Call { name, .. } => {
+                if duckblood.types.eq_name(name, "nextval") || duckblood.types.eq_name(name, "setval") {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
 pub fn Session.execute(mut s: Session, stmt: duckblood.ast.ParsedStatement) -> ExecOutcome fails { duckblood.types.SqlError } {
+    if !(stmt.kind is .Query(_)) && !(stmt.kind is .Describe { .. }) && !(stmt.kind is .ShowTables) {
+        s.db.dirty = true
+    }
     match stmt.kind {
         .Query(root) => {
-            let snap = s.db.clone()
+            let mutating = query_stmt_may_mutate(stmt.queries, root, stmt.exprs)
+            let snap: Option<duckblood.storage.Database> = if mutating { .Some(s.db.clone()) } else { .None }
             let out: ExecOutcome = try {
                 let qa0 = stmt.queries.clone()
                 validate_top_level_dml_ctes(qa0.clone(), root)?
@@ -6998,7 +7343,10 @@ pub fn Session.execute(mut s: Session, stmt: duckblood.ast.ParsedStatement) -> E
                 }
             } catch {
                 duckblood.types.SqlError { message } => {
-                    s.db = snap
+                    match snap {
+                        .Some(db) => s.db = db,
+                        .None => (),
+                    }
                     fail duckblood.types.SqlError { message: message.clone() }
                 },
             }

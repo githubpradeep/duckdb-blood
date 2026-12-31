@@ -24,39 +24,110 @@ struct RelEst {
     cols: Vec<ColumnStats>
 }
 
+fn analyze_int_column(table: duckblood.storage.Table, c: u64, stride: u64, nrows: u64) -> ColumnStats {
+    let distinct: Set<i64> = Set.new()
+    let nulls: u64 = 0
+    let sampled: u64 = 0
+    let has = false
+    let min_i: i64 = 0
+    let max_i: i64 = 0
+    let global: u64 = 0
+    for gi in 0..table.groups.len() {
+        let g = table.groups[gi]
+        let col = g.columns[c]
+        for r in 0..g.row_count {
+            if global % stride == 0u64 {
+                sampled += 1
+                if col.nulls[r] {
+                    nulls += 1
+                } else {
+                    let v = col.ints[r]
+                    let _ = distinct.insert(v)
+                    if !has {
+                        min_i = v
+                        max_i = v
+                        has = true
+                    } else {
+                        if v < min_i { min_i = v }
+                        if v > max_i { max_i = v }
+                    }
+                }
+            }
+            global += 1
+        }
+    }
+    let mut_d = if has { distinct.len() } else { 0 }
+    let mut_null = nulls
+    if sampled > 0u64 && sampled < nrows {
+        mut_null = (nulls * nrows) / sampled
+        if mut_d >= sampled && nrows > sampled {
+            mut_d = nrows
+        }
+    }
+    ColumnStats {
+        null_count: mut_null,
+        distinct_count: mut_d,
+        has_minmax: has,
+        min_value: if has { duckblood.types.Value.Int(min_i) } else { duckblood.types.Value.Null },
+        max_value: if has { duckblood.types.Value.Int(max_i) } else { duckblood.types.Value.Null },
+    }
+}
+
 pub fn analyze_table(table: duckblood.storage.Table) -> TableStats fails { duckblood.types.SqlError } {
-    let all = table.read_all()?
-    let nrows = all.chunk.row_count
+    let nrows = table.total_rows
+    let sample_limit: u64 = 20000
+    let stride = if nrows > sample_limit { (nrows + sample_limit - 1) / sample_limit } else { 1 }
     let cols: Vec<ColumnStats> = []
     for c in 0..table.columns.len() {
+        if table.columns[c].ty == .Integer {
+            cols.push(analyze_int_column(table, c, stride, nrows))
+            continue
+        }
         let distinct: Set<str> = Set.new()
         let nulls: u64 = 0
+        let sampled: u64 = 0
         let has = false
         let min_v = duckblood.types.Value.Null
         let max_v = duckblood.types.Value.Null
-        for r in 0..nrows {
-            let v = all.chunk.cell(c, r)
-            if v.is_null() {
-                nulls += 1
-                continue
+        let global: u64 = 0
+        for gi in 0..table.groups.len() {
+            let g = table.groups[gi]
+            for r in 0..g.row_count {
+                if global % stride == 0u64 {
+                    sampled += 1
+                    let v = g.columns[c].get(r)
+                    if v.is_null() {
+                        nulls += 1
+                    } else {
+                        let _ = distinct.insert(duckblood.executor.encode_value(v.clone()))
+                        if !has {
+                            min_v = v.clone()
+                            max_v = v.clone()
+                            has = true
+                        } else {
+                            if duckblood.types.compare_values(v.clone(), min_v.clone()) == .Less {
+                                min_v = v.clone()
+                            }
+                            if duckblood.types.compare_values(v.clone(), max_v.clone()) == .Greater {
+                                max_v = v.clone()
+                            }
+                        }
+                    }
+                }
+                global += 1
             }
-            let _ = distinct.insert(duckblood.executor.encode_value(v.clone()))
-            if !has {
-                min_v = v.clone()
-                max_v = v.clone()
-                has = true
-            } else {
-                if duckblood.types.compare_values(v.clone(), min_v.clone()) == .Less {
-                    min_v = v.clone()
-                }
-                if duckblood.types.compare_values(v.clone(), max_v.clone()) == .Greater {
-                    max_v = v.clone()
-                }
+        }
+        let mut_d = if has { distinct.len() } else { 0 }
+        let mut_null = nulls
+        if sampled > 0u64 && sampled < nrows {
+            mut_null = (nulls * nrows) / sampled
+            if mut_d >= sampled && nrows > sampled {
+                mut_d = nrows
             }
         }
         cols.push(ColumnStats {
-            null_count: nulls,
-            distinct_count: if has { distinct.len() } else { 0 },
+            null_count: mut_null,
+            distinct_count: mut_d,
             has_minmax: has,
             min_value: min_v,
             max_value: max_v,
@@ -68,7 +139,7 @@ pub fn analyze_table(table: duckblood.storage.Table) -> TableStats fails { duckb
 pub fn analyze_database(db: duckblood.storage.Database) -> Vec<TableStats> fails { duckblood.types.SqlError } {
     let out: Vec<TableStats> = []
     for i in 0..db.tables.len() {
-        out.push(analyze_table(db.tables[i].clone())?)
+        out.push(analyze_table(db.tables[i])?)
     }
     out
 }
@@ -892,10 +963,20 @@ priv fn ensure_estimate(db: duckblood.storage.Database, stats: Vec<TableStats>, 
     chosen[id] = computed.1
 }
 
+fn plan_has_table_refs(plan: duckblood.plan.QueryPlan) -> bool {
+    for n in plan.nodes {
+        match n.kind {
+            .Scan { .. } | .IndexScan { .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
 /// Run the cost-based planning pass: compute node estimates and choose physical scan/join
 /// operators (Seq Scan vs Index Scan, Hash Join vs Merge Join) using the cost model.
 pub fn plan_costs(db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan) -> duckblood.plan.QueryPlan fails { duckblood.types.SqlError } {
-    let stats = analyze_database(db)?
+    let stats = if plan_has_table_refs(plan) { analyze_database(db)? } else { [] }
     let nodes = plan.nodes.clone()
     let exprs = plan.exprs.clone()
     let n = nodes.len()

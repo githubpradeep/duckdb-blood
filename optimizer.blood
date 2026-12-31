@@ -702,6 +702,73 @@ fn wrap_filter(mut nodes: Vec<duckblood.plan.PlanNode>, input: u64, predicate: u
     id
 }
 
+fn remap_columns_in_place(mut a: duckblood.plan.BoundExprArena, id: u64, mapping: Vec<Option<u64>>) -> bool {
+    let kind = a.nodes[id].kind.clone()
+    match kind {
+        .Const(_) => true,
+        .Column { index } => {
+            if index >= mapping.len() {
+                return false
+            }
+            match mapping[index] {
+                .Some(src) => {
+                    a.nodes[id].kind = duckblood.plan.BoundExprKind.Column { index: src }
+                    true
+                },
+                .None => false,
+            }
+        },
+        .ListLit { items } => {
+            for e in items { if !remap_columns_in_place(mut a, e, mapping) { return false } }
+            true
+        },
+        .StructLit { fields } => {
+            for pair in fields { if !remap_columns_in_place(mut a, pair.1, mapping) { return false } }
+            true
+        },
+        .MapLit { keys, values } => {
+            for e in keys { if !remap_columns_in_place(mut a, e, mapping) { return false } }
+            for e in values { if !remap_columns_in_place(mut a, e, mapping) { return false } }
+            true
+        },
+        .UnnestCall { arg } => remap_columns_in_place(mut a, arg, mapping),
+        .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => remap_columns_in_place(mut a, arg, mapping),
+        .Binary { left, right, .. } => {
+            remap_columns_in_place(mut a, left, mapping) && remap_columns_in_place(mut a, right, mapping)
+        },
+        .Between { arg, lo, hi, .. } => {
+            remap_columns_in_place(mut a, arg, mapping) && remap_columns_in_place(mut a, lo, mapping) && remap_columns_in_place(mut a, hi, mapping)
+        },
+        .InList { arg, list, .. } => {
+            if !remap_columns_in_place(mut a, arg, mapping) { return false }
+            for e in list { if !remap_columns_in_place(mut a, e, mapping) { return false } }
+            true
+        },
+        .Like { arg, pattern, .. } => {
+            remap_columns_in_place(mut a, arg, mapping) && remap_columns_in_place(mut a, pattern, mapping)
+        },
+        .Call { args, .. } => {
+            for e in args { if !remap_columns_in_place(mut a, e, mapping) { return false } }
+            true
+        },
+        .Case { operand, whens, els } => {
+            match operand {
+                .Some(e) => if !remap_columns_in_place(mut a, e, mapping) { return false },
+                .None => (),
+            }
+            for pair in whens {
+                if !remap_columns_in_place(mut a, pair.0, mapping) { return false }
+                if !remap_columns_in_place(mut a, pair.1, mapping) { return false }
+            }
+            match els {
+                .Some(e) => remap_columns_in_place(mut a, e, mapping),
+                .None => true,
+            }
+        },
+        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => false,
+    }
+}
+
 /// Apply `predicate` (which references the output columns of node `node_id` and already lives
 /// in `exprs`) to the optimized node. Merges filters and pushes conjuncts into joins.
 fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExprArena, mut nodes: Vec<duckblood.plan.PlanNode>) -> u64 {
@@ -733,10 +800,10 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
             let new_left = left
             let new_right = right
             if combine(mut exprs, left_parts) is .Some(p) {
-                new_left = wrap_filter(mut nodes, left, p)
+                new_left = apply_filter(left, p, mut exprs, mut nodes)
             }
             if combine(mut exprs, right_parts) is .Some(p) {
-                new_right = wrap_filter(mut nodes, right, p)
+                new_right = apply_filter(right, p, mut exprs, mut nodes)
             }
             let join_schema = nodes[node_id].schema.clone_schema()
             nodes[node_id] = duckblood.plan.PlanNode { kind: .Join { left: new_left, right: new_right, kind: jk, on: on }, schema: join_schema.clone_schema() }
@@ -766,10 +833,10 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
             let new_left = left
             let new_right = right
             if combine(mut exprs, left_parts) is .Some(p) {
-                new_left = wrap_filter(mut nodes, left, p)
+                new_left = apply_filter(left, p, mut exprs, mut nodes)
             }
             if combine(mut exprs, right_parts) is .Some(p) {
-                new_right = wrap_filter(mut nodes, right, p)
+                new_right = apply_filter(right, p, mut exprs, mut nodes)
             }
             let join_schema = nodes[node_id].schema.clone_schema()
             nodes[node_id] = duckblood.plan.PlanNode { kind: .HashJoin { left: new_left, right: new_right, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: join_schema.clone_schema() }
@@ -778,6 +845,30 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
             } else {
                 node_id
             }
+        },
+        .Project { input, exprs: items } => {
+            let mapping: Vec<Option<u64>> = []
+            let all_direct = true
+            for k in 0..items.len() {
+                match exprs.nodes[items[k]].kind {
+                    .Column { index } => mapping.push(.Some(index)),
+                    _ => {
+                        mapping.push(.None)
+                        all_direct = false
+                    },
+                }
+            }
+            if all_direct {
+                let trial = exprs.clone()
+                if remap_columns_in_place(mut trial, predicate, mapping) {
+                    exprs.nodes = trial.nodes
+                    let old_schema = nodes[node_id].schema.clone_schema()
+                    let new_input = apply_filter(input, predicate, mut exprs, mut nodes)
+                    nodes[node_id] = duckblood.plan.PlanNode { kind: .Project { input: new_input, exprs: items }, schema: old_schema }
+                    return node_id
+                }
+            }
+            wrap_filter(mut nodes, node_id, predicate)
         },
         .Scan { .. } | .ValuesOne => {
             wrap_filter(mut nodes, node_id, predicate)

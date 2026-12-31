@@ -3,7 +3,7 @@ namespace duckblood.storage
 /// DuckDB stores rows in row groups: each group is a columnar batch, one vector per column.
 /// The core uses the same layout with a bounded group size so scans, inserts and later
 /// compression/vectorized operators all have natural batch boundaries.
-pub const ROW_GROUP_SIZE: u64 = 4
+pub const ROW_GROUP_SIZE: u64 = 2048
 
 pub struct ColumnDef {
     pub name: str
@@ -213,16 +213,16 @@ priv fn Table.truncate(mut t: Table) {
 pub fn Table.read_all(t: Table) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
     let schema = t.schema()
     let out = duckblood.types.ResultSet.empty(schema)
+    let ncols = t.columns.len()
     for gi in 0..t.groups.len() {
         let g = t.groups[gi]
-        let group_rows = if g.columns.len() > 0 { g.columns[0].len() } else { 0 }
+        let group_rows = if ncols > 0u64 { g.columns[0].len() } else { g.row_count }
         for r in 0..group_rows {
-            let row: Vec<duckblood.types.Value> = []
-            for c in 0..g.columns.len() {
-                row.push(g.columns[c].get(r))
+            for c in 0..ncols {
+                out.chunk.columns[c].push(g.columns[c].get(r))
             }
-            out.chunk.push_row(row)?
         }
+        out.chunk.row_count += group_rows
     }
     out
 }
@@ -373,10 +373,12 @@ pub struct Database {
     pub search_path: Vec<str>
     pub attached: Vec<AttachedCatalog>
     pub current_catalog: str
+    pub scalar_cache: Vec<(str, duckblood.types.Value)>
+    pub dirty: bool
 }
 
 pub fn Database.empty() -> Database {
-    Database { tables: [], views: [], indexes: [], macros: [], sequences: [], triggers: [], deleted_files: [], trigger_depth: 0i64, trigger_expanded_tables: [], files: [], outputs: [], default_null_order_first: false, time_zone: "UTC", schemas: ["main"], search_path: ["temp", "main"], attached: [], current_catalog: "memory" }
+    Database { tables: [], views: [], indexes: [], macros: [], sequences: [], triggers: [], deleted_files: [], trigger_depth: 0i64, trigger_expanded_tables: [], files: [], outputs: [], default_null_order_first: false, time_zone: "UTC", schemas: ["main"], search_path: ["temp", "main"], attached: [], current_catalog: "memory", scalar_cache: [], dirty: false }
 }
 
 fn catalog_index(db: Database, name: str) -> Option<u64> {
@@ -4364,6 +4366,22 @@ pub fn Database.table(db: Database, name: str) -> Table fails { duckblood.types.
     }
 }
 
+/// Scan a table into a result chunk without cloning the whole table first.
+pub fn Database.scan_table(db: Database, name: str) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    match db.table_index(name) {
+        .Some(i) => db.tables[i].read_all()?,
+        .None => fail duckblood.types.SqlError { message: "table '${name}' does not exist" },
+    }
+}
+
+/// Lightweight table metadata (stored name, schema, row count) without cloning rows.
+pub fn Database.table_meta(db: Database, name: str) -> (str, duckblood.types.Schema, u64) fails { duckblood.types.SqlError } {
+    match db.table_index(name) {
+        .Some(i) => (db.tables[i].name.clone(), db.tables[i].schema(), db.tables[i].total_rows),
+        .None => fail duckblood.types.SqlError { message: "table '${name}' does not exist" },
+    }
+}
+
 pub fn Database.create_table(mut db: Database, name: str, columns: Vec<ColumnDef>, if_not_exists: bool, extra_sets: Vec<UniqueSet>, extra_fks: Vec<ForeignKey>) fails { duckblood.types.SqlError } {
     if db.has_stored_view(name) {
         fail duckblood.types.SqlError { message: "cannot create table '${name}': a view with that name already exists" }
@@ -4878,14 +4896,15 @@ pub fn Table.rows_at(t: Table, rows: Vec<u64>) -> duckblood.types.DataChunk fail
 test "row groups seal at the batch size" {
     let cols: Vec<ColumnDef> = [ColumnDef { name: "id", ty: .Integer, not_null: true, primary_key: false, generated_sql: "", default_sql: "" }]
     let t = Table.new("t", cols)
-    for i in 0..10 {
+    let n = ROW_GROUP_SIZE + 3
+    for i in 0..n {
         let row: Vec<duckblood.types.Value> = [.Int(i.to_i64())]
         t.append_row(row)?
     }
-    assert t.total_rows == 10
-    assert t.row_group_count() == 3
-    assert t.groups[0].row_count == 4 && t.groups[2].row_count == 2
-    assert duckblood.types.value_identical(t.read_all()?.cell(0, 9), .Int(9))
+    assert t.total_rows == n
+    assert t.row_group_count() == 2
+    assert t.groups[0].row_count == ROW_GROUP_SIZE && t.groups[1].row_count == 3
+    assert duckblood.types.value_identical(t.read_all()?.cell(0, n - 1), .Int((n - 1).to_i64()))
 }
 
 test "coercion, not null and primary key are enforced" {
