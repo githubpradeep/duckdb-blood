@@ -47,7 +47,7 @@ cd examples/olap_arena
 ./record_terminal_video.sh     # optional: writes media/terminal_demo.mp4 (real CLI capture replay)
 ```
 
-The demo is a correctness/portability showcase — DuckDB remains dramatically faster; see [examples/olap_arena/README.md](examples/olap_arena/README.md).
+The demo is a correctness/portability showcase — DuckDB remains dramatically faster; see [examples/olap_arena/README.md](examples/olap_arena/README.md). Performance work is tracked against a measurable 10× target in [PERFORMANCE_GOAL.md](PERFORMANCE_GOAL.md).
 
 ## Try it
 
