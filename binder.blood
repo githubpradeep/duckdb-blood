@@ -1835,7 +1835,7 @@ fn bind_order_post(src: duckblood.ast.ExprArena, items: Vec<duckblood.ast.OrderI
         }
         if !bound {
             let direct: Option<u64> = try {
-                .Some(bind_expr(src, item.expr, out_schema, db, ctes, outer, mut exprs)?)
+                .Some(bind_expr(src, item.expr, out_schema, db, ctes, [], mut exprs)?)
             } catch {
                 duckblood.types.SqlError { .. } => .None,
             }
@@ -1900,7 +1900,7 @@ fn bind_order_with_input(src: duckblood.ast.ExprArena, items: Vec<duckblood.ast.
         }
         if !bound {
             let direct: Option<u64> = try {
-                .Some(bind_expr(src, item.expr, out_schema, db, ctes, outer, mut exprs)?)
+                .Some(bind_expr(src, item.expr, out_schema, db, ctes, [], mut exprs)?)
             } catch {
                 duckblood.types.SqlError { .. } => .None,
             }

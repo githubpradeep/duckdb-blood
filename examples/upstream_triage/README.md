@@ -59,6 +59,10 @@ Additional correctness bugs found while triaging result mismatches and fixed:
 - `IN` lists with string literals against numeric expressions didn't coerce
   literals (`i IN ('1','2','y')` returned 0 rows); fixed with short-circuiting
   literal coercion (`test_in_rewrite_rule.test` now passes).
+- Correlated subquery `ORDER BY` tried outer-scope columns before local input
+  columns of the same name (e.g. `ORDER BY i` inside a subquery sorted by the
+  outer `i1.i`, ignoring the inner `generate_series` column); fixed by trying
+  projected/input schemas without outer scope first.
 
 Most remaining `FAIL` entries are expected unsupported SQL/features (for
 example `EXPLAIN ANALYZE`, aggregate state export, `VARIANT`, `ANY/ALL`
