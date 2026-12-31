@@ -49,6 +49,8 @@ cd examples/olap_arena
 
 The OLAP Arena demo is a **custom four-query showcase** (not an industry-standard benchmark); see [examples/olap_arena/README.md](examples/olap_arena/README.md). Industry-standard TPC-H readiness is tracked with the unmodified 22 official queries in [examples/tpch_bench/README.md](examples/tpch_bench/README.md) (currently 22/22 result-match at SF 0.01; correlated-subquery queries still need performance work), and performance work is tracked in [PERFORMANCE_GOAL.md](PERFORMANCE_GOAL.md).
 
+Official DuckDB benchmark suite definitions from `../duckdb/benchmark/` are consumed by [examples/duckdb_bench/](examples/duckdb_bench/README.md) (TPC-H full 22-query run + official microbenchmark files); LDBC/H2O/ClickBench external multi-GB datasets are documented as not run locally.
+
 Additional correctness checks: [examples/differential_fuzz/](examples/differential_fuzz/README.md) runs seeded random SQL against DuckDB CLI, and [examples/upstream_triage/](examples/upstream_triage/README.md) triages upstream DuckDB sqllogictest files into pass/fail/timeout/crash buckets.
 
 ## Try it

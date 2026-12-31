@@ -17,6 +17,7 @@ examples/tpch_bench/data/
 examples/tpch_bench/out/
 examples/differential_fuzz/out/
 examples/upstream_triage/out/
+examples/duckdb_bench/out/
 .DS_Store
 __pycache__/
 *.pyc

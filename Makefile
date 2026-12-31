@@ -2,7 +2,7 @@ SHELL := /bin/sh
 PREFIX ?= $(HOME)/.local/bin
 VERSION := 0.1.0
 
-.PHONY: build check lint test install demo tpch fuzz triage video dashboard-video terminal-video dist clean
+.PHONY: build check lint test install demo tpch duckdb-bench fuzz triage video dashboard-video terminal-video dist clean
 
 build:
 	blood build
@@ -25,6 +25,9 @@ demo:
 
 tpch:
 	./examples/tpch_bench/run_tpch.py
+
+duckdb-bench:
+	./examples/duckdb_bench/run_bench.py --max-load-cells 200000 --timeout 5
 
 fuzz:
 	./examples/differential_fuzz/run_fuzz.py
