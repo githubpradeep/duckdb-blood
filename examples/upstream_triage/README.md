@@ -46,7 +46,21 @@ The initial sweep found two real traps, both fixed with regression coverage in
   comparing timestamps to extreme dates (fixed with overflow-safe date
   conversion in `types.blood`).
 
-Most `FAIL` entries are currently expected unsupported SQL/features (for
+Additional correctness bugs found while triaging result mismatches and fixed:
+
+- Subquery result caching keyed only by `EXPLAIN` text collided for scalar
+  subqueries whose plans looked identical but differed in hidden arguments
+  (e.g. `quantile_cont(a, 0.25)` vs `quantile_cont(a, 0.75)`), and cached
+  volatile `nextval()` subqueries. Cache keys now include expression types,
+  aggregate modifiers, join keys, nested subplans, and disable caching for
+  volatile/unsupported-plan-shape cases.
+- `compare_f64` treated NaN as equal to ordinary numbers instead of DuckDB's
+  NaN-above-all ordering; fixed (e.g. `rewrite_nan_null.test` now passes).
+- `IN` lists with string literals against numeric expressions didn't coerce
+  literals (`i IN ('1','2','y')` returned 0 rows); fixed with short-circuiting
+  literal coercion (`test_in_rewrite_rule.test` now passes).
+
+Most remaining `FAIL` entries are expected unsupported SQL/features (for
 example `EXPLAIN ANALYZE`, aggregate state export, `VARIANT`, `ANY/ALL`
-subquery syntax), not confirmed wrong results. The JSON report lets us triage
-those separately from true traps/mismatches.
+subquery syntax, `SEMI/ANTI JOIN`), not confirmed wrong results. The JSON report
+lets us triage those separately from true traps/mismatches.

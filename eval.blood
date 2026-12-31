@@ -22,6 +22,111 @@ fn in_values_result(x: duckblood.types.Value, vals: Vec<duckblood.types.Value>, 
     }
 }
 
+fn plan_has_cache_unsafe(plan: duckblood.plan.QueryPlan) -> bool {
+    for node in plan.exprs.nodes {
+        match node.kind {
+            .Case { .. } => return true,
+            .Call { name, .. } => {
+                let lname = duckblood.types.ascii_lower(name)
+                if duckblood.types.eq_name(lname, "nextval")
+                    || duckblood.types.eq_name(lname, "setval")
+                    || duckblood.types.eq_name(lname, "random")
+                    || duckblood.types.eq_name(lname, "uuid")
+                    || duckblood.types.eq_name(lname, "gen_random_uuid")
+                {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    for pn in plan.nodes {
+        match pn.kind {
+            .Window { .. } | .InlineTable { .. } | .RecursiveCte { .. } | .Unpivot { .. }
+            | .DynamicTableFunction { .. } => return true,
+            .Values { rows } => if rows.len() > 1u64 { return true },
+            .Aggregate { grouping_sets, .. } => if grouping_sets.len() > 0u64 { return true },
+            _ => (),
+        }
+    }
+    for sp in plan.exprs.subplans {
+        if plan_has_cache_unsafe(sp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Cache key that captures the semantic pieces EXPLAIN omits (aggregate modifiers,
+/// join keys, expression types) and recursively includes nested subplans.
+fn subquery_cache_key(plan: duckblood.plan.QueryPlan) -> Option<str> {
+    if plan_has_cache_unsafe(plan) {
+        return .None
+    }
+    let key = duckblood.plan.explain(plan)
+    key.push("|E")
+    for i in 0..plan.exprs.nodes.len() {
+        let n = plan.exprs.nodes[i]
+        key.push("|${i}:${n.ty.sql_name()}:")
+        key.push(if n.nullable { "1" } else { "0" })
+        key.push(":")
+        key.push(duckblood.plan.expr_to_string(plan, i))
+    }
+    key.push("|N")
+    for i in 0..plan.nodes.len() {
+        for f in plan.nodes[i].schema.fields {
+            key.push("|sf:${f.ty.sql_name()}")
+        }
+        match plan.nodes[i].kind.clone() {
+            .Aggregate { aggs, .. } => {
+                for spec in aggs {
+                    key.push("|ag:${duckblood.plan.agg_func_name(spec.func)}:${spec.out_ty.sql_name()}:")
+                    key.push(if spec.distinct { "1" } else { "0" })
+                    match spec.arg {
+                        .Some(e) => key.push(":a${e}"),
+                        .None => key.push(":a*"),
+                    }
+                    match spec.arg2 {
+                        .Some(e) => key.push(":b${e}"),
+                        .None => key.push(":b*"),
+                    }
+                    match spec.filter {
+                        .Some(e) => key.push(":f${e}"),
+                        .None => key.push(":f*"),
+                    }
+                }
+            },
+            .HashJoin { left_keys, right_keys, .. } | .MergeJoin { left_keys, right_keys, .. } => {
+                for k in left_keys { key.push("|lk${k}") }
+                for k in right_keys { key.push("|rk${k}") }
+            },
+            .IndexScan { bounds, .. } => {
+                for b in bounds {
+                    key.push("|ib${b.key_index}:${b.value_expr}")
+                }
+            },
+            .Values { rows } => {
+                for row in rows {
+                    key.push("|vr")
+                    for e in row { key.push(":${e}") }
+                }
+            },
+            _ => (),
+        }
+    }
+    key.push("|S")
+    for i in 0..plan.exprs.subplans.len() {
+        match subquery_cache_key(plan.exprs.subplans[i]) {
+            .Some(sub) => {
+                key.push("|sp${i}:")
+                key.push(sub)
+            },
+            .None => return .None,
+        }
+    }
+    .Some(key)
+}
+
 fn plan_has_outer_ref(plan: duckblood.plan.QueryPlan) -> bool {
     for node in plan.exprs.nodes {
         if node.kind is .OuterColumn { .. } {
@@ -181,19 +286,48 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             if x.is_null() {
                 duckblood.types.Value.Null
             } else {
-                let found = false
                 let saw_null = false
                 for item in list {
                     let y = eval_with_env(arena, item, chunk, row, mut db, outer)?
                     if y.is_null() {
                         saw_null = true
-                    } else if duckblood.types.compare_values(x, y) == .Equal {
-                        found = true
+                        continue
+                    }
+                    let equal = duckblood.types.compare_values(x, y) == .Equal
+                    if !equal {
+                        // Implicit literal coercion in IN lists (e.g. INTEGER IN ('1','2')).
+                        match (x, y) {
+                            (.Int(_), .Text(s)) => {
+                                let parsed: Option<i64> = try {
+                                    .Some(std.num.parse_i64(s.clone())?)
+                                } catch {
+                                    std.Malformed { .. } => .None,
+                                    std.Overflow { .. } => .None,
+                                }
+                                match parsed {
+                                    .Some(v) => equal = duckblood.types.compare_values(x, .Int(v)) == .Equal,
+                                    .None => fail duckblood.types.SqlError { message: "Could not convert string '$s' to integer" },
+                                }
+                            },
+                            (.Float(_), .Text(s)) => {
+                                let parsed: Option<f64> = try {
+                                    .Some(std.num.parse_f64(s.clone())?)
+                                } catch {
+                                    std.Malformed { .. } => .None,
+                                }
+                                match parsed {
+                                    .Some(v) => equal = duckblood.types.compare_values(x, .Float(v)) == .Equal,
+                                    .None => fail duckblood.types.SqlError { message: "Could not convert string '$s' to DOUBLE" },
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                    if equal {
+                        return .Bool(!negated)
                     }
                 }
-                if found {
-                    .Bool(!negated)
-                } else if saw_null {
+                if saw_null {
                     duckblood.types.Value.Null
                 } else {
                     .Bool(negated)
@@ -258,8 +392,15 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
         .ScalarSubquery { subplan } => {
             let plan = arena.subplans[subplan]
             let uncorrelated = !plan_has_outer_ref(plan)
-            let cache_key = if uncorrelated { duckblood.plan.explain(plan) } else { "" }
-            if uncorrelated {
+            let cache_key = if uncorrelated {
+                match subquery_cache_key(plan) {
+                    .Some(k) => "S:${k}",
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            if cache_key.len() > 0u64 {
                 for pair in db.scalar_cache {
                     if pair.0 == cache_key {
                         return pair.1.clone()
@@ -277,7 +418,7 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             } else {
                 res.chunk.cell(0, 0)
             }
-            if uncorrelated {
+            if cache_key.len() > 0u64 {
                 db.scalar_cache.push((cache_key, value.clone()))
             }
             value
@@ -285,8 +426,15 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
         .Exists { subplan, negated } => {
             let plan = arena.subplans[subplan]
             let uncorrelated = !plan_has_outer_ref(plan)
-            let cache_key = if uncorrelated { "EXISTS:${duckblood.plan.explain(plan)}" } else { "" }
-            if uncorrelated {
+            let cache_key = if uncorrelated {
+                match subquery_cache_key(plan) {
+                    .Some(k) => "EXISTS:${k}",
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            if cache_key.len() > 0u64 {
                 for pair in db.scalar_cache {
                     if pair.0 == cache_key {
                         match pair.1 {
@@ -298,7 +446,7 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             }
             let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
             let has = res.chunk.row_count > 0
-            if uncorrelated {
+            if cache_key.len() > 0u64 {
                 db.scalar_cache.push((cache_key, duckblood.types.Value.Bool(has)))
             }
             .Bool(if negated { !has } else { has })
@@ -307,8 +455,15 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             let x = eval_with_env(arena, arg, chunk, row, mut db, outer)?
             let plan = arena.subplans[subplan]
             let uncorrelated = !plan_has_outer_ref(plan)
-            let cache_key = if uncorrelated { "IN:${duckblood.plan.explain(plan)}" } else { "" }
-            if uncorrelated {
+            let cache_key = if uncorrelated {
+                match subquery_cache_key(plan) {
+                    .Some(k) => "IN:${k}",
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            if cache_key.len() > 0u64 {
                 for pair in db.scalar_cache {
                     if pair.0 == cache_key {
                         match pair.1 {
@@ -329,7 +484,7 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
                 for r in 0..res.chunk.row_count {
                     vals.push(res.chunk.cell(0, r))
                 }
-                if uncorrelated {
+                if cache_key.len() > 0u64 {
                     db.scalar_cache.push((cache_key, duckblood.types.Value.List(vals.clone())))
                 }
                 in_values_result(x, vals, negated)
@@ -2022,6 +2177,22 @@ test "arithmetic and three valued logic" {
     assert duckblood.types.value_identical(binary_value_typed(.Or, .Bool(true), .Null, .Boolean)?, .Bool(true))
     assert binary_value_typed(.And, .Bool(true), .Null, .Boolean)?.is_null()
     assert binary_value_typed(.Eq, .Int(2), .Null, .Boolean)?.is_null()
+}
+
+test "in list literal coercion and NaN ordering" {
+    let arena = duckblood.plan.BoundExprArena.new()
+    let one = arena.constant(.Int(1))
+    let s1 = arena.constant(.Text("1"))
+    let sy = arena.constant(.Text("y"))
+    let items: Vec<u64> = [s1, sy]
+    let inl = arena.add(duckblood.plan.BoundExprKind.InList { arg: one, list: items, negated: false }, .Boolean, true)
+    match eval_const(arena, inl)? {
+        .Bool(b) => assert b,
+        _ => assert false,
+    }
+    assert duckblood.types.compare_values(.Float(std.f64.NAN), .Float(0.0)) == .Greater
+    assert duckblood.types.compare_values(.Float(0.0), .Float(std.f64.NAN)) == .Less
+    assert duckblood.types.compare_values(.Float(std.f64.NAN), .Float(std.f64.NAN)) == .Equal
 }
 
 test "substring counts unicode characters and date comparison does not overflow" {

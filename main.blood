@@ -301,6 +301,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+test "scalar subquery cache distinguishes aggregate arguments" {
+    let s = duckblood.executor.Session.new()
+    let rendered = execute_text(mut s, "CREATE TABLE q AS SELECT (i % 3)::INTEGER AS a FROM range(5) t(i); SELECT (SELECT quantile_cont(a, 0.25) FROM q) AS lo, (SELECT quantile_cont(a, 0.75) FROM q) AS hi;")?
+    assert rendered.contains("0.0")
+    assert rendered.contains("1.0")
+}
+
 test "execute_text renders tables and command tags" {
     let s = duckblood.executor.Session.new()
     let rendered = execute_text(mut s, "CREATE TABLE t (id BIGINT, name VARCHAR); INSERT INTO t VALUES (1, 'ann'), (2, 'bob'); SELECT id, name FROM t ORDER BY id;")?
