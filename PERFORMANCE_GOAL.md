@@ -49,10 +49,10 @@ OLAP Arena is a custom four-query showcase, not an industry-standard benchmark.
 The TPC-H harness in [`examples/tpch_bench/`](examples/tpch_bench/README.md)
 runs the unmodified official 22 queries from the upstream DuckDB checkout on
 DuckDB dbgen data and reports every match/timeout/error. Latest run at SF 0.01
-with a 10s timeout: **22/22 matched** against DuckDB CLI; correlated-subquery
-queries (Q04/Q20/Q21/Q22) are still much slower than DuckDB and remain the next
-TPC-H performance target. This is a self-run readiness harness, not a certified
-TPC-H benchmark result.
+with a 10s timeout: **22/22 matched** against DuckDB CLI; the slowest query is
+now roughly 0.17s including CLI startup versus roughly 0.04s for DuckDB CLI,
+after semi/anti-join decorrelation and keyed scalar aggregate caching. This is
+a self-run readiness harness, not a certified TPC-H benchmark result.
 
 ## Status — achieved + faster than DuckDB CLI (2026-12-31)
 

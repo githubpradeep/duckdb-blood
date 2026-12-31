@@ -50,11 +50,12 @@ untracked.
 Latest harness run — **22/22 matched, 0 mismatch, 0 timeout, 0 error** against the
 DuckDB CLI (same generated CSV data, unmodified official queries):
 
-- Fast queries (roughly 65–125ms each): Q01, Q03, Q05, Q06, Q07, Q08, Q09,
-  Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q17, Q18, Q19
-- Correlated-subquery queries still need performance work: Q02 (~110ms warm),
-  Q04 (~2.7s), Q20 (~1.1s), Q21 (~1.8s), Q22 (~0.37s)
-- DuckDB CLI is roughly 34–42ms per query including process startup; a 22/22
+- All 22 queries finish in roughly 65–170ms each including CLI process startup.
+  The former correlated-subquery outliers are now Q04 (~100ms), Q20 (~167ms),
+  Q21 (~140ms), and Q22 (~131ms), after decorrelating equality-correlated
+  `EXISTS`/`NOT EXISTS` filters into hash semi/anti joins and replacing
+  correlated scalar aggregates with cached keyed grouped lookups.
+- DuckDB CLI is roughly 33–40ms per query including process startup; a 22/22
   result match is a correctness/coverage pass, not TPC-H performance parity or
   a certified TPC-H benchmark result.
 
@@ -64,3 +65,6 @@ span handling during filter pushdown, partial filter pushdown through column
 projections, short-circuit boolean evaluation, cached uncorrelated `IN`/`EXISTS`
 subqueries, OR-common join key extraction (Q19), standard `substring(x FROM a
 FOR b)` parsing (Q22), and DATE casts for TPC-H CSV columns in the harness.
+Subsequent performance work added semi/anti-join decorrelation for correlated
+`EXISTS`/`NOT EXISTS` predicates with residual conditions (Q21) and one-time
+grouped keyed scalar aggregate lookup for correlated scalar aggregates (Q04/Q20).

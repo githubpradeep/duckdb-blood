@@ -126,6 +126,11 @@ fn fold_expr(src: duckblood.plan.BoundExprArena, id: u64, mut out: duckblood.pla
             try_fold(mut out, candidate)
         },
         .ScalarSubquery { subplan } => fold_add(mut out, duckblood.plan.BoundExprKind.ScalarSubquery { subplan: subplan }, ty, nullable, label.clone()),
+        .KeyedScalar { keys, subplan, value_col } => {
+            let nk: Vec<u64> = []
+            for k in keys { nk.push(fold_expr(src, k, mut out)?) }
+            fold_add(mut out, duckblood.plan.BoundExprKind.KeyedScalar { keys: nk, subplan: subplan, value_col: value_col }, ty, nullable, label.clone())
+        },
         .InSubquery { arg, subplan, negated } => {
             let a = fold_expr(src, arg, mut out)?
             let candidate = fold_add(mut out, duckblood.plan.BoundExprKind.InSubquery { arg: a, subplan: subplan, negated: negated }, ty, nullable, label.clone())
@@ -228,6 +233,7 @@ fn has_column(arena: duckblood.plan.BoundExprArena, id: u64) -> bool {
         },
         // Subqueries are materialized by the executor; keep them out of constant folding.
         .ScalarSubquery { .. } | .Exists { .. } => true,
+        .KeyedScalar { .. } => true,
         .InSubquery { .. } => true,
         .OuterColumn { .. } => true,
     }
@@ -361,6 +367,25 @@ fn fold_plan(src: duckblood.plan.QueryPlan, id: u64, mut exprs: duckblood.plan.B
             }
             let out = nodes.len()
             nodes.push(duckblood.plan.PlanNode { kind: .HashJoin { left: l, right: r, kind: jk, on: cond, left_keys: lk, right_keys: rk }, schema: schema })
+            out
+        },
+        .SemiJoin { left, right, anti, on, left_keys, right_keys } => {
+            let l = fold_plan(src, left, mut exprs, mut nodes)?
+            let r = fold_plan(src, right, mut exprs, mut nodes)?
+            let cond: Option<u64> = match on {
+                .Some(e) => .Some(fold_expr(src.exprs, e, mut exprs)?),
+                .None => .None,
+            }
+            let lk: Vec<u64> = []
+            for k in left_keys {
+                lk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let rk: Vec<u64> = []
+            for k in right_keys {
+                rk.push(fold_expr(src.exprs, k, mut exprs)?)
+            }
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .SemiJoin { left: l, right: r, anti: anti, on: cond, left_keys: lk, right_keys: rk }, schema: schema })
             out
         },
         .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
@@ -602,6 +627,11 @@ fn span_of(a: duckblood.plan.BoundExprArena, id: u64) -> RefSpan {
                 RefSpan { has_col: false, min_col: 0, max_col: 0 }
             }
         },
+        .KeyedScalar { keys, .. } => {
+            let acc = RefSpan { has_col: false, min_col: 0, max_col: 0 }
+            for k in keys { acc = merge_span(acc, span_of(a, k)) }
+            acc
+        },
         .Exists { subplan, .. } => {
             if subplan < a.subplans.len() && plan_has_outer_ref(a.subplans[subplan]) {
                 RefSpan { has_col: true, min_col: 0, max_col: std.u64.MAX }
@@ -720,6 +750,11 @@ fn remap(mut a: duckblood.plan.BoundExprArena, id: u64, delta: i64) -> u64 {
             a.add(duckblood.plan.BoundExprKind.Case { operand: bo, whens: bw, els: be }, node.ty, node.nullable)
         },
         .ScalarSubquery { subplan } => a.add(duckblood.plan.BoundExprKind.ScalarSubquery { subplan: subplan }, node.ty, node.nullable),
+        .KeyedScalar { keys, subplan, value_col } => {
+            let nk: Vec<u64> = []
+            for k in keys { nk.push(remap(mut a, k, delta)) }
+            a.add(duckblood.plan.BoundExprKind.KeyedScalar { keys: nk, subplan: subplan, value_col: value_col }, node.ty, node.nullable)
+        },
         .InSubquery { arg, subplan, negated } => {
             let x = remap(mut a, arg, delta)
             a.add(duckblood.plan.BoundExprKind.InSubquery { arg: x, subplan: subplan, negated: negated }, node.ty, node.nullable)
@@ -851,7 +886,7 @@ fn can_remap_columns(a: duckblood.plan.BoundExprArena, id: u64, mapping: Vec<Opt
                 .None => true,
             }
         },
-        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => false,
+        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } | .KeyedScalar { .. } => false,
     }
 }
 
@@ -918,7 +953,7 @@ fn remap_columns_in_place(mut a: duckblood.plan.BoundExprArena, id: u64, mapping
                 .None => true,
             }
         },
-        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => false,
+        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .OuterColumn { .. } | .KeyedScalar { .. } => false,
     }
 }
 
@@ -1045,6 +1080,32 @@ fn apply_filter(node_id: u64, predicate: u64, mut exprs: duckblood.plan.BoundExp
             }
             let join_schema = nodes[node_id].schema.clone_schema()
             nodes[node_id] = duckblood.plan.PlanNode { kind: .HashJoin { left: new_left, right: new_right, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: join_schema.clone_schema() }
+            if combine(mut exprs, stay_parts) is .Some(p) {
+                wrap_filter(mut nodes, node_id, p)
+            } else {
+                node_id
+            }
+        },
+        .SemiJoin { left, right, anti, on, left_keys, right_keys } => {
+            let parts: Vec<u64> = []
+            conjuncts(exprs, predicate, mut parts)
+            let left_width = nodes[left].schema.fields.len()
+            let left_parts: Vec<u64> = []
+            let stay_parts: Vec<u64> = []
+            for part in parts {
+                let span = span_of(exprs, part)
+                if !span.has_col || span.max_col < left_width {
+                    left_parts.push(part)
+                } else {
+                    stay_parts.push(part)
+                }
+            }
+            let new_left = left
+            if combine(mut exprs, left_parts) is .Some(p) {
+                new_left = apply_filter(left, p, mut exprs, mut nodes)
+            }
+            let join_schema = nodes[node_id].schema.clone_schema()
+            nodes[node_id] = duckblood.plan.PlanNode { kind: .SemiJoin { left: new_left, right: right, anti: anti, on: on, left_keys: left_keys, right_keys: right_keys }, schema: join_schema }
             if combine(mut exprs, stay_parts) is .Some(p) {
                 wrap_filter(mut nodes, node_id, p)
             } else {
@@ -1268,6 +1329,13 @@ fn push_node(old_nodes: Vec<duckblood.plan.PlanNode>, id: u64, mut exprs: duckbl
             } else {
                 nodes.push(duckblood.plan.PlanNode { kind: .HashJoin { left: l, right: r, kind: jk, on: on, left_keys: left_keys, right_keys: right_keys }, schema: schema })
             }
+            out
+        },
+        .SemiJoin { left, right, anti, on, left_keys, right_keys } => {
+            let l = push_node(old_nodes, left, mut exprs, mut nodes)
+            let r = push_node(old_nodes, right, mut exprs, mut nodes)
+            let out = nodes.len()
+            nodes.push(duckblood.plan.PlanNode { kind: .SemiJoin { left: l, right: r, anti: anti, on: on, left_keys: left_keys, right_keys: right_keys }, schema: schema })
             out
         },
         .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {

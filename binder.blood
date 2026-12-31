@@ -201,7 +201,7 @@ fn macro_subst_expr(src: duckblood.plan.BoundExprArena, id: u64, params: Vec<u64
             }
             duckblood.plan.BoundExprKind.Case { operand: bo, whens: bw, els: be }
         },
-        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } => {
+        .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .KeyedScalar { .. } => {
             err("scalar macros with subqueries are not supported")?
             duckblood.plan.BoundExprKind.Const(duckblood.types.Value.Null)
         },
@@ -707,6 +707,350 @@ fn try_bind_row_distinct(src: duckblood.ast.ExprArena, left: u64, right: u64, ne
     }
 }
 
+fn schema_has_named(sc: duckblood.types.Schema, table: str, name: str) -> bool {
+    for f in sc.fields {
+        if (table.is_empty() || duckblood.types.eq_name(f.table, table)) && duckblood.types.eq_name(f.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn ast_has_outer_col(src: duckblood.ast.ExprArena, id: u64, inner: duckblood.types.Schema, outer: duckblood.types.Schema) -> bool {
+    match src.nodes[id] {
+        .Column { table, name } => {
+            !schema_has_named(inner, table.clone(), name.clone()) && schema_has_named(outer, table.clone(), name.clone())
+        },
+        .ScalarSubquery { .. } | .Exists { .. } | .InSubquery { .. } => true,
+        .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => ast_has_outer_col(src, arg, inner, outer),
+        .Binary { left, right, .. } => ast_has_outer_col(src, left, inner, outer) || ast_has_outer_col(src, right, inner, outer),
+        .Between { arg, lo, hi, .. } => ast_has_outer_col(src, arg, inner, outer) || ast_has_outer_col(src, lo, inner, outer) || ast_has_outer_col(src, hi, inner, outer),
+        .InList { arg, list, .. } => {
+            let found = ast_has_outer_col(src, arg, inner, outer)
+            for x in list { if ast_has_outer_col(src, x, inner, outer) { found = true } }
+            found
+        },
+        .Like { arg, pattern, .. } => ast_has_outer_col(src, arg, inner, outer) || ast_has_outer_col(src, pattern, inner, outer),
+        .Call { args, .. } => {
+            let found = false
+            for x in args { if ast_has_outer_col(src, x, inner, outer) { found = true } }
+            found
+        },
+        .Case { operand, whens, els } => {
+            let found = false
+            match operand { .Some(x) => if ast_has_outer_col(src, x, inner, outer) { found = true }, .None => () }
+            for pair in whens {
+                if ast_has_outer_col(src, pair.0, inner, outer) || ast_has_outer_col(src, pair.1, inner, outer) { found = true }
+            }
+            match els { .Some(x) => if ast_has_outer_col(src, x, inner, outer) { found = true }, .None => () }
+            found
+        },
+        _ => false,
+    }
+}
+
+fn ast_conjuncts(src: duckblood.ast.ExprArena, id: u64, mut out: Vec<u64>) {
+    match src.nodes[id] {
+        .Binary { op: .And, left, right } => {
+            ast_conjuncts(src, left, mut out)
+            ast_conjuncts(src, right, mut out)
+        },
+        _ => out.push(id),
+    }
+}
+
+/// Rewrite a simple correlated EXISTS into COALESCE(outer_key IN (uncorrelated subquery), FALSE).
+/// This preserves SQL three-valued/EXISTS semantics (EXISTS never returns NULL) while letting the
+/// uncorrelated IN subquery be cached/evaluated once per statement.
+fn try_decorrelate_simple_exists(src: duckblood.ast.ExprArena, queries: duckblood.ast.QueryArena, root: u64, schema: duckblood.types.Schema, db: duckblood.storage.Database, ctes: Vec<CteRef>, outer: Vec<duckblood.types.Schema>, mut out: duckblood.plan.BoundExprArena) -> Option<u64> fails { duckblood.types.SqlError } {
+    if ctes.len() > 0u64 || root >= queries.nodes.len() {
+        return .None
+    }
+    let node = queries.nodes[root].clone()
+    let sel = match node.kind {
+        .Select(s) => s,
+        _ => return .None,
+    }
+    if sel.distinct || sel.joins.len() > 0u64 || sel.group_by.len() > 0u64 || sel.group_by_all || sel.grouping_sets.len() > 0u64 || sel.having is .Some(_) || sel.qualify is .Some(_) || sel.order_by.len() > 0u64 || sel.limit is .Some(_) || sel.offset is .Some(_) {
+        return .None
+    }
+    let tr = match sel.from {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if tr.query is .Some(_) || tr.function_args.len() > 0u64 || tr.lateral || tr.post.len() > 0u64 || !db.has_table(tr.name.clone()) {
+        return .None
+    }
+    let where_ast = match sel.where_expr {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    let meta = db.table_meta(tr.name.clone())?
+    let inner_schema = duckblood.types.Schema.empty()
+    let rel_alias = if tr.alias.len() > 0u64 { tr.alias.clone() } else { tr.name.clone() }
+    for f in meta.1.fields {
+        inner_schema.fields.push(duckblood.types.Field { name: f.name.clone(), table: rel_alias.clone(), ty: f.ty })
+    }
+    let parts: Vec<u64> = []
+    ast_conjuncts(src, where_ast, mut parts)
+    let inner_key: Option<u64> = .None
+    let outer_key: Option<u64> = .None
+    let rest: Vec<u64> = []
+    let corr_count: u64 = 0
+    for part in parts {
+        let is_corr = false
+        match src.nodes[part] {
+            .Binary { op: .Eq, left, right } => {
+                match (src.nodes[left].clone(), src.nodes[right].clone()) {
+                    (.Column { table: t1, name: n1 }, .Column { table: t2, name: n2 }) => {
+                        let l_in = schema_has_named(inner_schema.clone_schema(), t1.clone(), n1.clone())
+                        let l_out = schema_has_named(schema.clone_schema(), t1.clone(), n1.clone())
+                        let r_in = schema_has_named(inner_schema.clone_schema(), t2.clone(), n2.clone())
+                        let r_out = schema_has_named(schema.clone_schema(), t2.clone(), n2.clone())
+                        if l_in && !l_out && r_out && !r_in {
+                            corr_count += 1
+                            inner_key = .Some(left)
+                            outer_key = .Some(right)
+                            is_corr = true
+                        } else if r_in && !r_out && l_out && !l_in {
+                            corr_count += 1
+                            inner_key = .Some(right)
+                            outer_key = .Some(left)
+                            is_corr = true
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+        if !is_corr {
+            rest.push(part)
+        }
+    }
+    if corr_count != 1u64 || inner_key is .None || outer_key is .None {
+        return .None
+    }
+    for p in rest {
+        if ast_has_outer_col(src, p, inner_schema.clone_schema(), schema.clone_schema()) {
+            return .None
+        }
+    }
+    let ik = inner_key ?? 0
+    let ok = outer_key ?? 0
+    let ik_txt = ast_expr_to_sql(src, ik)?
+    let where_txt = ""
+    for i in 0..rest.len() {
+        if i > 0u64 { where_txt.push(" AND ") }
+        where_txt.push("(")
+        where_txt.push(ast_expr_to_sql(src, rest[i])?)
+        where_txt.push(")")
+    }
+    let from_sql = if tr.alias.len() > 0u64 && !duckblood.types.eq_name(tr.alias.clone(), tr.name.clone()) {
+        "${tr.name} AS ${tr.alias}"
+    } else {
+        tr.name.clone()
+    }
+    let sub_sql = if where_txt.len() > 0u64 {
+        "SELECT $ik_txt FROM $from_sql WHERE $where_txt"
+    } else {
+        "SELECT $ik_txt FROM $from_sql"
+    }
+    let parsed = duckblood.parser.parse_sql(sub_sql)?
+    if parsed.len() != 1u64 {
+        return .None
+    }
+    let st = parsed[0].clone()
+    let qroot = match st.kind {
+        .Query(q) => q,
+        _ => return .None,
+    }
+    let sub = bind_query_scoped(db, st.queries, qroot, st.exprs, [], [])?
+    let sub_schema = sub.nodes[sub.root].schema.clone_schema()
+    if sub_schema.fields.len() != 1u64 {
+        return .None
+    }
+    let outer_bound = bind_expr(src, ok, schema, db, ctes, outer, mut out)?
+    let idx = out.subplans.len()
+    out.subplans.push(sub)
+    let in_expr = out.add(duckblood.plan.BoundExprKind.InSubquery { arg: outer_bound, subplan: idx, negated: false }, .Boolean, true)
+    let false_expr = out.constant(duckblood.types.Value.Bool(false))
+    let coal_args: Vec<u64> = [in_expr, false_expr]
+    .Some(out.add(duckblood.plan.BoundExprKind.Call { name: "coalesce", args: coal_args }, .Boolean, false))
+}
+
+
+fn ast_aggregates_null_on_empty(src: duckblood.ast.ExprArena, id: u64) -> bool {
+    match src.nodes[id] {
+        .IntLit(_) | .UIntLit(_) | .FloatLit(_, _) | .TextLit(_) | .BoolLit(_) | .NullLit => true,
+        .Unary { op, arg } => {
+            if op == .Neg {
+                ast_aggregates_null_on_empty(src, arg)
+            } else {
+                false
+            }
+        },
+        .Cast { arg, .. } => ast_aggregates_null_on_empty(src, arg),
+        .Binary { op, left, right } => {
+            if op == .And || op == .Or {
+                false
+            } else {
+                ast_aggregates_null_on_empty(src, left) && ast_aggregates_null_on_empty(src, right)
+            }
+        },
+        .Call { name, .. } => {
+            match duckblood.plan.agg_func_from_name(name) {
+                .Some(f) => {
+                    match f {
+                        .Sum | .Avg | .Min | .Max | .DecimalAverage | .Product
+                        | .StddevPop | .StddevSamp | .VariancePop | .VarianceSamp => true,
+                        _ => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Rewrite a simple correlated scalar aggregate `(SELECT agg FROM T WHERE T.k = outer.a AND ...)`
+/// into a keyed lookup over an uncorrelated grouped subquery. The grouped subplan is evaluated
+/// once and cached; missing groups yield NULL, matching a scalar aggregate over no rows.
+fn try_decorrelate_scalar_aggregate(src: duckblood.ast.ExprArena, queries: duckblood.ast.QueryArena, root: u64, schema: duckblood.types.Schema, db: duckblood.storage.Database, ctes: Vec<CteRef>, outer: Vec<duckblood.types.Schema>, mut out: duckblood.plan.BoundExprArena) -> Option<u64> fails { duckblood.types.SqlError } {
+    if ctes.len() > 0u64 || root >= queries.nodes.len() {
+        return .None
+    }
+    let sel = match queries.nodes[root].kind {
+        .Select(s) => s,
+        _ => return .None,
+    }
+    if sel.distinct || sel.joins.len() > 0u64 || sel.group_by.len() > 0u64 || sel.group_by_all || sel.grouping_sets.len() > 0u64 || sel.having is .Some(_) || sel.qualify is .Some(_) || sel.order_by.len() > 0u64 || sel.limit is .Some(_) || sel.offset is .Some(_) {
+        return .None
+    }
+    if sel.items.len() != 1u64 || sel.items[0].star {
+        return .None
+    }
+    let item_expr = sel.items[0].expr
+    if !src.contains_aggregate(item_expr) || !ast_aggregates_null_on_empty(src, item_expr) {
+        return .None
+    }
+    let tr = match sel.from {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if tr.query is .Some(_) || tr.function_args.len() > 0u64 || tr.lateral || tr.post.len() > 0u64 || !db.has_table(tr.name.clone()) {
+        return .None
+    }
+    let where_ast = match sel.where_expr {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    let meta = db.table_meta(tr.name.clone())?
+    let inner_schema = duckblood.types.Schema.empty()
+    let rel_alias = if tr.alias.len() > 0u64 { tr.alias.clone() } else { tr.name.clone() }
+    for f in meta.1.fields {
+        inner_schema.fields.push(duckblood.types.Field { name: f.name.clone(), table: rel_alias.clone(), ty: f.ty })
+    }
+    if ast_has_outer_col(src, item_expr, inner_schema.clone_schema(), schema.clone_schema()) {
+        return .None
+    }
+    let parts: Vec<u64> = []
+    ast_conjuncts(src, where_ast, mut parts)
+    let inner_keys: Vec<u64> = []
+    let outer_keys: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for part in parts {
+        let is_corr = false
+        match src.nodes[part] {
+            .Binary { op: .Eq, left, right } => {
+                match (src.nodes[left].clone(), src.nodes[right].clone()) {
+                    (.Column { table: t1, name: n1 }, .Column { table: t2, name: n2 }) => {
+                        let l_in = schema_has_named(inner_schema.clone_schema(), t1.clone(), n1.clone())
+                        let l_out = schema_has_named(schema.clone_schema(), t1.clone(), n1.clone())
+                        let r_in = schema_has_named(inner_schema.clone_schema(), t2.clone(), n2.clone())
+                        let r_out = schema_has_named(schema.clone_schema(), t2.clone(), n2.clone())
+                        if l_in && !l_out && r_out && !r_in {
+                            inner_keys.push(left)
+                            outer_keys.push(right)
+                            is_corr = true
+                        } else if r_in && !r_out && l_out && !l_in {
+                            inner_keys.push(right)
+                            outer_keys.push(left)
+                            is_corr = true
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+        if !is_corr {
+            rest.push(part)
+        }
+    }
+    if inner_keys.len() == 0u64 || inner_keys.len() != outer_keys.len() || inner_keys.len() > 8u64 {
+        return .None
+    }
+    for p in rest {
+        if ast_has_outer_col(src, p, inner_schema.clone_schema(), schema.clone_schema()) {
+            return .None
+        }
+    }
+    let where_txt = ""
+    for i in 0..rest.len() {
+        if i > 0u64 { where_txt.push(" AND ") }
+        where_txt.push("(")
+        where_txt.push(ast_expr_to_sql(src, rest[i])?)
+        where_txt.push(")")
+    }
+    let from_sql = if tr.alias.len() > 0u64 && !duckblood.types.eq_name(tr.alias.clone(), tr.name.clone()) {
+        "${tr.name} AS ${tr.alias}"
+    } else {
+        tr.name.clone()
+    }
+    let group_sql = ""
+    let key_sql = ""
+    for i in 0..inner_keys.len() {
+        let kt = ast_expr_to_sql(src, inner_keys[i])?
+        if i > 0u64 {
+            key_sql.push(", ")
+            group_sql.push(", ")
+        }
+        key_sql.push("$kt AS __k${i}")
+        group_sql.push(kt)
+    }
+    let item_text = ast_expr_to_sql(src, item_expr)?
+    let mut_sql = "SELECT $key_sql, ($item_text) AS __v FROM $from_sql"
+    if where_txt.len() > 0u64 {
+        mut_sql.push(" WHERE $where_txt")
+    }
+    mut_sql.push(" GROUP BY $group_sql")
+    let parsed = duckblood.parser.parse_sql(mut_sql)?
+    if parsed.len() != 1u64 {
+        return .None
+    }
+    let st = parsed[0].clone()
+    let qroot = match st.kind {
+        .Query(q) => q,
+        _ => return .None,
+    }
+    let sub = bind_query_scoped(db, st.queries, qroot, st.exprs, [], [])?
+    let sub_schema = sub.nodes[sub.root].schema.clone_schema()
+    let nkeys = inner_keys.len()
+    if sub_schema.fields.len() != nkeys + 1u64 {
+        return .None
+    }
+    let bound_keys: Vec<u64> = []
+    for ok in outer_keys {
+        bound_keys.push(bind_expr(src, ok, schema.clone_schema(), db, ctes, outer, mut out)?)
+    }
+    let value_ty = sub_schema.fields[nkeys].ty
+    let idx = out.subplans.len()
+    out.subplans.push(sub)
+    .Some(out.add(duckblood.plan.BoundExprKind.KeyedScalar { keys: bound_keys, subplan: idx, value_col: nkeys }, value_ty, true))
+}
+
 fn bind_expr(src: duckblood.ast.ExprArena, id: u64, schema: duckblood.types.Schema, db: duckblood.storage.Database, ctes: Vec<CteRef>, outer: Vec<duckblood.types.Schema>, mut out: duckblood.plan.BoundExprArena) -> u64 fails { duckblood.types.SqlError } {
     match src.nodes[id] {
         .IntLit(n) => out.constant(.Int(n)),
@@ -938,21 +1282,31 @@ fn bind_expr(src: duckblood.ast.ExprArena, id: u64, schema: duckblood.types.Sche
             }
         },
         .ScalarSubquery { queries, root } => {
-            let sub = bind_query_scoped(db, queries, root, src, ctes, push_outer(schema, outer))?
-            let sub_schema = sub.nodes[sub.root].schema.clone_schema()
-            if sub_schema.fields.len() != 1 {
-                err("scalar subquery must return exactly one column, got ${sub_schema.fields.len()}")?
+            match try_decorrelate_scalar_aggregate(src, queries, root, schema.clone_schema(), db, ctes.clone(), outer.clone(), mut out)? {
+                .Some(e) => e,
+                .None => {
+                    let sub = bind_query_scoped(db, queries, root, src, ctes, push_outer(schema, outer))?
+                    let sub_schema = sub.nodes[sub.root].schema.clone_schema()
+                    if sub_schema.fields.len() != 1 {
+                        err("scalar subquery must return exactly one column, got ${sub_schema.fields.len()}")?
+                    }
+                    let ty = sub_schema.fields[0].ty
+                    let idx = out.subplans.len()
+                    out.subplans.push(sub)
+                    out.add(duckblood.plan.BoundExprKind.ScalarSubquery { subplan: idx }, ty, true)
+                },
             }
-            let ty = sub_schema.fields[0].ty
-            let idx = out.subplans.len()
-            out.subplans.push(sub)
-            out.add(duckblood.plan.BoundExprKind.ScalarSubquery { subplan: idx }, ty, true)
         },
         .Exists { queries, root } => {
-            let sub = bind_query_scoped(db, queries, root, src, ctes, push_outer(schema, outer))?
-            let idx = out.subplans.len()
-            out.subplans.push(sub)
-            out.add(duckblood.plan.BoundExprKind.Exists { subplan: idx, negated: false }, .Boolean, false)
+            match try_decorrelate_simple_exists(src, queries, root, schema, db, ctes, outer, mut out)? {
+                .Some(e) => e,
+                .None => {
+                    let sub = bind_query_scoped(db, queries, root, src, ctes, push_outer(schema, outer))?
+                    let idx = out.subplans.len()
+                    out.subplans.push(sub)
+                    out.add(duckblood.plan.BoundExprKind.Exists { subplan: idx, negated: false }, .Boolean, false)
+                },
+            }
         },
         .InSubquery { arg, queries, root, negated } => {
             let a = bind_expr(src, arg, schema, db, ctes, outer, mut out)?
@@ -1664,7 +2018,7 @@ fn bind_post(src: duckblood.ast.ExprArena, id: u64, ctx: AggContext, db: duckblo
 fn bound_is_constant(a: duckblood.plan.BoundExprArena, id: u64) -> bool {
     match a.nodes[id].kind.clone() {
         .Const(_) => true,
-        .Column { .. } | .OuterColumn { .. } | .ScalarSubquery { .. } | .Exists { .. } | .InSubquery { .. } | .UnnestCall { .. } => false,
+        .Column { .. } | .OuterColumn { .. } | .ScalarSubquery { .. } | .Exists { .. } | .InSubquery { .. } | .KeyedScalar { .. } | .UnnestCall { .. } => false,
         .ListLit { items } => {
             let ok = true
             for x in items { if !bound_is_constant(a, x) { ok = false } }
@@ -4148,6 +4502,11 @@ fn bind_table_function(db: duckblood.storage.Database, tr: duckblood.ast.TableRe
 fn bound_span(exprs: duckblood.plan.BoundExprArena, id: u64) -> (bool, u64, u64) {
     match exprs.nodes[id].kind {
         .Const(_) | .ScalarSubquery { .. } | .Exists { .. } | .OuterColumn { .. } => (false, 0, 0),
+        .KeyedScalar { keys, .. } => {
+            let acc = (false, 0, 0)
+            for k in keys { acc = merge_span(acc, bound_span(exprs, k)) }
+            acc
+        },
         .Column { index } => (true, index, index),
         .ListLit { items } => {
             let acc = (false, 0, 0)
@@ -5395,7 +5754,7 @@ fn stable_key_expr(exprs: duckblood.plan.BoundExprArena, id: u64) -> bool {
             }
             ok
         },
-        .Column { .. } | .OuterColumn { .. } | .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .UnnestCall { .. } => false,
+        .Column { .. } | .OuterColumn { .. } | .ScalarSubquery { .. } | .InSubquery { .. } | .Exists { .. } | .KeyedScalar { .. } | .UnnestCall { .. } => false,
         .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => stable_key_expr(exprs, arg),
         .Binary { left, right, .. } => stable_key_expr(exprs, left) && stable_key_expr(exprs, right),
         .Between { arg, lo, hi, .. } => stable_key_expr(exprs, arg) && stable_key_expr(exprs, lo) && stable_key_expr(exprs, hi),
@@ -5848,7 +6207,198 @@ fn try_bind_reordered_joins(db: duckblood.storage.Database, first: duckblood.ast
     .Some(root)
 }
 
+
+fn bound_conjuncts(exprs: duckblood.plan.BoundExprArena, id: u64, mut out: Vec<u64>) {
+    match exprs.nodes[id].kind {
+        .Binary { op: .And, left, right } => {
+            bound_conjuncts(exprs, left, mut out)
+            bound_conjuncts(exprs, right, mut out)
+        },
+        _ => out.push(id),
+    }
+}
+
+fn inner_plan_to_semi_join(outer_schema: duckblood.types.Schema, root: u64, sub_index: u64, anti: bool, mut nodes: Vec<duckblood.plan.PlanNode>, mut exprs: duckblood.plan.BoundExprArena) -> Option<u64> fails { duckblood.types.SqlError } {
+    if sub_index >= exprs.subplans.len() {
+        return .None
+    }
+    let sub = exprs.subplans[sub_index].clone()
+    if sub.root >= sub.nodes.len() || sub.exprs.subplans.len() > 0u64 {
+        return .None
+    }
+    let proj_in = match sub.nodes[sub.root].kind {
+        .Project { input, .. } => input,
+        _ => return .None,
+    }
+    if proj_in >= sub.nodes.len() {
+        return .None
+    }
+    let base: u64 = 0
+    let old_pred: Option<u64> = .None
+    match sub.nodes[proj_in].kind {
+        .Filter { input, predicate } => {
+            base = input
+            old_pred = .Some(predicate)
+        },
+        .Scan { .. } | .IndexScan { .. } => {
+            base = proj_in
+        },
+        _ => return .None,
+    }
+    if base >= sub.nodes.len() {
+        return .None
+    }
+    let scan_kind = sub.nodes[base].kind.clone()
+    match scan_kind {
+        .Scan { .. } => (),
+        _ => return .None,
+    }
+    let inner_schema = sub.nodes[base].schema.clone_schema()
+    let left_width = outer_schema.fields.len()
+    let subplan_offset = exprs.subplans.len()
+    let pred_new: Option<u64> = match old_pred {
+        .Some(e) => {
+            let start = exprs.nodes.len()
+            let pnew = duckblood.plan.import_expr(sub.exprs, e, subplan_offset, mut exprs)?
+            let end = exprs.nodes.len()
+            for k in start..end {
+                match exprs.nodes[k].kind {
+                    .Column { index } => {
+                        exprs.nodes[k].kind = duckblood.plan.BoundExprKind.Column { index: index + left_width }
+                    },
+                    .OuterColumn { depth, index } => {
+                        if depth == 0u64 {
+                            if index >= left_width {
+                                return .None
+                            }
+                            exprs.nodes[k].kind = duckblood.plan.BoundExprKind.Column { index: index }
+                        } else {
+                            exprs.nodes[k].kind = duckblood.plan.BoundExprKind.OuterColumn { depth: depth - 1u64, index: index }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            .Some(pnew)
+        },
+        .None => .None,
+    }
+    let lk: Vec<u64> = []
+    let rk: Vec<u64> = []
+    match pred_new {
+        .Some(p) => collect_hash_keys(mut exprs, p, left_width, mut lk, mut rk),
+        .None => (),
+    }
+    if lk.len() == 0u64 || lk.len() != rk.len() {
+        return .None
+    }
+    let right_node = nodes.len()
+    nodes.push(duckblood.plan.PlanNode { kind: scan_kind, schema: inner_schema })
+    let out_schema = nodes[root].schema.clone_schema()
+    let out = nodes.len()
+    nodes.push(duckblood.plan.PlanNode { kind: duckblood.plan.PlanKind.SemiJoin { left: root, right: right_node, anti: anti, on: pred_new, left_keys: lk, right_keys: rk }, schema: out_schema })
+    .Some(out)
+}
+
+/// Convert top-level WHERE EXISTS / NOT EXISTS conjuncts into semi/anti joins when the subquery
+/// is a simple filtered single-table scan with at least one equality correlation key. The join
+/// preserves outer row order and removes per-outer-row subquery rescans.
+fn convert_exists_conjuncts(outer_schema: duckblood.types.Schema, mut root: u64, pred: u64, mut nodes: Vec<duckblood.plan.PlanNode>, mut exprs: duckblood.plan.BoundExprArena) -> (u64, Option<u64>) fails { duckblood.types.SqlError } {
+    let ids: Vec<u64> = []
+    bound_conjuncts(exprs, pred, mut ids)
+    let remaining: Vec<u64> = []
+    for cid in ids {
+        let target_sub: Option<(u64, bool)> = match exprs.nodes[cid].kind {
+            .Exists { subplan, negated } => .Some((subplan, negated)),
+            .Unary { op: .Not, arg } => {
+                if arg < exprs.nodes.len() {
+                    match exprs.nodes[arg].kind {
+                        .Exists { subplan, negated } => .Some((subplan, !negated)),
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+        let converted = false
+        match target_sub {
+            .Some(pair) => {
+                match inner_plan_to_semi_join(outer_schema.clone_schema(), root, pair.0, pair.1, mut nodes, mut exprs)? {
+                    .Some(new_root) => {
+                        root = new_root
+                        converted = true
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        if !converted {
+            remaining.push(cid)
+        }
+    }
+    if remaining.len() == 0u64 {
+        return (root, .None)
+    }
+    let new_pred = remaining[0]
+    for i in 1..remaining.len() {
+        new_pred = exprs.add(duckblood.plan.BoundExprKind.Binary { op: .And, left: new_pred, right: remaining[i] }, .Boolean, true)
+    }
+    (root, .Some(new_pred))
+}
+
 /// Bind a complete SELECT statement against the current catalog snapshot.
+fn ast_mentions_column(src: duckblood.ast.ExprArena, id: u64) -> bool {
+    match src.nodes[id] {
+        .Column { .. } | .ScalarSubquery { .. } | .Exists { .. } | .InSubquery { .. } | .Window { .. } => true,
+        .IntLit(_) | .UIntLit(_) | .FloatLit(_, _) | .TextLit(_) | .BoolLit(_) | .NullLit => false,
+        .ListLit(items) => {
+            for x in items { if ast_mentions_column(src, x) { return true } }
+            false
+        },
+        .StructLit { values, .. } => {
+            for x in values { if ast_mentions_column(src, x) { return true } }
+            false
+        },
+        .MapLit { keys, values } => {
+            for x in keys { if ast_mentions_column(src, x) { return true } }
+            for x in values { if ast_mentions_column(src, x) { return true } }
+            false
+        },
+        .Unary { arg, .. } | .IsNull { arg, .. } | .Cast { arg, .. } => ast_mentions_column(src, arg),
+        .Binary { left, right, .. } => ast_mentions_column(src, left) || ast_mentions_column(src, right),
+        .Between { arg, lo, hi, .. } => ast_mentions_column(src, arg) || ast_mentions_column(src, lo) || ast_mentions_column(src, hi),
+        .InList { arg, list, .. } => {
+            let found = ast_mentions_column(src, arg)
+            for x in list { if ast_mentions_column(src, x) { found = true } }
+            found
+        },
+        .Like { arg, pattern, .. } => ast_mentions_column(src, arg) || ast_mentions_column(src, pattern),
+        .Call { args, .. } => {
+            for x in args { if ast_mentions_column(src, x) { return true } }
+            false
+        },
+        .Case { operand, whens, els } => {
+            match operand { .Some(x) => if ast_mentions_column(src, x) { return true }, .None => () }
+            for pair in whens {
+                if ast_mentions_column(src, pair.0) || ast_mentions_column(src, pair.1) { return true }
+            }
+            match els { .Some(x) => ast_mentions_column(src, x), .None => false }
+        },
+    }
+}
+
+fn table_func_args_mention_columns(src: duckblood.ast.ExprArena, args: Vec<u64>) -> bool {
+    for a in args {
+        if ast_mentions_column(src, a) {
+            return true
+        }
+    }
+    false
+}
+
 fn bind_select(db: duckblood.storage.Database, stmt: duckblood.ast.SelectStmt, src: duckblood.ast.ExprArena, qa: duckblood.ast.QueryArena, ctes: Vec<CteRef>, outer: Vec<duckblood.types.Schema>) -> duckblood.plan.QueryPlan fails { duckblood.types.SqlError } {
     let nodes: Vec<duckblood.plan.PlanNode> = []
     let exprs = duckblood.plan.BoundExprArena.new()
@@ -5875,7 +6425,7 @@ fn bind_select(db: duckblood.storage.Database, stmt: duckblood.ast.SelectStmt, s
                 let mm = db.macro(j.table.name.clone())?
                 if mm.table { is_table_macro = true }
             }
-            let implicit_lateral = j.table.lateral || (is_table_macro && (j.table.function_args.len() > 0u64 || j.table.named_args.len() > 0u64)) || (j.table.function_args.len() > 0 && (fname_lower == "unnest" || fname_lower == "range" || fname_lower == "generate_series"))
+            let implicit_lateral = j.table.lateral || (is_table_macro && (j.table.function_args.len() > 0u64 || j.table.named_args.len() > 0u64)) || (j.table.function_args.len() > 0 && (fname_lower == "unnest" || fname_lower == "range" || fname_lower == "generate_series") && table_func_args_mention_columns(src, j.table.function_args.clone()))
             if implicit_lateral {
                 let next_outer = push_outer(left_schema, outer)
                 if j.table.query is .Some(_) {
@@ -5997,25 +6547,33 @@ fn bind_select(db: duckblood.storage.Database, stmt: duckblood.ast.SelectStmt, s
 
     // WHERE.
     if stmt.where_expr is .Some(w) {
-        let pred = bind_expr(src, w, input_schema, db, ctes, outer, mut exprs)?
-        require_type(exprs.nodes[pred].ty, .Boolean, "WHERE")?
-        // Single-table predicate-driven index lookup: replace the base Scan with IndexScan when
-        // an index equality prefix is satisfied. The outer Filter still checks the full predicate.
-        if stmt.joins.len() == 0 {
-            match nodes[root].kind.clone() {
-                .Scan { table, alias } => {
-                    match find_index_scan(db, table.clone(), pred, exprs) {
-                        .Some(choice) => {
-                            let scan_schema = nodes[root].schema.clone_schema()
-                            nodes[root] = duckblood.plan.PlanNode { kind: duckblood.plan.PlanKind.IndexScan { table: table.clone(), alias: alias.clone(), index: choice.0, bounds: choice.1 }, schema: scan_schema }
+        let pred0 = bind_expr(src, w, input_schema, db, ctes, outer, mut exprs)?
+        require_type(exprs.nodes[pred0].ty, .Boolean, "WHERE")?
+        let converted_root = convert_exists_conjuncts(input_schema.clone_schema(), mut root, pred0, mut nodes, mut exprs)?
+        root = converted_root.0
+        match converted_root.1 {
+            .Some(pred) => {
+                require_type(exprs.nodes[pred].ty, .Boolean, "WHERE")?
+                // Single-table predicate-driven index lookup: replace the base Scan with IndexScan when
+                // an index equality prefix is satisfied. The outer Filter still checks the full predicate.
+                if stmt.joins.len() == 0 {
+                    match nodes[root].kind.clone() {
+                        .Scan { table, alias } => {
+                            match find_index_scan(db, table.clone(), pred, exprs) {
+                                .Some(choice) => {
+                                    let scan_schema = nodes[root].schema.clone_schema()
+                                    nodes[root] = duckblood.plan.PlanNode { kind: duckblood.plan.PlanKind.IndexScan { table: table.clone(), alias: alias.clone(), index: choice.0, bounds: choice.1 }, schema: scan_schema }
+                                },
+                                .None => (),
+                            }
                         },
-                        .None => (),
+                        _ => (),
                     }
-                },
-                _ => (),
-            }
+                }
+                root = add_plan(mut nodes, duckblood.plan.PlanKind.Filter { input: root, predicate: pred }, input_schema.clone_schema())
+            },
+            .None => (),
         }
-        root = add_plan(mut nodes, duckblood.plan.PlanKind.Filter { input: root, predicate: pred }, input_schema.clone_schema())
     }
 
     // Aggregate detection.

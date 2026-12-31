@@ -1920,6 +1920,110 @@ fn single_int_join_cols(plan_exprs: duckblood.plan.BoundExprArena, left_keys: Ve
     .Some((li, ri - lw))
 }
 
+
+fn exec_semi_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet, out_schema: duckblood.types.Schema, anti: bool, on: Option<u64>, plan_exprs: duckblood.plan.BoundExprArena, left_keys: Vec<u64>, right_keys: Vec<u64>, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
+    let lw = l.chunk.columns.len()
+    let combo_schema = concat_fields(l.schema, r.schema)
+    let skip_on = on_implied_by_keys(plan_exprs, on, left_keys.clone(), right_keys.clone())
+    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
+    if left_keys.len() == 0u64 {
+        for i in 0..l.chunk.row_count {
+            let matched = false
+            for j in 0..r.chunk.row_count {
+                let ok = true
+                if on is .Some(pred) {
+                    let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
+                    ok = match duckblood.eval.eval_with_env(plan_exprs, pred, combo, 0, mut db, outer)? {
+                        .Bool(b) => b,
+                        .Null => false,
+                        _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                    }
+                }
+                if ok {
+                    matched = true
+                    break
+                }
+            }
+            if (anti && !matched) || (!anti && matched) {
+                copy_into(mut out.chunk, 0, l.chunk, i, lw)
+                out.chunk.row_count += 1
+            }
+        }
+        return out
+    }
+    let index: Map<str, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    let direct_right = direct_join_keys_ok(plan_exprs, right_keys.clone(), lw)
+    for j in 0..r.chunk.row_count {
+        let right_key: Option<str> = if direct_right {
+            direct_join_key(plan_exprs, right_keys, r.chunk, j, lw)
+        } else {
+            let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .None, r.chunk, .Some(j))
+            join_key_tuple(plan_exprs, right_keys, key_chunk, mut db, outer)?
+        }
+        match right_key {
+            .Some(key) => {
+                match index.lookup(key.clone()) {
+                    .Some(bi) => buckets[bi].push(j),
+                    .None => {
+                        let bi = buckets.len()
+                        buckets.push([j])
+                        index.insert(key, bi)
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    let bucket_count = buckets.len()
+    let direct_left = direct_join_keys_ok(plan_exprs, left_keys.clone(), 0)
+    for i in 0..l.chunk.row_count {
+        let left_key: Option<str> = if direct_left {
+            direct_join_key(plan_exprs, left_keys, l.chunk, i, 0)
+        } else {
+            let key_chunk = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .None)
+            join_key_tuple(plan_exprs, left_keys, key_chunk, mut db, outer)?
+        }
+        let matched = false
+        match left_key {
+            .Some(key) => {
+                match index.lookup(key) {
+                    .Some(bi) => {
+                        if bi < bucket_count {
+                            let rows_len = buckets[bi].len()
+                            for ri in 0..rows_len {
+                                if matched {
+                                    break
+                                }
+                                let j = buckets[bi][ri]
+                                let is_match = true
+                                if !skip_on && on is .Some(pred) {
+                                    let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
+                                    is_match = match duckblood.eval.eval_with_env(plan_exprs, pred, combo, 0, mut db, outer)? {
+                                        .Bool(b) => b,
+                                        .Null => false,
+                                        _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                                    }
+                                }
+                                if is_match {
+                                    matched = true
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        if (anti && !matched) || (!anti && matched) {
+            copy_into(mut out.chunk, 0, l.chunk, i, lw)
+            out.chunk.row_count += 1
+        }
+    }
+    out
+}
+
 fn exec_int_hash_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet, out_schema: duckblood.types.Schema, jk: duckblood.ast.JoinKind, on: Option<u64>, plan_exprs: duckblood.plan.BoundExprArena, left_col: u64, right_col: u64, skip_on: bool, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
     let combo_schema = concat_fields(l.schema, r.schema)
     let lw = l.chunk.columns.len()
@@ -2729,6 +2833,11 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                     out
                 },
             }
+        },
+        .SemiJoin { left, right, anti, on, left_keys, right_keys } => {
+            let l = exec_node(mut db, plan, left, outer)?
+            let r = exec_node(mut db, plan, right, outer)?
+            exec_semi_join(l, r, out_schema, anti, on, plan.exprs, left_keys, right_keys, mut db, outer)?
         },
         .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
             let l = exec_node(mut db, plan, left, outer)?
@@ -3608,6 +3717,8 @@ fn row_key(chunk: duckblood.types.DataChunk, width: u64, row: u64) -> str {
 pub fn execute_plan_with_outer(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
     if outer.len() == 0u64 {
         db.scalar_cache.clear()
+        db.in_cache.clear()
+        db.keyed_cache.clear()
     }
     exec_node(mut db, plan, plan.root, outer)?
 }
@@ -8823,4 +8934,28 @@ test "constraints, aliases, explain and show tables" {
     let show = run_script(mut s, "SHOW TABLES")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
     assert show.rows() == 1
     assert duckblood.types.value_identical(show.cell(0, 0), .Text("t"))
+}
+
+test "decorrelated exists and scalar aggregate subqueries" {
+    let s = Session.new()
+    let _ = run_script(mut s, "CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES (1,10),(1,20),(2,5),(3,NULL),(NULL,1); CREATE TABLE s(k INT, v INT, w INT); INSERT INTO s VALUES (1,10,1),(1,20,0),(2,5,NULL),(2,7,1),(NULL,1,1),(4,9,1);")?
+    let ex = run_script(mut s, "SELECT a, b FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.a AND s.v <> t.b) ORDER BY a NULLS LAST, b NULLS LAST")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert ex.rows() == 3
+    let nex = run_script(mut s, "SELECT a, b FROM t WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.k = t.a AND s.v <> t.b) ORDER BY a NULLS LAST, b NULLS LAST")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert nex.rows() == 2
+    assert duckblood.types.value_identical(nex.cell(0, 0), .Int(3))
+    assert duckblood.types.value_identical(nex.cell(0, 1), .Null)
+    let sums = run_script(mut s, "SELECT a, (SELECT sum(s.v) FROM s WHERE s.k = t.a) FROM t ORDER BY a NULLS LAST")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert sums.rows() == 5
+    assert duckblood.types.value_identical(sums.cell(1, 0), .Int(30))
+    assert duckblood.types.value_identical(sums.cell(1, 2), .Int(12))
+    assert duckblood.types.value_identical(sums.cell(1, 4), .Null)
+    let counts = run_script(mut s, "SELECT a, (SELECT count(*) FROM s WHERE s.k = t.a AND s.v > 100) FROM t ORDER BY a NULLS LAST")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert counts.rows() == 5
+    assert duckblood.types.value_identical(counts.cell(1, 0), .Int(0))
+    assert duckblood.types.value_identical(counts.cell(1, 4), .Int(0))
+    let empty_in = run_script(mut s, "SELECT NULL IN (SELECT k FROM s WHERE k = 99)")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert duckblood.types.value_identical(empty_in.cell(0, 0), .Bool(false))
+    let rj = run_script(mut s, "SELECT COUNT(*) FROM (SELECT * FROM t WHERE a = 99) x RIGHT JOIN generate_series(1, 2, 1) g(i) ON x.a = g.i")? ?? duckblood.types.ResultSet.empty(duckblood.types.Schema.empty())
+    assert duckblood.types.value_identical(rj.cell(0, 0), .Int(2))
 }

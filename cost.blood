@@ -825,6 +825,18 @@ fn estimate_for_plan(db: duckblood.storage.Database, stats: Vec<TableStats>, nod
         .HashJoin { left, right, kind: jk, on, left_keys, right_keys } => {
             estimate_join_operator(nodes.clone(), exprs, rels, ncols, left, right, jk, on, left_keys, right_keys, false)
         },
+        .SemiJoin { left, right, anti: _, on, left_keys: _, right_keys: _ } => {
+            let le = if left < rels.len() { rels[left].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let re = if right < rels.len() { rels[right].clone() } else { RelEst { rows: 10.0, cost: 10.0, selectivity: 1.0, cols: unknown_cols(10.0, ncols) } }
+            let pred_sel = match on {
+                .Some(pid) => clamp01(predicate_selectivity(exprs, pid, combine_cols(le.clone(), re.clone()), maxf(1.0, le.rows * re.rows))),
+                .None => 1.0,
+            }
+            let out_rows = maxf(1.0, minf(le.rows, le.rows * maxf(0.01, pred_sel)))
+            let cost = le.cost + re.cost + re.rows + le.rows
+            let cols = le.cols.clone()
+            (RelEst { rows: out_rows, cost: cost, selectivity: 1.0, cols: cols }, .None, duckblood.plan.PlanEstimate { rows: out_rows, cost: cost, selectivity: 1.0 })
+        },
         .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
             estimate_join_operator(nodes.clone(), exprs, rels, ncols, left, right, jk, on, left_keys, right_keys, true)
         },
@@ -928,6 +940,10 @@ priv fn child_nodes(kind: duckblood.plan.PlanKind, n: u64) -> Vec<u64> {
             if right < n { out.push(right) }
         },
         .MergeJoin { left, right, .. } => {
+            if left < n { out.push(left) }
+            if right < n { out.push(right) }
+        },
+        .SemiJoin { left, right, .. } => {
             if left < n { out.push(left) }
             if right < n { out.push(right) }
         },

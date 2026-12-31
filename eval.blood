@@ -2,6 +2,9 @@ namespace duckblood.eval
 
 fn in_values_result(x: duckblood.types.Value, vals: Vec<duckblood.types.Value>, negated: bool) -> duckblood.types.Value {
     if x.is_null() {
+        if vals.len() == 0u64 {
+            return .Bool(negated)
+        }
         return duckblood.types.Value.Null
     }
     let found = false
@@ -13,6 +16,25 @@ fn in_values_result(x: duckblood.types.Value, vals: Vec<duckblood.types.Value>, 
             found = true
         }
     }
+    if found {
+        .Bool(!negated)
+    } else if saw_null {
+        duckblood.types.Value.Null
+    } else {
+        .Bool(negated)
+    }
+}
+
+fn in_set_result(x: duckblood.types.Value, set: Set<str>, saw_null: bool, negated: bool) -> duckblood.types.Value {
+    if x.is_null() {
+        if set.len() == 0u64 && !saw_null {
+            return .Bool(negated)
+        }
+        return duckblood.types.Value.Null
+    }
+    let key = ""
+    duckblood.executor.encode_value_into(mut key, x)
+    let found = set.contains(key)
     if found {
         .Bool(!negated)
     } else if saw_null {
@@ -423,6 +445,59 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             }
             value
         },
+        .KeyedScalar { keys, subplan, value_col } => {
+            let plan = arena.subplans[subplan]
+            let cache_key = match subquery_cache_key(plan) {
+                .Some(k) => "K:${k}",
+                .None => "",
+            }
+            let key = ""
+            for k in keys {
+                let v = eval_with_env(arena, k, chunk, row, mut db, outer)?
+                if v.is_null() {
+                    return duckblood.types.Value.Null
+                }
+                duckblood.executor.encode_value_into(mut key, v)
+            }
+            if cache_key.len() > 0u64 {
+                for entry in db.keyed_cache {
+                    if entry.0 == cache_key {
+                        return match entry.1.lookup(key.clone()) {
+                            .Some(v) => v.clone(),
+                            .None => duckblood.types.Value.Null,
+                        }
+                    }
+                }
+            }
+            let res = run_subplan(mut db, arena, subplan, chunk, row, outer)?
+            let nkeys = keys.len()
+            let map: Map<str, duckblood.types.Value> = Map.new()
+            if res.schema.fields.len() > value_col {
+                for ri in 0..res.chunk.row_count {
+                    let kstr = ""
+                    let valid = true
+                    for ci in 0..nkeys {
+                        let v = res.chunk.cell(ci, ri)
+                        if v.is_null() {
+                            valid = false
+                        } else {
+                            duckblood.executor.encode_value_into(mut kstr, v)
+                        }
+                    }
+                    if valid {
+                        let _ = map.insert(kstr, res.chunk.cell(value_col, ri))
+                    }
+                }
+            }
+            let result = match map.lookup(key.clone()) {
+                .Some(v) => v,
+                .None => duckblood.types.Value.Null,
+            }
+            if cache_key.len() > 0u64 {
+                db.keyed_cache.push((cache_key, map))
+            }
+            result
+        },
         .Exists { subplan, negated } => {
             let plan = arena.subplans[subplan]
             let uncorrelated = !plan_has_outer_ref(plan)
@@ -464,12 +539,9 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
                 ""
             }
             if cache_key.len() > 0u64 {
-                for pair in db.scalar_cache {
-                    if pair.0 == cache_key {
-                        match pair.1 {
-                            .List(vals) => return in_values_result(x, vals, negated),
-                            _ => (),
-                        }
+                for entry in db.in_cache {
+                    if entry.0 == cache_key {
+                        return in_set_result(x, entry.1, entry.2, negated)
                     }
                 }
             }
@@ -477,15 +549,46 @@ pub fn eval_with_env(arena: duckblood.plan.BoundExprArena, id: u64, chunk: duckb
             if res.schema.fields.len() != 1 {
                 fail duckblood.types.SqlError { message: "IN subquery must return exactly one column" }
             }
-            if x.is_null() {
-                duckblood.types.Value.Null
+            if cache_key.len() > 0u64 {
+                let set: Set<str> = Set.new()
+                let saw_null = false
+                for r in 0..res.chunk.row_count {
+                    let v = res.chunk.cell(0, r)
+                    if v.is_null() {
+                        saw_null = true
+                    } else {
+                        let _ = set.insert(duckblood.executor.encode_value(v))
+                    }
+                }
+                let value = if x.is_null() {
+                    if set.len() == 0u64 && !saw_null {
+                        .Bool(negated)
+                    } else {
+                        duckblood.types.Value.Null
+                    }
+                } else {
+                    let key = ""
+                    duckblood.executor.encode_value_into(mut key, x)
+                    if set.contains(key) {
+                        .Bool(!negated)
+                    } else if saw_null {
+                        duckblood.types.Value.Null
+                    } else {
+                        .Bool(negated)
+                    }
+                }
+                db.in_cache.push((cache_key, set, saw_null))
+                value
+            } else if x.is_null() {
+                if res.chunk.row_count == 0u64 {
+                    .Bool(negated)
+                } else {
+                    duckblood.types.Value.Null
+                }
             } else {
                 let vals: Vec<duckblood.types.Value> = []
                 for r in 0..res.chunk.row_count {
                     vals.push(res.chunk.cell(0, r))
-                }
-                if cache_key.len() > 0u64 {
-                    db.scalar_cache.push((cache_key, duckblood.types.Value.List(vals.clone())))
                 }
                 in_values_result(x, vals, negated)
             }

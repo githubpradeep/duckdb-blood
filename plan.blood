@@ -22,6 +22,7 @@ pub enum BoundExprKind {
     Call { name: str, args: Vec<u64> }
     Case { operand: Option<u64>, whens: Vec<(u64, u64)>, els: Option<u64> }
     ScalarSubquery { subplan: u64 }
+    KeyedScalar { keys: Vec<u64>, subplan: u64, value_col: u64 }
     InSubquery { arg: u64, subplan: u64, negated: bool }
     Exists { subplan: u64, negated: bool }
     OuterColumn { depth: u64, index: u64 }
@@ -508,6 +509,7 @@ pub enum PlanKind {
     Aggregate { input: u64, group_by: Vec<u64>, aggs: Vec<AggSpec>, grouping_sets: Vec<Vec<u64>> }
     Join { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64> }
     HashJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64> }
+    SemiJoin { left: u64, right: u64, anti: bool, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64> }
     MergeJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64>, left_keys: Vec<u64>, right_keys: Vec<u64> }
     LateralJoin { left: u64, right: u64, kind: duckblood.ast.JoinKind, on: Option<u64> }
     Sort { input: u64, keys: Vec<SortKey> }
@@ -796,6 +798,15 @@ pub fn expr_to_string(q: QueryPlan, id: u64) -> str {
         },
         .Case { .. } => "CASE ... END",
         .ScalarSubquery { subplan } => "(SUBQUERY #${subplan})",
+        .KeyedScalar { keys, subplan, value_col } => {
+            let s0 = "(KEYED SUBQUERY #${subplan} COL #${value_col} ON ["
+            for i in 0..keys.len() {
+                if i > 0 { s0.push(", ") }
+                s0.push(expr_to_string(q, keys[i]))
+            }
+            s0.push("])")
+            s0
+        },
         .InSubquery { arg, subplan, negated } => {
             let a = expr_to_string(q, arg)
             if negated { "($a NOT IN SUBQUERY #${subplan})" } else { "($a IN SUBQUERY #${subplan})" }
@@ -937,6 +948,21 @@ pub fn node_to_string(q: QueryPlan, id: u64, depth: u64) -> str {
                 .Cross => "CROSS",
             }
             out.push("HASH $k JOIN")
+            if on is .Some(e) {
+                out.push(" ON ${expr_to_string(q, e)}")
+            }
+            out.push("\n")
+            out.push(node_to_string(q, left, depth + 1))
+            out.push("\n")
+            out.push(node_to_string(q, right, depth + 1))
+            return out
+        },
+        .SemiJoin { left, right, anti, on, left_keys: _, right_keys: _ } => {
+            if anti {
+                out.push("ANTI JOIN")
+            } else {
+                out.push("SEMI JOIN")
+            }
             if on is .Some(e) {
                 out.push(" ON ${expr_to_string(q, e)}")
             }
@@ -1189,6 +1215,13 @@ pub fn import_expr(src: BoundExprArena, id: u64, subplan_offset: u64, mut dest: 
             BoundExprKind.Case { operand: bo, whens: bw, els: be }
         },
         .ScalarSubquery { subplan } => BoundExprKind.ScalarSubquery { subplan: subplan + subplan_offset },
+        .KeyedScalar { keys, subplan, value_col } => {
+            let nk: Vec<u64> = []
+            for k in keys {
+                nk.push(import_expr(src, k, subplan_offset, mut dest)?)
+            }
+            BoundExprKind.KeyedScalar { keys: nk, subplan: subplan + subplan_offset, value_col: value_col }
+        },
         .InSubquery { arg, subplan, negated } => BoundExprKind.InSubquery { arg: import_expr(src, arg, subplan_offset, mut dest)?, subplan: subplan + subplan_offset, negated: negated },
         .Exists { subplan, negated } => BoundExprKind.Exists { subplan: subplan + subplan_offset, negated: negated },
         .OuterColumn { depth, index } => BoundExprKind.OuterColumn { depth: depth, index: index },
@@ -1293,6 +1326,21 @@ pub fn import_plan(mut nodes: Vec<PlanNode>, mut exprs: BoundExprArena, src: Que
                     rk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
                 }
                 PlanKind.HashJoin { left: node_offset + left, right: node_offset + right, kind: jk, on: cond, left_keys: lk, right_keys: rk }
+            },
+            .SemiJoin { left, right, anti, on, left_keys, right_keys } => {
+                let cond: Option<u64> = match on {
+                    .Some(e) => .Some(import_expr(src.exprs, e, sub_base, mut exprs)?),
+                    .None => .None,
+                }
+                let lk: Vec<u64> = []
+                for k in left_keys {
+                    lk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                let rk: Vec<u64> = []
+                for k in right_keys {
+                    rk.push(import_expr(src.exprs, k, sub_base, mut exprs)?)
+                }
+                PlanKind.SemiJoin { left: node_offset + left, right: node_offset + right, anti: anti, on: cond, left_keys: lk, right_keys: rk }
             },
             .MergeJoin { left, right, kind: jk, on, left_keys, right_keys } => {
                 let cond: Option<u64> = match on {

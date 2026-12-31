@@ -372,11 +372,13 @@ pub struct Database {
     pub attached: Vec<AttachedCatalog>
     pub current_catalog: str
     pub scalar_cache: Vec<(str, duckblood.types.Value)>
+    pub in_cache: Vec<(str, Set<str>, bool)>
+    pub keyed_cache: Vec<(str, Map<str, duckblood.types.Value>)>
     pub dirty: bool
 }
 
 pub fn Database.empty() -> Database {
-    Database { tables: [], views: [], indexes: [], macros: [], sequences: [], triggers: [], deleted_files: [], trigger_depth: 0i64, trigger_expanded_tables: [], files: [], outputs: [], default_null_order_first: false, time_zone: "UTC", schemas: ["main"], search_path: ["temp", "main"], attached: [], current_catalog: "memory", scalar_cache: [], dirty: false }
+    Database { tables: [], views: [], indexes: [], macros: [], sequences: [], triggers: [], deleted_files: [], trigger_depth: 0i64, trigger_expanded_tables: [], files: [], outputs: [], default_null_order_first: false, time_zone: "UTC", schemas: ["main"], search_path: ["temp", "main"], attached: [], current_catalog: "memory", scalar_cache: [], in_cache: [], keyed_cache: [], dirty: false }
 }
 
 fn catalog_index(db: Database, name: str) -> Option<u64> {
