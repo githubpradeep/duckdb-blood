@@ -2,6 +2,11 @@
 
 A side-by-side, result-verified OLAP demo comparing native **DuckDB** with **duckblood**, the DuckDB-inspired analytical SQL engine written in Blood.
 
+> **Benchmark provenance:** this is a **custom four-query showcase** with
+> hand-selected analytical SQL, not an industry-standard benchmark. For the
+> TPC-H harness using the unmodified official 22 queries and dbgen data, see
+> [`examples/tpch_bench/README.md`](../tpch_bench/README.md).
+
 **Preview:** ![Terminal Arena — DuckDB CLI vs duckblood CLI](media/terminal_demo.gif)
 
 Recorded videos live in `media/`:
@@ -72,7 +77,8 @@ Environment override: `ARENA_ROWS=50000 ./setup.sh`.
 
 ## What it does **not** claim
 
-- **Not a performance-parity demo.** DuckDB is a mature vectorized C++ engine and is expected to be hundreds of times faster on these workloads. The dashboard uses log-scale timing bars so both sides remain visible.
+- **Not an industry-standard benchmark.** The four queries are custom; use `examples/tpch_bench/` for TPC-H.
+- **Not a general performance-parity claim.** The dashboard compares DuckDB in-process Python execution against duckblood CLI process startup + database load; the terminal demo compares CLI against CLI.
 - Not full DuckDB SQL/function/catalog parity.
 - Not DuckDB file-format compatible (duckblood uses its own `DBLD10`/`DBLB1`/`DBLW2`/`DBLM1` formats, with legacy `DBLD9` read support).
 - Not production-readiness or security hardening evidence.

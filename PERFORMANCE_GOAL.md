@@ -43,6 +43,14 @@ Per-query terminal budgets for the 10× target:
 - `cte_window_rank`: ≤ 0.129s
 - `subquery_case_agg`: ≤ 0.241s
 
+## Benchmark scope note
+
+OLAP Arena is a custom four-query showcase, not an industry-standard benchmark.
+The TPC-H harness in [`examples/tpch_bench/`](examples/tpch_bench/README.md)
+runs the unmodified official 22 queries from the upstream DuckDB checkout on
+DuckDB dbgen data and reports every match/timeout/error; currently it is a
+readiness tracker (8/22 matched at SF 0.01 with a 5s timeout), not a TPC-H pass.
+
 ## Status — achieved + faster than DuckDB CLI (2026-12-31)
 
 Phase 2 goal: **beat the DuckDB CLI on the same OLAP Arena workload**.

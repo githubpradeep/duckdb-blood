@@ -13,6 +13,8 @@
 examples/olap_arena/.venv/
 examples/olap_arena/data/
 examples/olap_arena/out/
+examples/tpch_bench/data/
+examples/tpch_bench/out/
 .DS_Store
 __pycache__/
 *.pyc
