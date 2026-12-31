@@ -99,16 +99,12 @@ def parse_benchmark(path: Path, repo_root: Path) -> dict:
         else:
             # Unknown top-level line: keep it out of SQL sections.
             continue
-    # substitute benchmark arguments and benchmark dir
-    bdir = str(repo_root / "benchmark")
+    # substitute benchmark arguments; ${BENCHMARK_DIR} is replaced per-run with an output temp dir.
     for k, v in args.items():
         token = "${" + k + "}"
         for sname in ("init", "load", "run", "cleanup"):
             if sname in sections:
                 sections[sname] = [line.replace(token, v) for line in sections[sname]]
-    for sname in ("init", "load", "run", "cleanup"):
-        if sname in sections:
-            sections[sname] = [line.replace("${BENCHMARK_DIR}", bdir) for line in sections[sname]]
     for sname in ("init", "load", "run", "cleanup"):
         sections[sname] = [line for line in sections.get(sname, []) if line.strip()]
     return {
@@ -261,6 +257,10 @@ def main() -> int:
         if wdir.exists():
             shutil.rmtree(wdir)
         wdir.mkdir(parents=True)
+        bench_tmp = wdir / "benchmark_tmp"
+        bench_tmp.mkdir()
+        load_sql = load_sql.replace("${BENCHMARK_DIR}", str(bench_tmp))
+        run_sql = run_sql.replace("${BENCHMARK_DIR}", str(bench_tmp))
         duck_db = wdir / "b.duckdb"
         blood_db = wdir / "b.dbld"
         if load_sql:
