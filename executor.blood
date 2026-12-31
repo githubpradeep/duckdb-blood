@@ -24,6 +24,224 @@ fn copy_into(mut dst: duckblood.types.DataChunk, offset: u64, src: duckblood.typ
     }
 }
 
+fn flip_cmp_op(op: duckblood.ast.BinaryOp) -> duckblood.ast.BinaryOp {
+    match op {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        _ => op,
+    }
+}
+
+fn cmp_int_op(op: duckblood.ast.BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        .Eq => a == b,
+        .NotEq => a != b,
+        .Lt => a < b,
+        .LtEq => a <= b,
+        .Gt => a > b,
+        .GtEq => a >= b,
+        _ => false,
+    }
+}
+
+fn expr_column_index(a: duckblood.plan.BoundExprArena, id: u64) -> Option<u64> {
+    match a.nodes[id].kind {
+        .Column { index } => .Some(index),
+        _ => .None,
+    }
+}
+
+fn expr_const_i64(a: duckblood.plan.BoundExprArena, id: u64) -> Option<i64> {
+    match a.nodes[id].kind {
+        .Const(.Int(i)) => .Some(i),
+        _ => .None,
+    }
+}
+
+/// Fast path for the common filter shapes (integer column comparisons, IN lists and IS NULL)
+/// so scans avoid boxing a Value for every row. Returns None when the generic evaluator is needed.
+fn eval_filter_fast(plan_exprs: duckblood.plan.BoundExprArena, pred: u64, chunk: duckblood.types.DataChunk, row: u64) -> Option<bool> {
+    match plan_exprs.nodes[pred].kind {
+        .Binary { op, left, right } => {
+            let lc = expr_column_index(plan_exprs, left)
+            let rc = expr_column_index(plan_exprs, right)
+            let lv = expr_const_i64(plan_exprs, left)
+            let rv = expr_const_i64(plan_exprs, right)
+            let ci_opt: Option<u64> = .None
+            let cv: i64 = 0
+            let eff: duckblood.ast.BinaryOp = op
+            match (lc, lv, rc, rv) {
+                (.Some(ci), .None, .None, .Some(v)) => {
+                    ci_opt = .Some(ci)
+                    cv = v
+                },
+                (.None, .Some(v), .Some(ci), .None) => {
+                    ci_opt = .Some(ci)
+                    cv = v
+                    eff = flip_cmp_op(op)
+                },
+                _ => return .None,
+            }
+            match ci_opt {
+                .Some(ci) => {
+                    if ci >= chunk.columns.len() || chunk.columns[ci].ty != .Integer {
+                        return .None
+                    }
+                    if chunk.columns[ci].nulls[row] {
+                        return .Some(false)
+                    }
+                    .Some(cmp_int_op(eff, chunk.columns[ci].ints[row], cv))
+                },
+                .None => .None,
+            }
+        },
+        .InList { arg, list, negated } => {
+            let ci = match expr_column_index(plan_exprs, arg) {
+                .Some(i) => i,
+                .None => return .None,
+            }
+            if ci >= chunk.columns.len() || chunk.columns[ci].ty != .Varchar {
+                return .None
+            }
+            if chunk.columns[ci].nulls[row] {
+                return .Some(false)
+            }
+            let cell = chunk.columns[ci].texts[row]
+            let found = false
+            for item in list {
+                match plan_exprs.nodes[item].kind {
+                    .Const(.Text(t)) => {
+                        if cell == t {
+                            found = true
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+            .Some(if negated { !found } else { found })
+        },
+        .IsNull { arg, negated } => {
+            let ci = match expr_column_index(plan_exprs, arg) {
+                .Some(i) => i,
+                .None => return .None,
+            }
+            if ci >= chunk.columns.len() {
+                return .None
+            }
+            let is_null = chunk.columns[ci].nulls[row]
+            .Some(if negated { !is_null } else { is_null })
+        },
+        .Const(.Bool(b)) => .Some(b),
+        _ => .None,
+    }
+}
+
+enum ScanFilter {
+    IntCmp { col: u64, op: duckblood.ast.BinaryOp, value: i64 }
+    TextIn { col: u64, values: Vec<str>, negated: bool }
+}
+
+fn scan_filter_spec(plan_exprs: duckblood.plan.BoundExprArena, pred: u64) -> Option<ScanFilter> {
+    match plan_exprs.nodes[pred].kind {
+        .Binary { op, left, right } => {
+            if !(op == .Eq || op == .NotEq || op == .Lt || op == .LtEq || op == .Gt || op == .GtEq) {
+                return .None
+            }
+            let lc = expr_column_index(plan_exprs, left)
+            let rc = expr_column_index(plan_exprs, right)
+            let lv = expr_const_i64(plan_exprs, left)
+            let rv = expr_const_i64(plan_exprs, right)
+            match (lc, lv, rc, rv) {
+                (.Some(ci), .None, .None, .Some(v)) => .Some(ScanFilter.IntCmp { col: ci, op: op, value: v }),
+                (.None, .Some(v), .Some(ci), .None) => .Some(ScanFilter.IntCmp { col: ci, op: flip_cmp_op(op), value: v }),
+                _ => .None,
+            }
+        },
+        .InList { arg, list, negated } => {
+            let ci = match expr_column_index(plan_exprs, arg) {
+                .Some(i) => i,
+                .None => return .None,
+            }
+            let vals: Vec<str> = []
+            for item in list {
+                match plan_exprs.nodes[item].kind {
+                    .Const(.Text(t)) => vals.push(t.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(ScanFilter.TextIn { col: ci, values: vals, negated: negated })
+        },
+        _ => .None,
+    }
+}
+
+fn try_exec_filter_scan(db: duckblood.storage.Database, table: str, out_schema: duckblood.types.Schema, spec: ScanFilter) -> Option<duckblood.types.ResultSet> {
+    let ti = match db.table_index(table) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let t = db.tables[ti]
+    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.new(out_schema.clone_schema()) }
+    match spec {
+        .IntCmp { col, op, value } => {
+            if col >= t.columns.len() || t.columns[col].ty != .Integer {
+                return .None
+            }
+            for gi in 0..t.groups.len() {
+                let g = t.groups[gi]
+                let c = g.columns[col]
+                let sel: Vec<u64> = []
+                for r in 0..g.row_count {
+                    if !c.nulls[r] && cmp_int_op(op, c.ints[r], value) {
+                        sel.push(r)
+                    }
+                }
+                if sel.len() > 0u64 {
+                    for k in 0..out.chunk.columns.len() {
+                        out.chunk.columns[k].copy_selected(g.columns[k], sel)
+                    }
+                    out.chunk.row_count += sel.len()
+                }
+            }
+        },
+        .TextIn { col, values, negated } => {
+            if col >= t.columns.len() || t.columns[col].ty != .Varchar {
+                return .None
+            }
+            for gi in 0..t.groups.len() {
+                let g = t.groups[gi]
+                let c = g.columns[col]
+                let sel: Vec<u64> = []
+                for r in 0..g.row_count {
+                    if c.nulls[r] {
+                        continue
+                    }
+                    let cell = c.texts[r]
+                    let found = false
+                    for v in values {
+                        if cell == v {
+                            found = true
+                        }
+                    }
+                    let keep = if negated { !found } else { found }
+                    if keep {
+                        sel.push(r)
+                    }
+                }
+                if sel.len() > 0u64 {
+                    for k in 0..out.chunk.columns.len() {
+                        out.chunk.columns[k].copy_selected(g.columns[k], sel)
+                    }
+                    out.chunk.row_count += sel.len()
+                }
+            }
+        },
+    }
+    .Some(out)
+}
+
 fn copy_cast_into(mut dst: duckblood.types.DataChunk, dst_schema: duckblood.types.Schema, src: duckblood.types.DataChunk, row: u64, ncols: u64) fails { duckblood.types.SqlError } {
     for c in 0..ncols {
         let v = src.columns[c].get(row)
@@ -375,6 +593,40 @@ fn AccState.add(mut a: AccState, v: duckblood.types.Value, is_null: bool) fails 
     }
 }
 
+fn AccState.add_column_cell(mut a: AccState, col: duckblood.types.Column, r: u64) fails { duckblood.types.SqlError } {
+    if col.nulls[r] {
+        a.add(duckblood.types.Value.Null, true)?
+        return
+    }
+    if a.distinct || col.ty != .Integer {
+        a.add(col.get(r), false)?
+        return
+    }
+    let v = col.ints[r]
+    match a.func {
+        .CountStar | .Count => a.count += 1,
+        .Sum => {
+            a.any = true
+            a.sum_i += v
+        },
+        .Min | .Max => {
+            let iv = duckblood.types.Value.Int(v)
+            let better = match a.best {
+                .None => true,
+                .Some(cur) => {
+                    let ord = duckblood.types.compare_values(iv.clone(), cur)
+                    if a.func == .Min { ord == .Less } else { ord == .Greater }
+                },
+            }
+            if better {
+                a.best = .Some(iv)
+            }
+            a.any = true
+        },
+        _ => a.add(duckblood.types.Value.Int(v), false)?,
+    }
+}
+
 fn AccState.finish(a: AccState, out_ty: duckblood.types.DataType) -> duckblood.types.Value fails { duckblood.types.SqlError } {
     match a.func {
         .CountStar | .Count => .Int(a.count.to_i64()),
@@ -480,6 +732,33 @@ struct GroupState {
 /// Type-tagged encoding used for hash grouping and DISTINCT. Length-prefixed text prevents
 /// collisions between values and separators.
 /// Append the same type-tagged key encoding used by `encode_value` into an existing buffer.
+fn encode_column_cell_into(mut out: str, col: duckblood.types.Column, row: u64) {
+    if col.nulls[row] {
+        out.push("N;")
+        return
+    }
+    if col.ty == .Integer {
+        out.push("I")
+        std.text.push_i64(mut out, col.ints[row])
+        out.push(";")
+    } else if col.ty == .Varchar {
+        let s = col.texts[row]
+        out.push("T")
+        std.text.push_u64(mut out, s.len())
+        out.push(":")
+        out.push(s)
+        out.push(";")
+    } else if col.ty == .Double {
+        out.push("F")
+        std.text.push_u64(mut out, col.floats[row].to_bits())
+        out.push(";")
+    } else if col.ty == .Boolean {
+        out.push(if col.bools[row] { "B1;" } else { "B0;" })
+    } else {
+        encode_value_into(mut out, col.get(row))
+    }
+}
+
 pub fn encode_value_into(mut out: str, v: duckblood.types.Value) {
     match v {
         .Null => out.push("N;"),
@@ -652,8 +931,8 @@ struct SortRow {
 
 fn cmp_sort_rows(a: SortRow, b: SortRow) -> Ordering {
     for i in 0..a.keys.len() {
-        let av = a.keys[i].clone()
-        let bv = b.keys[i].clone()
+        let av = a.keys[i]
+        let bv = b.keys[i]
         if av.is_null() && bv.is_null() {
             continue
         }
@@ -713,7 +992,7 @@ fn window_agg_func(k: duckblood.plan.WindowFuncKind) -> duckblood.plan.AggFunc {
 fn same_keys(rows: Vec<SortRow>, x: u64, y: u64, from: u64, to: u64) -> bool {
     let same = true
     for i in from..to {
-        if !duckblood.types.value_identical(rows[x].keys[i].clone(), rows[y].keys[i].clone()) {
+        if !duckblood.types.value_identical(rows[x].keys[i], rows[y].keys[i]) {
             same = false
         }
     }
@@ -1468,6 +1747,20 @@ fn compute_window_partition(plan_exprs: duckblood.plan.BoundExprArena, chunk: du
     }
 }
 
+fn materialize_inner_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet, out_schema: duckblood.types.Schema, left_sel: Vec<u64>, right_sel: Vec<u64>) -> duckblood.types.ResultSet {
+    let lw = l.chunk.columns.len()
+    let rw = r.chunk.columns.len()
+    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), left_sel.len()) }
+    for c in 0..lw {
+        out.chunk.columns[c].copy_selected(l.chunk.columns[c], left_sel)
+    }
+    for c in 0..rw {
+        out.chunk.columns[lw + c].copy_selected(r.chunk.columns[c], right_sel)
+    }
+    out.chunk.row_count = left_sel.len()
+    out
+}
+
 fn emit_join_pair(mut out: duckblood.types.ResultSet, l: duckblood.types.ResultSet, i: u64, r: duckblood.types.ResultSet, j: u64, lw: u64, rw: u64) {
     copy_into(mut out.chunk, 0, l.chunk, i, lw)
     copy_into(mut out.chunk, lw, r.chunk, j, rw)
@@ -1631,7 +1924,6 @@ fn exec_int_hash_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet
     let combo_schema = concat_fields(l.schema, r.schema)
     let lw = l.chunk.columns.len()
     let rw = r.chunk.columns.len()
-    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
     let index: Map<i64, u64> = Map.new()
     let buckets: Vec<Vec<u64>> = []
     let right_matched: Vec<bool> = []
@@ -1653,6 +1945,41 @@ fn exec_int_hash_join(l: duckblood.types.ResultSet, r: duckblood.types.ResultSet
     }
     let bucket_count = buckets.len()
     let lcol = l.chunk.columns[left_col]
+    if jk == .Inner {
+        let left_sel: Vec<u64> = []
+        let right_sel: Vec<u64> = []
+        for i in 0..l.chunk.row_count {
+            if lcol.nulls[i] {
+                continue
+            }
+            match index.lookup(lcol.ints[i]) {
+                .Some(bi) => {
+                    if bi < bucket_count {
+                        let rows_len = buckets[bi].len()
+                        for ri in 0..rows_len {
+                            let j = buckets[bi][ri]
+                            let is_match = true
+                            if !skip_on && on is .Some(pred) {
+                                let combo = combined_row_chunk(combo_schema.clone_schema(), l.chunk, .Some(i), r.chunk, .Some(j))
+                                is_match = match duckblood.eval.eval_with_env(plan_exprs, pred, combo, 0, mut db, outer)? {
+                                    .Bool(b) => b,
+                                    .Null => false,
+                                    _ => fail duckblood.types.SqlError { message: "JOIN ON must be boolean" },
+                                }
+                            }
+                            if is_match {
+                                left_sel.push(i)
+                                right_sel.push(j)
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        return materialize_inner_join(l, r, out_schema.clone_schema(), left_sel, right_sel)
+    }
+    let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), l.chunk.row_count) }
     for i in 0..l.chunk.row_count {
         let matched = false
         if !lcol.nulls[i] {
@@ -1897,6 +2224,77 @@ fn merge_sort_key(plan_exprs: duckblood.plan.BoundExprArena, keys: Vec<u64>, com
     .Some(key)
 }
 
+@derive(Copy, Eq, Hash)
+struct GroupKeyII {
+    a: i64
+    b: i64
+}
+
+@derive(Eq, Hash)
+struct GroupKeySI {
+    a: str
+    b: i64
+}
+
+@derive(Eq, Hash)
+struct GroupKeySS {
+    a: str
+    b: str
+}
+
+fn new_group_state(mut groups: Vec<GroupState>, plan_exprs: duckblood.plan.BoundExprArena, group_by: Vec<u64>, group_cols: Vec<Option<u64>>, src: duckblood.types.DataChunk, r: u64, aggs: Vec<duckblood.plan.AggSpec>, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) -> u64 fails { duckblood.types.SqlError } {
+    let key: Vec<duckblood.types.Value> = []
+    for gi_k in 0..group_by.len() {
+        let kv = match group_cols[gi_k] {
+            .Some(ci) => src.columns[ci].get(r),
+            .None => duckblood.eval.eval_with_env(plan_exprs, group_by[gi_k], src, r, mut db, outer)?,
+        }
+        key.push(kv)
+    }
+    let accs: Vec<AccState> = []
+    for spec in aggs {
+        accs.push(acc_init_spec(spec, plan_exprs)?)
+    }
+    let new_idx = groups.len()
+    groups.push(GroupState { key: key, accs: accs })
+    new_idx
+}
+
+@inline
+fn aggregate_row(mut groups: Vec<GroupState>, gi: u64, plan_exprs: duckblood.plan.BoundExprArena, src: duckblood.types.DataChunk, aggs: Vec<duckblood.plan.AggSpec>, agg_arg_cols: Vec<Option<u64>>, r: u64, mut db: duckblood.storage.Database, outer: Vec<Vec<duckblood.types.Value>>) fails { duckblood.types.SqlError } {
+    for k in 0..aggs.len() {
+        let spec = aggs[k]
+        let pass = match spec.filter {
+            .Some(fe) => match duckblood.eval.eval_with_env(plan_exprs, fe, src, r, mut db, outer)? {
+                .Bool(b) => b,
+                _ => false,
+            },
+            .None => true,
+        }
+        if pass {
+            match spec.arg {
+                .Some(e) => {
+                    match agg_arg_cols[k] {
+                        .Some(ci) => groups[gi].accs[k].add_column_cell(src.columns[ci], r)?,
+                        .None => {
+                            let v = duckblood.eval.eval_with_env(plan_exprs, e, src, r, mut db, outer)?
+                            let is_null = v.is_null()
+                            groups[gi].accs[k].add(v, is_null)?
+                        },
+                    }
+                },
+                .None => {
+                    if spec.func == .CountStar && !spec.distinct {
+                        groups[gi].accs[k].count += 1
+                    } else {
+                        groups[gi].accs[k].add(duckblood.types.Value.Null, true)?
+                    }
+                },
+            }
+        }
+    }
+}
+
 // ---------- Physical operators ----------
 
 fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan, id: u64, outer: Vec<Vec<duckblood.types.Value>>) -> duckblood.types.ResultSet fails { duckblood.types.SqlError } {
@@ -2071,25 +2469,47 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
             out
         },
         .Filter { input, predicate } => {
+            match plan.nodes[input].kind {
+                .Scan { table, alias: _ } => {
+                    match scan_filter_spec(plan.exprs, predicate) {
+                        .Some(spec) => {
+                            match try_exec_filter_scan(db, table, out_schema.clone_schema(), spec) {
+                                .Some(r) => return r,
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                _ => (),
+            }
             let src = exec_node(mut db, plan, input, outer)?
-            let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), src.chunk.row_count) }
+            let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.new(out_schema.clone_schema()) }
             let width = src.chunk.columns.len()
+            let selected: Vec<u64> = Vec.with_capacity<u64>(src.chunk.row_count / 3u64 + 1u64)
             for r in 0..src.chunk.row_count {
-                let keep = match duckblood.eval.eval_with_env(plan.exprs, predicate, src.chunk, r, mut db, outer)? {
-                    .Bool(b) => b,
-                    .Null => false,
-                    _ => fail duckblood.types.SqlError { message: "filter predicate must be boolean" },
+                let keep = match eval_filter_fast(plan.exprs, predicate, src.chunk, r) {
+                    .Some(b) => b,
+                    .None => match duckblood.eval.eval_with_env(plan.exprs, predicate, src.chunk, r, mut db, outer)? {
+                        .Bool(b) => b,
+                        .Null => false,
+                        _ => fail duckblood.types.SqlError { message: "filter predicate must be boolean" },
+                    },
                 }
                 if keep {
-                    copy_into(mut out.chunk, 0, src.chunk, r, width)
-                    out.chunk.row_count += 1
+                    selected.push(r)
                 }
             }
+            for c in 0..width {
+                out.chunk.columns[c].reserve_rows(selected.len())
+                out.chunk.columns[c].copy_selected(src.chunk.columns[c], selected)
+            }
+            out.chunk.row_count = selected.len()
             out
         },
         .Project { input, exprs } => {
             let src = exec_node(mut db, plan, input, outer)?
-            let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.with_capacity(out_schema.clone_schema(), src.chunk.row_count) }
+            let out = duckblood.types.ResultSet { schema: out_schema.clone_schema(), chunk: duckblood.types.DataChunk.new(out_schema.clone_schema()) }
             let has_unnest = false
             let all_columns = true
             for k in 0..exprs.len() {
@@ -2112,6 +2532,9 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                 return out
             }
             if !has_unnest {
+                for k in 0..exprs.len() {
+                    out.chunk.columns[k].reserve_rows(src.chunk.row_count)
+                }
                 for r in 0..src.chunk.row_count {
                     for k in 0..exprs.len() {
                         match plan.exprs.nodes[exprs[k]].kind {
@@ -2543,54 +2966,150 @@ fn exec_node(mut db: duckblood.storage.Database, plan: duckblood.plan.QueryPlan,
                 }
                 return out
             }
-            let groups: Vec<GroupState> = []
-            let index: Map<str, u64> = Map.new()
-            let encoded = ""
-            for r in 0..src.chunk.row_count {
-                std.text.clear(mut encoded)
-                for g in group_by {
-                    let v = duckblood.eval.eval_with_env(plan.exprs, g, src.chunk, r, mut db, outer)?
-                    encode_value_into(mut encoded, v)
+            let group_cols: Vec<Option<u64>> = []
+            for g in group_by {
+                group_cols.push(expr_column_index(plan.exprs, g))
+            }
+            let agg_arg_cols: Vec<Option<u64>> = []
+            for spec in aggs {
+                match spec.arg {
+                    .Some(e) => agg_arg_cols.push(expr_column_index(plan.exprs, e)),
+                    .None => agg_arg_cols.push(.None),
                 }
-                let found = index.lookup(encoded)
-                let gi: u64 = match found {
-                    .Some(existing) => existing,
-                    .None => {
-                        let key: Vec<duckblood.types.Value> = []
-                        for g in group_by {
-                            key.push(duckblood.eval.eval_with_env(plan.exprs, g, src.chunk, r, mut db, outer)?)
+            }
+            let fast_kind: u64 = 0
+            if group_by.len() == 1u64 {
+                match group_cols[0] {
+                    .Some(ci) => {
+                        let col = src.chunk.columns[ci]
+                        if col.ty == .Integer && !col.nulls.contains(true) {
+                            fast_kind = 1
+                        } else if col.ty == .Varchar && !col.nulls.contains(true) {
+                            fast_kind = 2
                         }
-                        let accs: Vec<AccState> = []
-                        for spec in aggs {
-                            accs.push(acc_init_spec(spec, plan.exprs)?)
-                        }
-                        let new_idx = groups.len()
-                        groups.push(GroupState { key: key, accs: accs })
-                        index.insert(encoded.clone(), new_idx)
-                        new_idx
                     },
+                    .None => (),
                 }
-                for k in 0..aggs.len() {
-                    let spec = aggs[k]
-                    let pass = match spec.filter {
-                        .Some(fe) => match duckblood.eval.eval_with_env(plan.exprs, fe, src.chunk, r, mut db, outer)? {
-                            .Bool(b) => b,
-                            _ => false,
+            } else if group_by.len() == 2u64 {
+                match (group_cols[0], group_cols[1]) {
+                    (.Some(c0), .Some(c1)) => {
+                        let col0 = src.chunk.columns[c0]
+                        let col1 = src.chunk.columns[c1]
+                        if !col0.nulls.contains(true) && !col1.nulls.contains(true) {
+                            if col0.ty == .Integer && col1.ty == .Integer {
+                                fast_kind = 3
+                            } else if col0.ty == .Varchar && col1.ty == .Integer {
+                                fast_kind = 4
+                            } else if col0.ty == .Varchar && col1.ty == .Varchar {
+                                fast_kind = 5
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let groups: Vec<GroupState> = []
+            if fast_kind == 1u64 {
+                let c0 = match group_cols[0] { .Some(ci) => ci, .None => 0 }
+                let index: Map<i64, u64> = Map.new()
+                for r in 0..src.chunk.row_count {
+                    let key = src.chunk.columns[c0].ints[r]
+                    let gi: u64 = match index.lookup(key) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(key, ni)
+                            ni
                         },
-                        .None => true,
                     }
-                    if pass {
-                        match spec.arg {
-                            .Some(e) => {
-                                let v = duckblood.eval.eval_with_env(plan.exprs, e, src.chunk, r, mut db, outer)?
-                                let is_null = v.is_null()
-                                groups[gi].accs[k].add(v, is_null)?
-                            },
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
+                }
+            } else if fast_kind == 2u64 {
+                let c0 = match group_cols[0] { .Some(ci) => ci, .None => 0 }
+                let index: Map<str, u64> = Map.new()
+                for r in 0..src.chunk.row_count {
+                    let key = src.chunk.columns[c0].texts[r]
+                    let gi: u64 = match index.lookup(key) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(key.clone(), ni)
+                            ni
+                        },
+                    }
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
+                }
+            } else if fast_kind == 3u64 {
+                let c0 = match group_cols[0] { .Some(ci) => ci, .None => 0 }
+                let c1 = match group_cols[1] { .Some(ci) => ci, .None => 0 }
+                let index: Map<GroupKeyII, u64> = Map.new()
+                for r in 0..src.chunk.row_count {
+                    let key = GroupKeyII { a: src.chunk.columns[c0].ints[r], b: src.chunk.columns[c1].ints[r] }
+                    let gi: u64 = match index.lookup(key) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(key, ni)
+                            ni
+                        },
+                    }
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
+                }
+            } else if fast_kind == 4u64 {
+                let c0 = match group_cols[0] { .Some(ci) => ci, .None => 0 }
+                let c1 = match group_cols[1] { .Some(ci) => ci, .None => 0 }
+                let index: Map<GroupKeySI, u64> = Map.new()
+                for r in 0..src.chunk.row_count {
+                    let key = GroupKeySI { a: src.chunk.columns[c0].texts[r].clone(), b: src.chunk.columns[c1].ints[r] }
+                    let gi: u64 = match index.lookup(key) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(key, ni)
+                            ni
+                        },
+                    }
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
+                }
+            } else if fast_kind == 5u64 {
+                let c0 = match group_cols[0] { .Some(ci) => ci, .None => 0 }
+                let c1 = match group_cols[1] { .Some(ci) => ci, .None => 0 }
+                let index: Map<GroupKeySS, u64> = Map.new()
+                for r in 0..src.chunk.row_count {
+                    let key = GroupKeySS { a: src.chunk.columns[c0].texts[r].clone(), b: src.chunk.columns[c1].texts[r].clone() }
+                    let gi: u64 = match index.lookup(key) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(key, ni)
+                            ni
+                        },
+                    }
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
+                }
+            } else {
+                let index: Map<str, u64> = Map.new()
+                let encoded = ""
+                for r in 0..src.chunk.row_count {
+                    std.text.clear(mut encoded)
+                    for gi_k in 0..group_by.len() {
+                        match group_cols[gi_k] {
+                            .Some(ci) => encode_column_cell_into(mut encoded, src.chunk.columns[ci], r),
                             .None => {
-                                groups[gi].accs[k].add(duckblood.types.Value.Null, true)?
+                                let v = duckblood.eval.eval_with_env(plan.exprs, group_by[gi_k], src.chunk, r, mut db, outer)?
+                                encode_value_into(mut encoded, v)
                             },
                         }
                     }
+                    let gi: u64 = match index.lookup(encoded) {
+                        .Some(existing) => existing,
+                        .None => {
+                            let ni = new_group_state(mut groups, plan.exprs, group_by, group_cols, src.chunk, r, aggs, mut db, outer)?
+                            index.insert(encoded.clone(), ni)
+                            ni
+                        },
+                    }
+                    aggregate_row(mut groups, gi, plan.exprs, src.chunk, aggs, agg_arg_cols, r, mut db, outer)?
                 }
             }
             // Global aggregate over an empty input still yields one row (COUNT = 0, others NULL).

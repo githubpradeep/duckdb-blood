@@ -934,16 +934,23 @@ pub fn Column.new(ty: DataType) -> Column {
     Column { ty: ty, nulls: nulls, bools: bools, ints: ints, uints: uints, floats: floats, texts: texts, lists: lists, objects: objects }
 }
 
+pub fn Column.reserve_rows(mut c: Column, n: u64) {
+    c.nulls.reserve(n)
+    match c.ty {
+        .Boolean => c.bools.reserve(n),
+        .Integer | .Date | .Timestamp | .TimestampTz | .Time => c.ints.reserve(n),
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => c.uints.reserve(n),
+        .Double => c.floats.reserve(n),
+        .Varchar => c.texts.reserve(n),
+        .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval | .Struct | .Map | .Any => c.objects.reserve(n),
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => c.lists.reserve(n),
+    }
+}
+
 pub fn Column.with_capacity(ty: DataType, cap: u64) -> Column {
-    let nulls = Vec.with_capacity<bool>(cap)
-    let bools = Vec.with_capacity<bool>(cap)
-    let ints = Vec.with_capacity<i64>(cap)
-    let uints = Vec.with_capacity<u64>(cap)
-    let floats = Vec.with_capacity<f64>(cap)
-    let texts = Vec.with_capacity<str>(cap)
-    let lists = Vec.with_capacity<Vec<Value>>(cap)
-    let objects = Vec.with_capacity<Value>(cap)
-    Column { ty: ty, nulls: nulls, bools: bools, ints: ints, uints: uints, floats: floats, texts: texts, lists: lists, objects: objects }
+    let c = Column.new(ty)
+    c.reserve_rows(cap)
+    c
 }
 
 pub fn Column.len(c: Column) -> u64 {
@@ -1033,6 +1040,80 @@ pub fn Column.push(mut c: Column, v: Value) {
         .Map(entries) => {
             c.nulls.push(false)
             c.objects.push(.Map(entries.clone()))
+        },
+    }
+}
+
+/// Append all cells of a same-typed column using bulk vector copies.
+pub fn Column.append_column(mut dst: Column, src: Column) {
+    dst.nulls.append_copy(src.nulls)
+    dst.bools.append_copy(src.bools)
+    dst.ints.append_copy(src.ints)
+    dst.uints.append_copy(src.uints)
+    dst.floats.append_copy(src.floats)
+    dst.texts.append_cloned(src.texts)
+    dst.lists.append_cloned(src.lists)
+    dst.objects.append_cloned(src.objects)
+}
+
+/// Append selected rows from a same-typed column, matching by type once outside the loop.
+pub fn Column.copy_selected(mut dst: Column, src: Column, sel: Vec<u64>) {
+    match src.ty {
+        .Boolean => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.bools.push(if is_null { false } else { src.bools[idx] })
+            }
+        },
+        .Integer => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.ints.push(if is_null { 0 } else { src.ints[idx] })
+            }
+        },
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.uints.push(if is_null { 0u64 } else { src.uints[idx] })
+            }
+        },
+        .Double => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.floats.push(if is_null { 0.0 } else { src.floats[idx] })
+            }
+        },
+        .Varchar => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.texts.push(if is_null { "" } else { src.texts[idx].clone() })
+            }
+        },
+        .Date | .Timestamp | .TimestampTz | .Time => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.ints.push(if is_null { 0 } else { src.ints[idx] })
+            }
+        },
+        .Decimal(_, _) | .HugeInt | .UHugeInt | .Interval | .Struct | .Map | .Any => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.objects.push(if is_null { Value.Null } else { src.objects[idx].clone() })
+            }
+        },
+        .List | .ListBoolean | .ListInteger | .ListDouble | .ListVarchar | .ListListBoolean | .ListListInteger | .ListListDouble | .ListListVarchar => {
+            for idx in sel {
+                let is_null = src.nulls[idx]
+                dst.nulls.push(is_null)
+                dst.lists.push(if is_null { [] } else { src.lists[idx].clone() })
+            }
         },
     }
 }

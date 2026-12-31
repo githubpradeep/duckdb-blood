@@ -216,12 +216,10 @@ pub fn Table.read_all(t: Table) -> duckblood.types.ResultSet fails { duckblood.t
     let ncols = t.columns.len()
     for gi in 0..t.groups.len() {
         let g = t.groups[gi]
-        let group_rows = if ncols > 0u64 { g.columns[0].len() } else { g.row_count }
-        for r in 0..group_rows {
-            for c in 0..ncols {
-                out.chunk.columns[c].push(g.columns[c].get(r))
-            }
+        for c in 0..ncols {
+            out.chunk.columns[c].append_column(g.columns[c])
         }
+        let group_rows = if ncols > 0u64 { g.columns[0].len() } else { g.row_count }
         out.chunk.row_count += group_rows
     }
     out

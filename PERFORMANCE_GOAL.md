@@ -43,23 +43,27 @@ Per-query terminal budgets for the 10× target:
 - `cte_window_rank`: ≤ 0.129s
 - `subquery_case_agg`: ≤ 0.241s
 
-## Status — achieved (2026-12-31)
+## Status — achieved + faster than DuckDB CLI (2026-12-31)
+
+Phase 2 goal: **beat the DuckDB CLI on the same OLAP Arena workload**.
 
 Terminal CLI (`examples/olap_arena/out/terminal_results.json`, warm run):
 
-| Query | DuckDB CLI | duckblood CLI | Speed gap | Result |
+| Query | DuckDB CLI | duckblood CLI | duckblood/DuckDB | Result |
 |---|---:|---:|---:|---|
-| filter_group_aggregate | 0.038s | 0.060s | 1.6× | MATCH |
-| multi_join_aggregate | 0.036s | 0.065s | 1.8× | MATCH |
-| cte_window_rank | 0.039s | 0.077s | 1.9× | MATCH |
-| subquery_case_agg | 0.035s | 0.092s | 2.7× | MATCH |
-| **total** | **0.148s** | **0.293s** | **1.96× geomean** | **4/4 MATCH** |
+| filter_group_aggregate | 0.0348s | 0.0275s | **0.79× (faster)** | MATCH |
+| multi_join_aggregate | 0.0369s | 0.0310s | **0.84× (faster)** | MATCH |
+| cte_window_rank | 0.0404s | 0.0389s | **0.96× (faster)** | MATCH |
+| subquery_case_agg | 0.0371s | 0.0358s | **0.96× (faster)** | MATCH |
+| **total** | **0.1492s** | **0.1332s** | **0.89× geomean (faster)** | **4/4 MATCH** |
 
-- duckblood total improved **11.438s → 0.293s (39× faster)**; geomean gap
-  **47.7× → 1.96×**. Target and stretch latency targets met.
-- Dashboard harness (`examples/olap_arena/out/results.json`): duckblood total
-  **8.628s → 0.318s (27.1× faster)**; total ≤ 0.35s stretch target met;
-  geomean gap **793.9× → 37.7×**; **4/4 MATCH**.
+- duckblood total improved **11.438s → 0.133s (86× faster)** versus the
+  original baseline; geomean time ratio **47.7× → 0.89×** (duckblood now
+  faster than DuckDB CLI on every query in this run).
+- Dashboard harness (`examples/olap_arena/out/results.json`): duckblood CLI
+  still runs one process per query (0.143s total) versus DuckDB in-process
+  (0.009s total); DuckDB in-process remains much faster — this is an
+  in-process-vs-CLI gap, not a result mismatch.
 - Correctness verification: 297 Blood tests passing, 984 curated sqllogictest
   cases passing, 308 upstream files / 3,380 cases passing, `blood check` ok,
   `blood lint` exit 0 with 0 warnings, `blood build` ok, upstream `duckdb/`
@@ -84,6 +88,12 @@ Key changes that produced the speedup:
   through join trees; cost statistics use bounded sampling and typed integer
   scans; column copying avoids intermediate `Value` boxing; window/sort
   comparators stop cloning sort rows per comparison.
+- Phase 2 (closing the remaining gap): bulk column append copies, fused
+  filter+scan fast paths for simple predicates, selection-vector materialization
+  for filters and inner joins, typed group-key maps (`i64`, `str`, two-key
+  structs), raw integer accumulator updates, type-aware vector reservation
+  instead of allocating every backing vector per column, and faster varint
+  column decoding with inlined hot readers.
 
 ## Guardrails / definition of done
 
